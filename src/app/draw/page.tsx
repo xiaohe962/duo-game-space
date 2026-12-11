@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import { usePairAuth } from '@/context/PairAuthContext';
 import { getRandomWords, WordItem } from '@/lib/data/wordBank';
@@ -9,12 +10,51 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase/client';
 import { soundEffects } from '@/lib/audio/sound';
 import confetti from 'canvas-confetti';
 import CustomColorPicker from '@/components/draw/CustomColorPicker';
-import AISettingsModal from '@/components/guess/AISettingsModal';
 import {
   isAIConfigured,
   getAIModelDisplayName,
   generateDrawWordCandidates,
 } from '@/lib/ai/guessAI';
+
+const GlobalSettingsModal = dynamic(() => import('@/components/common/GlobalSettingsModal'), {
+  ssr: false,
+});
+
+// 紧凑笔迹帧元组：[strokeId, color, size, fromX, fromY, toX, toY, ctrlX?, ctrlY?]
+type CompactStrokeTuple = [string, string, number, number, number, number, number, number?, number?];
+
+function encodeCompactStroke(s: DrawStrokePayload): CompactStrokeTuple | null {
+  if (s.type !== 'draw' || !s.from || !s.to) return null;
+  const base: CompactStrokeTuple = [
+    s.strokeId || '',
+    s.color || '#0f172a',
+    s.size || 4,
+    s.from.x,
+    s.from.y,
+    s.to.x,
+    s.to.y,
+  ];
+  if (s.control && (s.control.x !== s.from.x || s.control.y !== s.from.y)) {
+    base.push(s.control.x, s.control.y);
+  }
+  return base;
+}
+
+function decodeCompactStroke(t: CompactStrokeTuple): DrawStrokePayload {
+  const from = { x: t[3], y: t[4] };
+  const to = { x: t[5], y: t[6] };
+  const control =
+    t[7] !== undefined && t[8] !== undefined ? { x: t[7], y: t[8] } : from;
+  return {
+    type: 'draw',
+    strokeId: t[0] || undefined,
+    color: t[1],
+    size: t[2],
+    from,
+    to,
+    control,
+  };
+}
 import {
   Palette,
   Sparkles,
@@ -51,7 +91,19 @@ const PRESET_COLORS = [
 
 export default function DrawPage() {
   const router = useRouter();
-  const { pairCode, userId, nickname, room, isPaired, isHost, partnerNickname, isLoading } = usePairAuth();
+  const {
+    pairCode,
+    userId,
+    nickname,
+    room,
+    isPaired,
+    isHost,
+    partnerNickname,
+    isLoading,
+    reconnectTick,
+    sendBroadcast,
+    onBroadcast,
+  } = usePairAuth();
 
   // 会话状态
   const [session, setSession] = useState<DrawSession | null>(null);
@@ -84,7 +136,7 @@ export default function DrawPage() {
   const currentStrokeIdRef = useRef<string | null>(null);
   const lastPointRef = useRef<DrawStrokePoint | null>(null);
   const strokeHistoryRef = useRef<DrawStrokePayload[]>([]);
-  const channelRef = useRef<any>(null);
+  const syncRequestedRoundRef = useRef<number | null>(null);
 
   // 笔迹微批次聚合缓冲队列与计时器（将 120Hz 密集触控合并为 30fps 数据帧，彻底消除 WebSocket 队列积压延迟）
   const strokeBufferRef = useRef<DrawStrokePayload[]>([]);
@@ -298,7 +350,25 @@ export default function DrawPage() {
 
   useEffect(() => {
     initOrFetchSession();
-  }, [initOrFetchSession]);
+  }, [initOrFetchSession, reconnectTick]);
+
+  // 途中切屏/刷新恢复：若进入作画状态而本地画布笔迹为空，自动向房间发起 DRAW:SYNC_REQ
+  useEffect(() => {
+    if (!pairCode || !session || session.status !== 'drawing') return;
+    if (strokeHistoryRef.current.length > 0) return;
+    if (syncRequestedRoundRef.current === session.round_number && reconnectTick === 0) return;
+
+    syncRequestedRoundRef.current = session.round_number;
+    const timer = setTimeout(() => {
+      if (strokeHistoryRef.current.length === 0) {
+        sendBroadcast('DRAW:SYNC_REQ', {
+          requesterId: userId,
+          roundNumber: session.round_number,
+        });
+      }
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [pairCode, session, userId, reconnectTick, sendBroadcast]);
 
   // 胜利彩蛋轻量粒子动画（移动端专属调优：控制粒子数与生存周期，杜绝手机端 GPU 复合图层过载与闪烁）
   const triggerVictoryConfetti = useCallback(() => {
@@ -316,11 +386,15 @@ export default function DrawPage() {
   }, []);
 
   const refreshAIStatus = useCallback(() => {
-    setAiModelName(getAIModelDisplayName());
-  }, []);
+    setAiModelName(getAIModelDisplayName(pairCode || undefined));
+  }, [pairCode]);
 
   useEffect(() => {
     refreshAIStatus();
+    if (typeof window === 'undefined') return;
+    const handler = () => refreshAIStatus();
+    window.addEventListener('duo_ai_config_updated', handler);
+    return () => window.removeEventListener('duo_ai_config_updated', handler);
   }, [refreshAIStatus]);
 
   // 每局固定锁定 4 个候选词，避免组件渲染或重连时题目不断跳变
@@ -372,28 +446,26 @@ export default function DrawPage() {
     }
   };
 
-  // Supabase Realtime 笔迹广播与状态订阅
+  // 通过全局唯一房间通道订阅 DRAW:* 实时笔迹、状态与断线恢复同步
   useEffect(() => {
     if (!pairCode) return;
 
-    const channel = supabase.channel(`draw_realtime_${pairCode}`, {
-      config: { broadcast: { self: false } },
-    });
-    channelRef.current = channel;
-
-    channel.on('broadcast', { event: 'STROKE' }, ({ payload }) => {
-      handleRemoteStroke(payload as DrawStrokePayload);
+    const unsubStroke = onBroadcast('DRAW:STROKE', (payload: any) => {
+      if (payload) handleRemoteStroke(payload);
     });
 
-    channel.on('broadcast', { event: 'GAME_STATE' }, ({ payload }) => {
+    const unsubGameState = onBroadcast('DRAW:GAME_STATE', (payload: any) => {
+      if (!payload) return;
       if (payload.session) {
+        const curSession = sessionRef.current;
         if (
           payload.session.status === 'word_selection' ||
           payload.clearCanvas ||
-          (session && payload.session.round_number !== session.round_number)
+          (curSession && payload.session.round_number !== curSession.round_number)
         ) {
           strokeHistoryRef.current = [];
           strokeBufferRef.current = [];
+          syncRequestedRoundRef.current = null;
           const canvas = canvasRef.current;
           if (canvas) {
             const ctx = canvas.getContext('2d');
@@ -411,38 +483,87 @@ export default function DrawPage() {
       }
     });
 
-    channel.subscribe();
+    // 响应队友画布同步请求：将本地已有笔迹压缩分片回传
+    const unsubSyncReq = onBroadcast('DRAW:SYNC_REQ', (payload: any) => {
+      const curSession = sessionRef.current;
+      if (!curSession || curSession.status !== 'drawing') return;
+      if (payload?.roundNumber && payload.roundNumber !== curSession.round_number) return;
+      if (strokeHistoryRef.current.length === 0) return;
+
+      const compactAll: CompactStrokeTuple[] = [];
+      strokeHistoryRef.current.forEach((s) => {
+        const tuple = encodeCompactStroke(s);
+        if (tuple) compactAll.push(tuple);
+      });
+      if (compactAll.length === 0) return;
+
+      const CHUNK_SIZE = 80;
+      const totalChunks = Math.ceil(compactAll.length / CHUNK_SIZE);
+      for (let i = 0; i < totalChunks; i++) {
+        const chunk = compactAll.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+        sendBroadcast('DRAW:SYNC_RES', {
+          roundNumber: curSession.round_number,
+          chunkIndex: i,
+          totalChunks,
+          items: chunk,
+        });
+      }
+    });
+
+    // 接收分片恢复画布数据并完整重绘
+    const unsubSyncRes = onBroadcast('DRAW:SYNC_RES', (payload: any) => {
+      const curSession = sessionRef.current;
+      if (!curSession || curSession.status !== 'drawing') return;
+      if (payload?.roundNumber && payload.roundNumber !== curSession.round_number) return;
+      if (!Array.isArray(payload?.items)) return;
+
+      const decoded = (payload.items as CompactStrokeTuple[]).map(decodeCompactStroke);
+      if (payload.chunkIndex === 0) {
+        strokeHistoryRef.current = decoded;
+      } else {
+        strokeHistoryRef.current = [...strokeHistoryRef.current, ...decoded];
+      }
+      redrawAll();
+    });
 
     return () => {
-      supabase.removeChannel(channel);
-      channelRef.current = null;
+      unsubStroke();
+      unsubGameState();
+      unsubSyncReq();
+      unsubSyncRes();
     };
-  }, [pairCode]);
+  }, [pairCode, onBroadcast, sendBroadcast, triggerVictoryConfetti]);
 
-  // 笔迹微批次聚合发射：将 35ms 内的高频笔迹合并为一个 batch 数据包，彻底消除 WebSocket 拥塞与 2~3 秒迟滞
+  // 笔迹微批次聚合发射：将 35ms 内的高频笔迹压缩为紧凑元组数组 c_batch，体积减小约 65%~70%
   const flushStrokes = useCallback(() => {
     if (strokeBufferRef.current.length === 0) return;
     const strokesToSend = [...strokeBufferRef.current];
     strokeBufferRef.current = [];
     if (!pairCode) return;
-    const targetChannel = channelRef.current || supabase.channel(`draw_realtime_${pairCode}`);
-    if (strokesToSend.length === 1) {
-      targetChannel.send({
-        type: 'broadcast',
-        event: 'STROKE',
-        payload: strokesToSend[0],
-      });
-    } else {
-      targetChannel.send({
-        type: 'broadcast',
-        event: 'STROKE',
-        payload: {
-          type: 'batch',
-          strokes: strokesToSend,
-        },
+
+    const compactItems: CompactStrokeTuple[] = [];
+    const nonDrawItems: DrawStrokePayload[] = [];
+
+    strokesToSend.forEach((s) => {
+      const t = encodeCompactStroke(s);
+      if (t) {
+        compactItems.push(t);
+      } else {
+        nonDrawItems.push(s);
+      }
+    });
+
+    if (compactItems.length > 0) {
+      sendBroadcast('DRAW:STROKE', {
+        type: 'c_batch',
+        items: compactItems,
       });
     }
-  }, [pairCode]);
+
+    nonDrawItems.forEach((item) => {
+      sendBroadcast('DRAW:STROKE', item);
+    });
+  }, [pairCode, sendBroadcast]);
 
   const queueStroke = useCallback(
     (stroke: DrawStrokePayload) => {
@@ -469,14 +590,9 @@ export default function DrawPage() {
         flushTimerRef.current = null;
       }
       flushStrokes();
-      const targetChannel = channelRef.current || supabase.channel(`draw_realtime_${pairCode}`);
-      targetChannel.send({
-        type: 'broadcast',
-        event: 'STROKE',
-        payload: stroke,
-      });
+      sendBroadcast('DRAW:STROKE', stroke);
     },
-    [flushStrokes, pairCode]
+    [flushStrokes, pairCode, sendBroadcast]
   );
 
   const broadcastState = (
@@ -486,16 +602,11 @@ export default function DrawPage() {
     clearCanvas?: boolean
   ) => {
     if (!pairCode) return;
-    const targetChannel = channelRef.current || supabase.channel(`draw_realtime_${pairCode}`);
-    targetChannel.send({
-      type: 'broadcast',
-      event: 'GAME_STATE',
-      payload: {
-        session: nextSession,
-        messages: nextMessages,
-        event,
-        clearCanvas,
-      },
+    sendBroadcast('DRAW:GAME_STATE', {
+      session: nextSession,
+      messages: nextMessages,
+      event,
+      clearCanvas,
     });
   };
 
@@ -534,15 +645,22 @@ export default function DrawPage() {
     });
   };
 
-  const handleRemoteStroke = (stroke: DrawStrokePayload) => {
-    if (stroke.type === 'batch' && stroke.strokes) {
+  const handleRemoteStroke = (stroke: DrawStrokePayload | { type: 'c_batch'; items: CompactStrokeTuple[] }) => {
+    if (stroke.type === 'c_batch' && Array.isArray((stroke as any).items)) {
+      const decodedStrokes = ((stroke as any).items as CompactStrokeTuple[]).map(decodeCompactStroke);
+      handleRemoteStroke({ type: 'batch', strokes: decodedStrokes });
+      return;
+    }
+
+    const stdStroke = stroke as DrawStrokePayload;
+    if (stdStroke.type === 'batch' && stdStroke.strokes) {
       const canvas = canvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       const rect = canvas.getBoundingClientRect();
 
-      stroke.strokes.forEach((s) => {
+      stdStroke.strokes.forEach((s) => {
         if (s.type === 'draw' && s.from && s.to) {
           ctx.beginPath();
           ctx.strokeStyle = s.color || '#0f172a';
@@ -587,16 +705,16 @@ export default function DrawPage() {
     if (!ctx) return;
     const rect = canvas.getBoundingClientRect();
 
-    if (stroke.type === 'clear') {
+    if (stdStroke.type === 'clear') {
       ctx.clearRect(0, 0, rect.width, rect.height);
       strokeHistoryRef.current = [];
       return;
     }
 
-    if (stroke.type === 'undo') {
-      if (stroke.strokeId) {
+    if (stdStroke.type === 'undo') {
+      if (stdStroke.strokeId) {
         strokeHistoryRef.current = strokeHistoryRef.current.filter(
-          (s) => s.strokeId !== stroke.strokeId
+          (s) => s.strokeId !== stdStroke.strokeId
         );
       } else {
         strokeHistoryRef.current.pop();
@@ -605,31 +723,31 @@ export default function DrawPage() {
       return;
     }
 
-    if (stroke.type === 'draw' && stroke.from && stroke.to) {
+    if (stdStroke.type === 'draw' && stdStroke.from && stdStroke.to) {
       ctx.beginPath();
-      ctx.strokeStyle = stroke.color || '#0f172a';
-      ctx.lineWidth = stroke.size || 4;
+      ctx.strokeStyle = stdStroke.color || '#0f172a';
+      ctx.lineWidth = stdStroke.size || 4;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
 
-      if (stroke.control) {
-        ctx.moveTo(stroke.from.x * rect.width, stroke.from.y * rect.height);
+      if (stdStroke.control) {
+        ctx.moveTo(stdStroke.from.x * rect.width, stdStroke.from.y * rect.height);
         ctx.quadraticCurveTo(
-          stroke.control.x * rect.width,
-          stroke.control.y * rect.height,
-          stroke.to.x * rect.width,
-          stroke.to.y * rect.height
+          stdStroke.control.x * rect.width,
+          stdStroke.control.y * rect.height,
+          stdStroke.to.x * rect.width,
+          stdStroke.to.y * rect.height
         );
       } else {
-        ctx.moveTo(stroke.from.x * rect.width, stroke.from.y * rect.height);
-        ctx.lineTo(stroke.to.x * rect.width, stroke.to.y * rect.height);
+        ctx.moveTo(stdStroke.from.x * rect.width, stdStroke.from.y * rect.height);
+        ctx.lineTo(stdStroke.to.x * rect.width, stdStroke.to.y * rect.height);
       }
       ctx.stroke();
-      strokeHistoryRef.current.push(stroke);
+      strokeHistoryRef.current.push(stdStroke);
     }
   };
 
-  // 精准映射 CSS 坐标与归一化比例 (0~1)
+  // 精准映射 CSS 坐标并截断为 4 位小数归一化比例 (0~1)
   const getNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>): DrawStrokePoint | null => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
@@ -638,8 +756,10 @@ export default function DrawPage() {
     const clientX = e.clientX;
     const clientY = e.clientY;
 
-    const x = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const y = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    const rawX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const rawY = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    const x = Math.round(rawX * 10000) / 10000;
+    const y = Math.round(rawY * 10000) / 10000;
     return { x, y };
   };
 
@@ -1675,12 +1795,14 @@ export default function DrawPage() {
         </div>
       )}
 
-      {/* AI 密钥设置弹窗 */}
-      <AISettingsModal
-        isOpen={showAISettings}
-        onClose={() => setShowAISettings(false)}
-        onConfigSaved={refreshAIStatus}
-      />
+      {/* 懒加载全局共享 AI 密钥设置弹窗 */}
+      {showAISettings && (
+        <GlobalSettingsModal
+          isOpen={showAISettings}
+          onClose={() => setShowAISettings(false)}
+          onConfigSaved={refreshAIStatus}
+        />
+      )}
     </div>
   );
 }

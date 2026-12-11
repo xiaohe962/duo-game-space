@@ -8,6 +8,8 @@
  * 4. 内置离线降级策略：在无网络或未配置 API Key 时，思路评估等功能可自动切换为启发式规则，保障核心游戏体验不中断。
  */
 
+import { supabase, isSupabaseConfigured } from '@/lib/supabase/client';
+
 export type AIProvider = 'gemini' | 'openai' | 'none';
 
 export interface AIConfig {
@@ -15,6 +17,7 @@ export interface AIConfig {
   apiKey: string;
   baseUrl?: string;
   model: string;
+  updatedBy?: string;
 }
 
 export interface AICandidateWord {
@@ -47,30 +50,59 @@ export interface AIFactCheckResult {
 const STORAGE_KEY = 'duo_guess_ai_config';
 
 /**
- * 获取当前 AI 配置
+ * 获取当前房间或个人的 AI 配置
+ * 优先级：房间共享配置 (若已配对) > 个人本地配置 > 环境变量
  */
-export function getAIConfig(): AIConfig {
+export function getAIConfig(pairCode?: string): AIConfig {
   if (typeof window !== 'undefined') {
+    // 自动探测当前所在的房间码
+    const effectiveCode = pairCode || localStorage.getItem('duo_pair_code');
+
+    // 1. 优先读取当前房间的共享配置
+    if (effectiveCode) {
+      try {
+        const roomStored = localStorage.getItem(`duo_room_ai_config_${effectiveCode}`);
+        if (roomStored) {
+          const parsed = JSON.parse(roomStored) as Partial<AIConfig>;
+          if (parsed.apiKey && parsed.apiKey.trim()) {
+            const provider: AIProvider =
+              parsed.provider || (parsed.apiKey.startsWith('sk-') ? 'openai' : 'gemini');
+            return {
+              provider,
+              apiKey: parsed.apiKey.trim(),
+              baseUrl: parsed.baseUrl?.trim(),
+              model:
+                parsed.model?.trim() ||
+                (provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'),
+              updatedBy: parsed.updatedBy,
+            };
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 2. 读取个人设备本地配置
     try {
       const stored = localStorage.getItem(STORAGE_KEY);
       if (stored) {
         const parsed = JSON.parse(stored) as Partial<AIConfig>;
         if (parsed.apiKey && parsed.apiKey.trim()) {
-          const provider: AIProvider = parsed.provider || (parsed.apiKey.startsWith('sk-') ? 'openai' : 'gemini');
+          const provider: AIProvider =
+            parsed.provider || (parsed.apiKey.startsWith('sk-') ? 'openai' : 'gemini');
           return {
             provider,
             apiKey: parsed.apiKey.trim(),
             baseUrl: parsed.baseUrl?.trim(),
-            model: parsed.model?.trim() || (provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'),
+            model:
+              parsed.model?.trim() ||
+              (provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'),
           };
         }
       }
-    } catch {
-      // 忽略 localStorage 解析异常
-    }
+    } catch (_) {}
   }
 
-  // 回退环境变量
+  // 3. 回退环境变量
   const geminiEnv = process.env.NEXT_PUBLIC_GEMINI_API_KEY?.trim();
   const openaiEnv = (process.env.NEXT_PUBLIC_OPENAI_API_KEY || process.env.NEXT_PUBLIC_DEEPSEEK_API_KEY)?.trim();
 
@@ -102,7 +134,7 @@ export function getAIConfig(): AIConfig {
 }
 
 /**
- * 保存 AI 配置到浏览器 localStorage
+ * 保存 AI 配置到浏览器 localStorage（个人级别）
  */
 export function saveAIConfig(config: {
   provider: AIProvider;
@@ -121,32 +153,165 @@ export function saveAIConfig(config: {
 }
 
 /**
+ * 保存并向全房间共享 AI 配置（双端实时同步 + 云端持久化）
+ */
+export async function saveRoomSharedAIConfig(params: {
+  pairCode: string;
+  config: {
+    provider: AIProvider;
+    apiKey: string;
+    baseUrl?: string;
+    model?: string;
+  };
+  authorNickname?: string;
+  broadcastFn?: (event: string, payload?: any) => void;
+}): Promise<void> {
+  const { pairCode, config, authorNickname, broadcastFn } = params;
+  if (!pairCode) {
+    saveAIConfig(config);
+    return;
+  }
+
+  const cleaned: AIConfig = {
+    provider: config.provider,
+    apiKey: config.apiKey.trim(),
+    baseUrl: config.baseUrl?.trim() || undefined,
+    model: config.model?.trim() || (config.provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'),
+    updatedBy: authorNickname || '房内玩家',
+  };
+
+  if (typeof window !== 'undefined') {
+    // 写入房间共享本地缓存
+    localStorage.setItem(`duo_room_ai_config_${pairCode}`, JSON.stringify(cleaned));
+    // 同时更新个人默认配置
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned));
+  }
+
+  // 远端持久化与实时广播（复用全局单频道，不再额外创建 room_* 连接）
+  if (isSupabaseConfigured) {
+    if (broadcastFn) {
+      try {
+        broadcastFn('ROOM:AI_CONFIG_SYNC', {
+          pairCode,
+          config: cleaned,
+          authorNickname: authorNickname || '队友',
+        });
+      } catch (err) {
+        console.warn('实时广播房间 AI 配置异常:', err);
+      }
+    }
+
+    try {
+      // 持久化到 user_status 键值记录
+      await supabase.from('user_status').upsert({
+        user_id: `room_ai_config_${pairCode}`,
+        pair_code: pairCode,
+        status_icon: 'ai_config',
+        status_text: JSON.stringify({
+          ...cleaned,
+          updated_at: new Date().toISOString(),
+        }),
+        updated_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.warn('房间 AI 配置云端持久化异常:', err);
+    }
+  }
+}
+
+/**
+ * 从云端主动拉取当前房间的共享 AI 配置
+ */
+export async function pullRemoteRoomAIConfig(pairCode: string): Promise<AIConfig | null> {
+  if (!pairCode || !isSupabaseConfigured) return null;
+  try {
+    const { data } = await supabase
+      .from('user_status')
+      .select('status_text')
+      .eq('user_id', `room_ai_config_${pairCode}`)
+      .maybeSingle();
+
+    if (data?.status_text) {
+      const parsed = JSON.parse(data.status_text);
+      if (parsed.apiKey && parsed.apiKey.trim()) {
+        const provider: AIProvider =
+          parsed.provider || (parsed.apiKey.startsWith('sk-') ? 'openai' : 'gemini');
+        const cfg: AIConfig = {
+          provider,
+          apiKey: parsed.apiKey.trim(),
+          baseUrl: parsed.baseUrl?.trim(),
+          model:
+            parsed.model?.trim() ||
+            (provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'),
+          updatedBy: parsed.updatedBy,
+        };
+        if (typeof window !== 'undefined') {
+          localStorage.setItem(`duo_room_ai_config_${pairCode}`, JSON.stringify(cfg));
+        }
+        return cfg;
+      }
+    }
+  } catch (err) {
+    console.warn('拉取房间共享 AI 配置异常:', err);
+  }
+  return null;
+}
+
+/**
+ * 清除房间或本地存储的 AI 配置
+ */
+export async function clearRoomAIConfig(
+  pairCode?: string,
+  broadcastFn?: (event: string, payload?: any) => void
+): Promise<void> {
+  if (typeof window !== 'undefined') {
+    localStorage.removeItem(STORAGE_KEY);
+    if (pairCode) {
+      localStorage.removeItem(`duo_room_ai_config_${pairCode}`);
+    }
+  }
+
+  if (isSupabaseConfigured && pairCode) {
+    if (broadcastFn) {
+      try {
+        broadcastFn('ROOM:AI_CONFIG_CLEAR', { pairCode });
+      } catch (_) {}
+    }
+    try {
+      await supabase
+        .from('user_status')
+        .delete()
+        .eq('user_id', `room_ai_config_${pairCode}`);
+    } catch (_) {}
+  }
+}
+
+/**
  * 清理本地存储的 AI 配置
  */
 export function clearAIConfig(): void {
-  if (typeof window === 'undefined') return;
-  localStorage.removeItem(STORAGE_KEY);
+  clearRoomAIConfig();
 }
 
 /**
  * 判断是否已配置可用 AI
  */
-export function isAIConfigured(): boolean {
-  const config = getAIConfig();
+export function isAIConfigured(pairCode?: string): boolean {
+  const config = getAIConfig(pairCode);
   return config.provider !== 'none' && !!config.apiKey;
 }
 
 /**
  * 获取友好的模型展示名称
  */
-export function getAIModelDisplayName(): string {
-  const config = getAIConfig();
+export function getAIModelDisplayName(pairCode?: string): string {
+  const config = getAIConfig(pairCode);
   if (config.provider === 'openai') {
     if (config.model.includes('deepseek')) return 'DeepSeek';
     return config.model;
   }
   if (config.provider === 'gemini') {
-    return 'Google Gemini';
+    return 'Gemini';
   }
   return '未配置';
 }

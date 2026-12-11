@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import { usePairAuth } from '@/context/PairAuthContext';
 import {
@@ -41,7 +42,9 @@ import {
   ChevronUp,
   Loader2,
 } from 'lucide-react';
-import AISettingsModal from '@/components/guess/AISettingsModal';
+const GlobalSettingsModal = dynamic(() => import('@/components/common/GlobalSettingsModal'), {
+  ssr: false,
+});
 import {
   isAIConfigured,
   getAIModelDisplayName,
@@ -56,7 +59,19 @@ import {
 
 export default function GuessPage() {
   const router = useRouter();
-  const { pairCode, userId, nickname, room, isPaired, isHost, partnerNickname, isLoading } = usePairAuth();
+  const {
+    pairCode,
+    userId,
+    nickname,
+    room,
+    isPaired,
+    isHost,
+    partnerNickname,
+    isLoading,
+    reconnectTick,
+    sendBroadcast,
+    onBroadcast,
+  } = usePairAuth();
 
   // 会话状态
   const [session, setSession] = useState<GuessSession | null>(null);
@@ -116,18 +131,25 @@ export default function GuessPage() {
   }, [isLoading, pairCode, router]);
 
   const refreshAIStatus = useCallback(() => {
-    setAiModelName(getAIModelDisplayName());
-  }, []);
+    setAiModelName(getAIModelDisplayName(pairCode || undefined));
+  }, [pairCode]);
 
   useEffect(() => {
     refreshAIStatus();
+    if (typeof window === 'undefined') return;
+    const handler = () => refreshAIStatus();
+    window.addEventListener('duo_ai_config_updated', handler);
+    return () => window.removeEventListener('duo_ai_config_updated', handler);
   }, [refreshAIStatus]);
+
+  const selectedThemeRef = useRef(selectedTheme);
+  selectedThemeRef.current = selectedTheme;
 
   const initOrFetchSession = useCallback(async () => {
     if (!pairCode) return;
 
     if (!isSupabaseConfigured) {
-      const localWords = getRandomWords(4, selectedTheme);
+      const localWords = getRandomWords(4, selectedThemeRef.current);
       setCandidateWords(localWords);
       const mockSession: GuessSession = {
         id: 'mock-guess-session',
@@ -136,7 +158,7 @@ export default function GuessPage() {
         status: 'word_selection',
         master_id: hostId,
         guesser_id: guestId,
-        theme: selectedTheme,
+        theme: selectedThemeRef.current,
         secret_word: null,
         secret_word_category: null,
         secret_word_note: null,
@@ -181,19 +203,23 @@ export default function GuessPage() {
         }
 
         setSession(sessionObj);
-        const { data: qList } = await supabase
-          .from('guess_questions')
-          .select('*')
-          .eq('session_id', activeSession.id)
-          .order('question_number', { ascending: true });
-        setQuestions((qList as GuessQuestion[]) || []);
 
-        const { data: rList } = await supabase
-          .from('guess_records')
-          .select('*')
-          .eq('session_id', activeSession.id)
-          .order('created_at', { ascending: true });
-        setRecords((rList as GuessRecord[]) || []);
+        // 并发查询问题与猜词记录，消除串行瀑布流
+        const [qRes, rRes] = await Promise.all([
+          supabase
+            .from('guess_questions')
+            .select('*')
+            .eq('session_id', activeSession.id)
+            .order('question_number', { ascending: true }),
+          supabase
+            .from('guess_records')
+            .select('*')
+            .eq('session_id', activeSession.id)
+            .order('created_at', { ascending: true }),
+        ]);
+
+        setQuestions((qRes.data as GuessQuestion[]) || []);
+        setRecords((rRes.data as GuessRecord[]) || []);
       } else {
         const { data: newSession } = await supabase
           .from('guess_sessions')
@@ -203,7 +229,7 @@ export default function GuessPage() {
             status: 'word_selection',
             master_id: hostId,
             guesser_id: guestId,
-            theme: selectedTheme,
+            theme: selectedThemeRef.current,
           })
           .select()
           .single();
@@ -217,57 +243,74 @@ export default function GuessPage() {
     } finally {
       setLoading(false);
     }
-  }, [pairCode, hostId, guestId, selectedTheme]);
+  }, [pairCode, hostId, guestId]);
 
   useEffect(() => {
     initOrFetchSession();
-  }, [initOrFetchSession]);
+  }, [initOrFetchSession, reconnectTick]);
 
   useEffect(() => {
     setCandidateWords(getRandomWords(4, selectedTheme));
   }, [selectedTheme]);
 
+  // 订阅全局单频道 GUESS:STATE_UPDATE（支持增量按 id 幂等合并）
   useEffect(() => {
     if (!pairCode) return;
 
-    const channel = supabase.channel(`guess_channel_${pairCode}`);
+    const unsub = onBroadcast('GUESS:STATE_UPDATE', (payload: {
+      session?: GuessSession | null;
+      question?: GuessQuestion;
+      record?: GuessRecord;
+      reset?: boolean;
+      sound?: 'ding' | 'victory';
+    }) => {
+      if (!payload) return;
+      if (payload.session) setSession(payload.session);
+      if (payload.reset) {
+        setQuestions([]);
+        setRecords([]);
+      }
+      if (payload.question) {
+        const incomingQ = payload.question;
+        setQuestions((prev) => {
+          const idx = prev.findIndex(
+            (q) => q.id === incomingQ.id || q.question_number === incomingQ.question_number
+          );
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = incomingQ;
+            return next;
+          }
+          return [...prev, incomingQ];
+        });
+      }
+      if (payload.record) {
+        const incomingR = payload.record;
+        setRecords((prev) => {
+          if (prev.some((r) => r.id === incomingR.id)) return prev;
+          return [...prev, incomingR];
+        });
+      }
 
-    channel
-      .on('broadcast', { event: 'GUESS_STATE_UPDATE' }, (payload) => {
-        if (payload.payload?.session) setSession(payload.payload.session);
-        if (payload.payload?.questions) setQuestions(payload.payload.questions);
-        if (payload.payload?.records) setRecords(payload.payload.records);
-
-        if (payload.payload?.sound === 'ding') soundEffects.playDing();
-        if (payload.payload?.sound === 'victory') {
-          soundEffects.playVictory();
-          confetti({ particleCount: 120, spread: 80, origin: { y: 0.6 } });
-        }
-      })
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [pairCode]);
-
-  const broadcastUpdate = (
-    updatedSession?: GuessSession | null,
-    updatedQuestions?: GuessQuestion[],
-    updatedRecords?: GuessRecord[],
-    sound?: 'ding' | 'victory'
-  ) => {
-    if (!pairCode) return;
-    supabase.channel(`guess_channel_${pairCode}`).send({
-      type: 'broadcast',
-      event: 'GUESS_STATE_UPDATE',
-      payload: {
-        session: updatedSession ?? session,
-        questions: updatedQuestions ?? questions,
-        records: updatedRecords ?? records,
-        sound,
-      },
+      if (payload.sound === 'ding') soundEffects.playDing();
+      if (payload.sound === 'victory') {
+        soundEffects.playVictory();
+        confetti({ particleCount: 120, spread: 80, origin: { y: 0.6 } });
+      }
     });
+
+    return () => unsub();
+  }, [pairCode, onBroadcast]);
+
+  const broadcastDelta = (delta: {
+    session?: GuessSession | null;
+    question?: GuessQuestion;
+    record?: GuessRecord;
+    reset?: boolean;
+    sound?: 'ding' | 'victory';
+  }) => {
+    if (!pairCode) return;
+    sendBroadcast('GUESS:STATE_UPDATE', delta);
   };
 
   const handleCategoryChange = (theme: string) => {
@@ -302,7 +345,7 @@ export default function GuessPage() {
     }
 
     soundEffects.playPop();
-    broadcastUpdate(updated, questions, records, 'ding');
+    broadcastDelta({ session: updated, sound: 'ding' });
   };
 
   const handleAskQuestion = async (text: string) => {
@@ -330,7 +373,7 @@ export default function GuessPage() {
     setSubmitting(false);
 
     soundEffects.playPop();
-    broadcastUpdate(nextSession, nextQuestions, records, 'ding');
+    broadcastDelta({ session: nextSession, question: newQ, sound: 'ding' });
 
     if (isSupabaseConfigured) {
       await supabase.from('guess_questions').insert({
@@ -348,13 +391,21 @@ export default function GuessPage() {
 
   const handleAnswerQuestion = async (qId: string, ans: AnswerType) => {
     if (!session) return;
-    const nextQuestions = questions.map((q) =>
-      q.id === qId ? { ...q, answer: ans, answered_at: new Date().toISOString() } : q
-    );
+    const answeredAt = new Date().toISOString();
+    let updatedQ: GuessQuestion | undefined;
+    const nextQuestions = questions.map((q) => {
+      if (q.id === qId) {
+        updatedQ = { ...q, answer: ans, answered_at: answeredAt };
+        return updatedQ;
+      }
+      return q;
+    });
 
     setQuestions(nextQuestions);
     soundEffects.playDing();
-    broadcastUpdate(session, nextQuestions, records, 'ding');
+    if (updatedQ) {
+      broadcastDelta({ question: updatedQ, sound: 'ding' });
+    }
 
     if (isSupabaseConfigured) {
       await supabase
@@ -403,7 +454,11 @@ export default function GuessPage() {
     setGuessInput('');
     setSubmitting(false);
 
-    broadcastUpdate(nextSession, questions, nextRecords, isCorrect ? 'victory' : 'ding');
+    broadcastDelta({
+      session: nextSession,
+      record: newRecord,
+      sound: isCorrect ? 'victory' : 'ding',
+    });
 
     if (isSupabaseConfigured) {
       await supabase.from('guess_records').insert({
@@ -571,7 +626,7 @@ export default function GuessPage() {
     const nextQuestions = [...questions, hintQ];
     setQuestions(nextQuestions);
     soundEffects.playDing();
-    broadcastUpdate(session, nextQuestions, records, 'ding');
+    broadcastDelta({ question: hintQ, sound: 'ding' });
 
     if (isSupabaseConfigured) {
       await supabase.from('guess_questions').insert({
@@ -598,7 +653,7 @@ export default function GuessPage() {
     };
     setSession(nextSession);
     soundEffects.playPop();
-    broadcastUpdate(nextSession, questions, records, 'ding');
+    broadcastDelta({ session: nextSession, sound: 'ding' });
 
     if (isSupabaseConfigured) {
       await supabase
@@ -644,7 +699,7 @@ export default function GuessPage() {
     setFactChecks({});
     setCandidateWords(getRandomWords(4, selectedTheme));
     soundEffects.playDing();
-    broadcastUpdate(restartedSession, [], [], 'ding');
+    broadcastDelta({ session: restartedSession, reset: true, sound: 'ding' });
 
     if (isSupabaseConfigured) {
       await supabase.from('guess_sessions').insert({
@@ -688,7 +743,7 @@ export default function GuessPage() {
     setQuestions([]);
     setRecords([]);
     soundEffects.playDing();
-    broadcastUpdate(updatedSession, [], [], 'ding');
+    broadcastDelta({ session: updatedSession, reset: true, sound: 'ding' });
 
     if (isSupabaseConfigured) {
       if (session) {
@@ -746,7 +801,7 @@ export default function GuessPage() {
     setFactChecks({});
     setCandidateWords(getRandomWords(4, selectedTheme));
     soundEffects.playDing();
-    broadcastUpdate(nextSession, [], [], 'ding');
+    broadcastDelta({ session: nextSession, reset: true, sound: 'ding' });
 
     if (isSupabaseConfigured) {
       await supabase.from('guess_sessions').insert({
@@ -1428,12 +1483,14 @@ export default function GuessPage() {
         </div>
       )}
 
-      {/* AI 密钥设置弹窗 */}
-      <AISettingsModal
-        isOpen={showAISettings}
-        onClose={() => setShowAISettings(false)}
-        onConfigSaved={refreshAIStatus}
-      />
+      {/* 懒加载全局共享 AI 密钥设置弹窗 */}
+      {showAISettings && (
+        <GlobalSettingsModal
+          isOpen={showAISettings}
+          onClose={() => setShowAISettings(false)}
+          onConfigSaved={refreshAIStatus}
+        />
+      )}
     </div>
   );
 }

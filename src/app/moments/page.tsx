@@ -156,7 +156,17 @@ const MOOD_OPTIONS = [
 
 export default function MomentsPage() {
   const router = useRouter();
-  const { pairCode, userId, role, nickname, partnerNickname, isLoading } = usePairAuth();
+  const {
+    pairCode,
+    userId,
+    role,
+    nickname,
+    partnerNickname,
+    isLoading,
+    reconnectTick,
+    sendBroadcast,
+    onBroadcast,
+  } = usePairAuth();
 
   // 数据集合（持久化缓存优先）
   const [posts, setPosts] = useState<CouplePost[]>([]);
@@ -164,6 +174,8 @@ export default function MomentsPage() {
   const [badgeLogs, setBadgeLogs] = useState<BadgeLog[]>([]);
   const [reactions, setReactions] = useState<PostReaction[]>([]);
   const [partnerStatus, setPartnerStatus] = useState<UserStatus | null>(null);
+  const [hasMorePosts, setHasMorePosts] = useState<boolean>(false);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
 
   // 底部输入表单状态
   const [content, setContent] = useState('');
@@ -184,7 +196,7 @@ export default function MomentsPage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
-  const channelRef = useRef<any>(null);
+  const skipAutoScrollRef = useRef<boolean>(false);
 
   const partnerUserId = pairCode ? `pair_${pairCode}_${role === 'host' ? 'guest' : 'host'}` : '';
 
@@ -237,13 +249,13 @@ export default function MomentsPage() {
     if (!isLoading && !pairCode) router.replace('/');
   }, [isLoading, pairCode, router]);
 
-  // 1. 初始化拉取并与 Supabase 同步更新
+  // 1. 初始化并发拉取 5 张表并与 Supabase 同步更新（最近 30 条分页）
   const fetchAllData = useCallback(async () => {
     if (!pairCode) return;
 
     if (!isSupabaseConfigured) {
-      // 演示备用数据
-      if (posts.length === 0) {
+      setPosts((prev) => {
+        if (prev.length > 0) return prev;
         const initialMock: CouplePost = {
           id: 'mock-1',
           pair_code: pairCode,
@@ -254,107 +266,107 @@ export default function MomentsPage() {
           post_type: 'normal',
           created_at: new Date().toISOString(),
         };
-        setPosts([initialMock]);
         try {
           localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify([initialMock]));
         } catch (_) {}
-      }
+        return [initialMock];
+      });
       setLoading(false);
       return;
     }
 
     try {
-      // 按时间正序拉取对话记录（旧的在上，新的在下）
-      const { data: postsData } = await supabase
-        .from('couple_posts')
-        .select('*')
-        .eq('pair_code', pairCode)
-        .order('created_at', { ascending: true });
-
-      if (postsData && postsData.length > 0) {
-        setPosts(postsData as CouplePost[]);
-        try {
-          localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify(postsData));
-        } catch (_) {}
-      }
-
-      // 徽章与资产（独立容错）
-      try {
-        const { data: balanceData, error: bErr } = await supabase
-          .from('badge_balances')
+      const [postsRes, balanceRes, logsRes, reactionRes, statusRes] = await Promise.all([
+        supabase
+          .from('couple_posts')
           .select('*')
-          .eq('pair_code', pairCode);
-        if (balanceData) {
-          setBalances(balanceData as BadgeBalance[]);
-          try {
-            localStorage.setItem(`duo_moments_balances_${pairCode}`, JSON.stringify(balanceData));
-          } catch (_) {}
-        } else if (bErr && (bErr.code === 'PGRST205' || (bErr as any).status === 404)) {
-          console.warn('提示: badge_balances 表尚未在 Supabase 中创建，请执行 supabase/migration_v3_moments.sql');
-        }
-      } catch (e) {
-        console.warn('拉取 badge_balances 异常:', e);
-      }
-
-      try {
-        const { data: logsData, error: lErr } = await supabase
+          .eq('pair_code', pairCode)
+          .order('created_at', { ascending: false })
+          .limit(30),
+        supabase.from('badge_balances').select('*').eq('pair_code', pairCode),
+        supabase
           .from('badge_logs')
           .select('*')
           .eq('pair_code', pairCode)
           .order('created_at', { ascending: false })
-          .limit(50);
-        if (logsData) {
-          setBadgeLogs(logsData as BadgeLog[]);
-          try {
-            localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(logsData));
-          } catch (_) {}
-        } else if (lErr && (lErr.code === 'PGRST205' || (lErr as any).status === 404)) {
-          console.warn('提示: badge_logs 表尚未在 Supabase 中创建，请执行 supabase/migration_v3_moments.sql');
-        }
-      } catch (e) {
-        console.warn('拉取 badge_logs 异常:', e);
+          .limit(50),
+        supabase.from('post_reactions').select('*').eq('pair_code', pairCode),
+        supabase.from('user_status').select('*').eq('user_id', partnerUserId).maybeSingle(),
+      ]);
+
+      if (postsRes.data) {
+        const ordered = ([...postsRes.data] as CouplePost[]).reverse();
+        setPosts(ordered);
+        setHasMorePosts(postsRes.data.length >= 30);
+        try {
+          localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify(ordered));
+        } catch (_) {}
       }
 
-      // 表态（独立容错）
-      try {
-        const { data: reactionData, error: rErr } = await supabase
-          .from('post_reactions')
-          .select('*')
-          .eq('pair_code', pairCode);
-        if (reactionData) {
-          setReactions(reactionData as PostReaction[]);
-        } else if (rErr && (rErr.code === 'PGRST205' || (rErr as any).status === 404)) {
-          console.warn('提示: post_reactions 表尚未在 Supabase 中创建，请执行 supabase/migration_v3_moments.sql');
-        }
-      } catch (e) {
-        console.warn('拉取 post_reactions 异常:', e);
+      if (balanceRes.data) {
+        setBalances(balanceRes.data as BadgeBalance[]);
+        try {
+          localStorage.setItem(`duo_moments_balances_${pairCode}`, JSON.stringify(balanceRes.data));
+        } catch (_) {}
       }
 
-      // 对方状态（独立容错）
-      try {
-        const { data: statusData, error: sErr } = await supabase
-          .from('user_status')
-          .select('*')
-          .eq('user_id', partnerUserId)
-          .maybeSingle();
-        if (statusData) {
-          setPartnerStatus(statusData as UserStatus);
-        } else if (sErr && (sErr.code === 'PGRST205' || (sErr as any).status === 404)) {
-          console.warn('提示: user_status 表尚未在 Supabase 中创建，请执行 supabase/migration_v3_moments.sql');
-        }
-      } catch (e) {
-        console.warn('拉取 user_status 异常:', e);
+      if (logsRes.data) {
+        setBadgeLogs(logsRes.data as BadgeLog[]);
+        try {
+          localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(logsRes.data));
+        } catch (_) {}
+      }
+
+      if (reactionRes.data) {
+        setReactions(reactionRes.data as PostReaction[]);
+      }
+
+      if (statusRes.data) {
+        setPartnerStatus(statusRes.data as UserStatus);
       }
     } catch (e) {
-      console.error('拉取空间数据异常:', e);
+      console.error('并发拉取空间数据异常:', e);
     } finally {
       setLoading(false);
     }
-  }, [pairCode, partnerUserId, partnerNickname, posts.length]);
+  }, [pairCode, partnerUserId, partnerNickname]);
 
   useEffect(() => {
     fetchAllData();
-  }, [fetchAllData]);
+  }, [fetchAllData, reconnectTick]);
+
+  // 增量加载更早的历史动态
+  const loadOlderPosts = useCallback(async () => {
+    if (!pairCode || !isSupabaseConfigured || loadingMore || posts.length === 0) return;
+    const oldestTime = posts[0].created_at;
+    setLoadingMore(true);
+    try {
+      const { data } = await supabase
+        .from('couple_posts')
+        .select('*')
+        .eq('pair_code', pairCode)
+        .lt('created_at', oldestTime)
+        .order('created_at', { ascending: false })
+        .limit(30);
+
+      if (data && data.length > 0) {
+        const olderOrdered = ([...data] as CouplePost[]).reverse();
+        skipAutoScrollRef.current = true;
+        setPosts((prev) => {
+          const existingIds = new Set(prev.map((p) => p.id));
+          const uniqueOlder = olderOrdered.filter((p) => !existingIds.has(p.id));
+          return [...uniqueOlder, ...prev];
+        });
+        setHasMorePosts(data.length >= 30);
+      } else {
+        setHasMorePosts(false);
+      }
+    } catch (err) {
+      console.warn('加载更早记录失败:', err);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [pairCode, loadingMore, posts]);
 
   // 2. 聊天消息自动吸底与引用跳转
   const scrollToBottom = useCallback((smooth = true) => {
@@ -378,214 +390,144 @@ export default function MomentsPage() {
   }, []);
 
   useEffect(() => {
+    if (skipAutoScrollRef.current) {
+      skipAutoScrollRef.current = false;
+      return;
+    }
     scrollToBottom(false);
   }, [posts.length, scrollToBottom]);
 
-  // 3. Supabase Realtime 订阅（采用 Broadcast 极速广播 + Postgres Changes 双重保障）
+  // 3. 通过全局唯一房间通道订阅 MOMENTS:* 广播事件（彻底淘汰独立通道与 postgres_changes）
   useEffect(() => {
     if (!pairCode || !isSupabaseConfigured) return;
 
-    const channel = supabase
-      .channel(`moments_chat_${pairCode}`)
-      // A. 极速广播新消息（<30ms 毫秒级直达对方屏幕，解决对方收不到消息问题）
-      .on('broadcast', { event: 'MOMENTS_NEW_POST' }, ({ payload }) => {
-        if (!payload || !payload.id) return;
-        setPosts((prev) => {
-          if (prev.some((p) => p.id === payload.id)) return prev;
-          const next = [...prev, payload as CouplePost];
-          try {
-            localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify(next));
-          } catch (_) {}
-          return next;
-        });
-        soundEffects.playPop();
-        setTimeout(() => scrollToBottom(true), 60);
-      })
-      // B. 极速广播删除消息
-      .on('broadcast', { event: 'MOMENTS_DELETE_POST' }, ({ payload }) => {
-        if (!payload?.postId) return;
-        setPosts((prev) => {
-          const next = prev.filter((p) => p.id !== payload.postId);
-          try {
-            localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify(next));
-          } catch (_) {}
-          return next;
-        });
-      })
-      // C. 极速广播徽章增减变动（双方余额与账本流水同步刷新，附带撒花振动）
-      .on('broadcast', { event: 'MOMENTS_BADGE_UPDATE' }, ({ payload }) => {
-        if (!payload) return;
-        const { receiverId, badgeType, delta, log } = payload;
-        setBalances((prev) => {
-          const next = [...prev];
-          const idx = next.findIndex((b) => b.user_id === receiverId && b.badge_type === badgeType);
-          if (idx >= 0) {
-            next[idx] = {
-              ...next[idx],
-              count: Math.max(0, next[idx].count + delta),
-              updated_at: new Date().toISOString(),
-            };
-          } else {
-            next.push({
-              pair_code: pairCode,
-              user_id: receiverId,
-              badge_type: badgeType,
-              count: Math.max(0, delta),
-              updated_at: new Date().toISOString(),
-            });
-          }
-          try {
-            localStorage.setItem(`duo_moments_balances_${pairCode}`, JSON.stringify(next));
-          } catch (_) {}
-          return next;
-        });
+    const unsubNewPost = onBroadcast('MOMENTS:NEW_POST', (payload) => {
+      if (!payload || !payload.id) return;
+      setPosts((prev) => {
+        if (prev.some((p) => p.id === payload.id)) return prev;
+        const next = [...prev, payload as CouplePost];
+        try {
+          localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify(next));
+        } catch (_) {}
+        return next;
+      });
+      soundEffects.playPop();
+      setTimeout(() => scrollToBottom(true), 60);
+    });
 
-        if (log) {
-          setBadgeLogs((prev) => {
-            if (prev.some((l) => l.id === log.id)) return prev;
-            const nextLogs = [log, ...prev];
-            try {
-              localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(nextLogs));
-            } catch (_) {}
-            return nextLogs;
+    const unsubImageReady = onBroadcast('MOMENTS:IMAGE_READY', (payload) => {
+      if (!payload?.postId || !payload?.imageUrl) return;
+      setPosts((prev) => {
+        const next = prev.map((p) =>
+          p.id === payload.postId ? { ...p, image_url: payload.imageUrl } : p
+        );
+        try {
+          localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify(next));
+        } catch (_) {}
+        return next;
+      });
+    });
+
+    const unsubDeletePost = onBroadcast('MOMENTS:DELETE_POST', (payload) => {
+      if (!payload?.postId) return;
+      setPosts((prev) => {
+        const next = prev.filter((p) => p.id !== payload.postId);
+        try {
+          localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify(next));
+        } catch (_) {}
+        return next;
+      });
+    });
+
+    const unsubBadgeUpdate = onBroadcast('MOMENTS:BADGE_UPDATE', (payload) => {
+      if (!payload) return;
+      const { receiverId, badgeType, delta, log } = payload;
+      setBalances((prev) => {
+        const next = [...prev];
+        const idx = next.findIndex((b) => b.user_id === receiverId && b.badge_type === badgeType);
+        if (idx >= 0) {
+          next[idx] = {
+            ...next[idx],
+            count: Math.max(0, next[idx].count + delta),
+            updated_at: new Date().toISOString(),
+          };
+        } else {
+          next.push({
+            pair_code: pairCode,
+            user_id: receiverId,
+            badge_type: badgeType,
+            count: Math.max(0, delta),
+            updated_at: new Date().toISOString(),
           });
         }
+        try {
+          localStorage.setItem(`duo_moments_balances_${pairCode}`, JSON.stringify(next));
+        } catch (_) {}
+        return next;
+      });
 
-        if (receiverId === userId) {
+      if (log) {
+        setBadgeLogs((prev) => {
+          if (prev.some((l) => l.id === log.id)) return prev;
+          const nextLogs = [log, ...prev];
           try {
-            confetti({ particleCount: 35, spread: 60, origin: { y: 0.5 }, ticks: 120 });
+            localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(nextLogs));
           } catch (_) {}
-          try {
-            soundEffects.playVictory();
-          } catch (_) {}
-          try {
-            if (typeof navigator !== 'undefined' && navigator.vibrate) {
-              navigator.vibrate([30, 40, 30]);
-            }
-          } catch (_) {}
-        }
-      })
-      // D. 极速广播状态打卡
-      .on('broadcast', { event: 'MOMENTS_STATUS_UPDATE' }, ({ payload }) => {
-        if (payload && payload.user_id === partnerUserId) {
-          setPartnerStatus(payload);
-        }
-      })
-      // E. 极速广播表态更新
-      .on('broadcast', { event: 'MOMENTS_REACTION_UPDATE' }, ({ payload }) => {
-        if (!payload) return;
-        if (payload.action === 'add' && payload.newReaction) {
-          setReactions((prev) => {
-            if (prev.some((r) => r.id === payload.newReaction.id)) return prev;
-            return [...prev, payload.newReaction];
-          });
-        } else if (payload.action === 'remove') {
-          setReactions((prev) =>
-            prev.filter(
-              (r) =>
-                !(
-                  r.post_id === payload.postId &&
-                  r.user_id === payload.userId &&
-                  r.emoji === payload.emoji
-                )
-            )
-          );
-        }
-      })
-      // Postgres Changes 数据库变更保底监听
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'couple_posts', filter: `pair_code=eq.${pairCode}` },
-        (payload) => {
-          if (payload.eventType === 'INSERT' && payload.new) {
-            setPosts((prev) => {
-              if (prev.some((p) => p.id === payload.new.id)) return prev;
-              const next = [...prev, payload.new as CouplePost];
-              try {
-                localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify(next));
-              } catch (_) {}
-              return next;
-            });
-            soundEffects.playPop();
-            setTimeout(() => scrollToBottom(true), 60);
-          } else if (payload.eventType === 'DELETE' && payload.old) {
-            setPosts((prev) => {
-              const next = prev.filter((p) => p.id !== payload.old.id);
-              try {
-                localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify(next));
-              } catch (_) {}
-              return next;
-            });
-          }
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'badge_balances', filter: `pair_code=eq.${pairCode}` },
-        (payload) => {
-          if (payload.new) {
-            setBalances((prev) => {
-              const updated = payload.new as BadgeBalance;
-              const idx = prev.findIndex(
-                (b) => b.user_id === updated.user_id && b.badge_type === updated.badge_type
-              );
-              if (idx >= 0) {
-                const next = [...prev];
-                next[idx] = updated;
-                return next;
-              }
-              return [...prev, updated];
-            });
-          }
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'badge_logs', filter: `pair_code=eq.${pairCode}` },
-        (payload) => {
-          if (payload.eventType === 'INSERT' && payload.new) {
-            setBadgeLogs((prev) => {
-              if (prev.some((l) => l.id === payload.new.id)) return prev;
-              const next = [payload.new as BadgeLog, ...prev];
-              try {
-                localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(next));
-              } catch (_) {}
-              return next;
-            });
-          }
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'post_reactions', filter: `pair_code=eq.${pairCode}` },
-        () => {
-          supabase
-            .from('post_reactions')
-            .select('*')
-            .eq('pair_code', pairCode)
-            .then(({ data }) => {
-              if (data) setReactions(data as PostReaction[]);
-            });
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'user_status', filter: `pair_code=eq.${pairCode}` },
-        (payload) => {
-          if (payload.new && (payload.new as UserStatus).user_id === partnerUserId) {
-            setPartnerStatus(payload.new as UserStatus);
-          }
-        }
-      )
-      .subscribe();
+          return nextLogs;
+        });
+      }
 
-    channelRef.current = channel;
+      if (receiverId === userId) {
+        try {
+          confetti({ particleCount: 35, spread: 60, origin: { y: 0.5 }, ticks: 120 });
+        } catch (_) {}
+        try {
+          soundEffects.playVictory();
+        } catch (_) {}
+        try {
+          if (typeof navigator !== 'undefined' && navigator.vibrate) {
+            navigator.vibrate([30, 40, 30]);
+          }
+        } catch (_) {}
+      }
+    });
+
+    const unsubStatusUpdate = onBroadcast('MOMENTS:STATUS_UPDATE', (payload) => {
+      if (payload && payload.user_id === partnerUserId) {
+        setPartnerStatus(payload);
+      }
+    });
+
+    const unsubReactionUpdate = onBroadcast('MOMENTS:REACTION_UPDATE', (payload) => {
+      if (!payload) return;
+      if (payload.action === 'add' && payload.newReaction) {
+        setReactions((prev) => {
+          if (prev.some((r) => r.id === payload.newReaction.id)) return prev;
+          return [...prev, payload.newReaction];
+        });
+      } else if (payload.action === 'remove') {
+        setReactions((prev) =>
+          prev.filter(
+            (r) =>
+              !(
+                r.post_id === payload.postId &&
+                r.user_id === payload.userId &&
+                r.emoji === payload.emoji
+              )
+          )
+        );
+      }
+    });
 
     return () => {
-      channelRef.current = null;
-      supabase.removeChannel(channel);
+      unsubNewPost();
+      unsubImageReady();
+      unsubDeletePost();
+      unsubBadgeUpdate();
+      unsubStatusUpdate();
+      unsubReactionUpdate();
     };
-  }, [pairCode, partnerUserId, userId, scrollToBottom]);
+  }, [pairCode, partnerUserId, userId, scrollToBottom, onBroadcast]);
 
   // 4. 多文件与剪贴板选图处理（前置自动高效压缩，单图仅约 20~35KB）
   const handleFilesSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -685,47 +627,60 @@ export default function MomentsPage() {
       });
       setTimeout(() => scrollToBottom(true), 40);
 
-      // C. 立即通过 Realtime 广播给对方（图片已压缩至 20~35KB，广播毫秒直达）
-      const targetChannel = channelRef.current || supabase.channel(`moments_chat_${pairCode}`);
-      targetChannel.send({
-        type: 'broadcast',
-        event: 'MOMENTS_NEW_POST',
-        payload: newPost,
-      });
+      // C. 立即通过全局单频道广播给对方（图片已压缩至 20~35KB，广播毫秒直达）
+      sendBroadcast('MOMENTS:NEW_POST', newPost);
 
-      // D. 异步后台落库（尝试上传 Storage，未建桶或超时则无感降级为轻量 DataURL 存入数据库）
+      // D. 异步后台落库与真异步 Storage 上传（超时放宽至 5000ms，拿到 CDN URL 后再广播替换）
       (async () => {
-        let finalImageUrl = initialImageUrl;
+        let finalImageUrl: string | null = initialImageUrl;
+        let hasBucketError = false;
+        let storageUploaded = false;
+
         if (isSupabaseConfigured && imagesToUpload.length > 0) {
           try {
             const uploadTasks = imagesToUpload.map(async (img) => {
-              if (!img.startsWith('data:')) return img;
+              if (!img.startsWith('data:')) return { url: img, bucketErr: false, ok: true };
               const blob = dataUrlToBlob(img);
-              if (!blob) return img;
+              if (!blob) return { url: img, bucketErr: false, ok: false };
               const fileName = `${pairCode}/${Date.now()}_${Math.random().toString(36).substring(7)}.jpg`;
+
               const uploadPromise = supabase.storage
                 .from('chat-media')
                 .upload(fileName, blob, { contentType: 'image/jpeg', upsert: true });
               const timeoutPromise = new Promise<{ data: null; error: Error }>((resolve) =>
-                setTimeout(() => resolve({ data: null, error: new Error('Upload timeout') }), 800)
+                setTimeout(() => resolve({ data: null, error: new Error('STORAGE_TIMEOUT') }), 5000)
               );
+
               const { data: uploadData, error: uploadErr } = await Promise.race([
                 uploadPromise,
                 timeoutPromise,
               ]);
+
               if (!uploadErr && uploadData) {
                 const { data: pubData } = supabase.storage.from('chat-media').getPublicUrl(fileName);
-                if (pubData?.publicUrl) return pubData.publicUrl;
+                if (pubData?.publicUrl) {
+                  return { url: pubData.publicUrl, bucketErr: false, ok: true };
+                }
               }
-              return img;
+
+              const isTimeout = uploadErr?.message === 'STORAGE_TIMEOUT';
+              return { url: img, bucketErr: Boolean(uploadErr && !isTimeout), ok: false };
             });
-            const resolvedUrls = await Promise.all(uploadTasks);
-            if (resolvedUrls.length === 1) {
-              finalImageUrl = resolvedUrls[0];
-            } else if (resolvedUrls.length > 1) {
-              finalImageUrl = JSON.stringify(resolvedUrls);
+
+            const results = await Promise.all(uploadTasks);
+            hasBucketError = results.some((r) => r.bucketErr);
+            storageUploaded = results.every((r) => r.ok);
+
+            if (storageUploaded) {
+              const cdnUrls = results.map((r) => r.url);
+              finalImageUrl = cdnUrls.length === 1 ? cdnUrls[0] : JSON.stringify(cdnUrls);
+            } else if (!hasBucketError) {
+              // 非存储桶明确不可用（如超时），不把 Base64 写入数据库，避免膨胀
+              finalImageUrl = null;
             }
-          } catch (_) {}
+          } catch (_) {
+            hasBucketError = true;
+          }
         }
 
         if (isSupabaseConfigured) {
@@ -740,6 +695,20 @@ export default function MomentsPage() {
             parent_id: parentPostId,
             post_type: newPost.post_type,
           });
+
+          // 若成功拿到 Storage CDN URL，本地替换并通过 MOMENTS:IMAGE_READY 同步队友替换为 CDN 地址
+          if (storageUploaded && finalImageUrl) {
+            setPosts((prev) => {
+              const next = prev.map((p) =>
+                p.id === newId ? { ...p, image_url: finalImageUrl } : p
+              );
+              try {
+                localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify(next));
+              } catch (_) {}
+              return next;
+            });
+            sendBroadcast('MOMENTS:IMAGE_READY', { postId: newId, imageUrl: finalImageUrl });
+          }
         }
       })();
     } catch (err) {
@@ -789,23 +758,14 @@ export default function MomentsPage() {
     } catch (_) {}
 
     // 广播状态打卡与新消息
-    const targetChannel = channelRef.current || supabase.channel(`moments_chat_${pairCode}`);
-    targetChannel.send({
-      type: 'broadcast',
-      event: 'MOMENTS_STATUS_UPDATE',
-      payload: {
-        user_id: userId,
-        pair_code: pairCode,
-        status_icon: icon,
-        status_text: text,
-        updated_at: new Date().toISOString(),
-      },
+    sendBroadcast('MOMENTS:STATUS_UPDATE', {
+      user_id: userId,
+      pair_code: pairCode,
+      status_icon: icon,
+      status_text: text,
+      updated_at: new Date().toISOString(),
     });
-    targetChannel.send({
-      type: 'broadcast',
-      event: 'MOMENTS_NEW_POST',
-      payload: newPost,
-    });
+    sendBroadcast('MOMENTS:NEW_POST', newPost);
 
     if (isSupabaseConfigured) {
       try {
@@ -888,17 +848,12 @@ export default function MomentsPage() {
       return nextLogs;
     });
 
-    // C. 立即通过 WebSocket 广播给对方（同步对方界面的余额与账本流水，杜绝不更新问题）
-    const targetChannel = channelRef.current || supabase.channel(`moments_chat_${pairCode}`);
-    targetChannel.send({
-      type: 'broadcast',
-      event: 'MOMENTS_BADGE_UPDATE',
-      payload: {
-        receiverId,
-        badgeType,
-        delta,
-        log: newLog,
-      },
+    // C. 立即通过全局单频道广播给对方（同步对方界面的余额与账本流水）
+    sendBroadcast('MOMENTS:BADGE_UPDATE', {
+      receiverId,
+      badgeType,
+      delta,
+      log: newLog,
     });
 
     // D. 异步同步到 Supabase 数据库
@@ -954,11 +909,11 @@ export default function MomentsPage() {
 
     if (existing) {
       setReactions((prev) => prev.filter((r) => r.id !== existing.id));
-      const targetChannel = channelRef.current || supabase.channel(`moments_chat_${pairCode}`);
-      targetChannel.send({
-        type: 'broadcast',
-        event: 'MOMENTS_REACTION_UPDATE',
-        payload: { action: 'remove', postId, emoji, userId },
+      sendBroadcast('MOMENTS:REACTION_UPDATE', {
+        action: 'remove',
+        postId,
+        emoji,
+        userId,
       });
       if (isSupabaseConfigured) {
         if (isValidUuid(existing.id)) {
@@ -982,11 +937,11 @@ export default function MomentsPage() {
       };
       setReactions((prev) => [...prev, newReaction]);
       soundEffects.playDing();
-      const targetChannel = channelRef.current || supabase.channel(`moments_chat_${pairCode}`);
-      targetChannel.send({
-        type: 'broadcast',
-        event: 'MOMENTS_REACTION_UPDATE',
-        payload: { action: 'add', postId, emoji, newReaction },
+      sendBroadcast('MOMENTS:REACTION_UPDATE', {
+        action: 'add',
+        postId,
+        emoji,
+        newReaction,
       });
       if (isSupabaseConfigured) {
         await supabase.from('post_reactions').insert({
@@ -1008,12 +963,7 @@ export default function MomentsPage() {
       localStorage.setItem(`duo_moments_posts_${pairCode}`, JSON.stringify(nextPosts));
     } catch (_) {}
 
-    const targetChannel = channelRef.current || supabase.channel(`moments_chat_${pairCode}`);
-    targetChannel.send({
-      type: 'broadcast',
-      event: 'MOMENTS_DELETE_POST',
-      payload: { postId },
-    });
+    sendBroadcast('MOMENTS:DELETE_POST', { postId });
 
     if (isSupabaseConfigured) {
       await supabase.from('couple_posts').delete().eq('id', postId);
@@ -1107,6 +1057,18 @@ export default function MomentsPage() {
         ref={chatScrollRef}
         className="flex-1 min-h-0 overflow-y-auto px-1 sm:px-2 py-2 space-y-3 no-scrollbar"
       >
+        {hasMorePosts && posts.length > 0 && (
+          <div className="flex justify-center pt-1 pb-2">
+            <button
+              type="button"
+              onClick={loadOlderPosts}
+              disabled={loadingMore}
+              className="px-3 py-1 rounded-full bg-white/90 hover:bg-white border border-[#BDC6E3] text-[11px] font-medium text-[#545E79] shadow-2xs transition-colors disabled:opacity-50"
+            >
+              {loadingMore ? '正在加载...' : '加载更早记录'}
+            </button>
+          </div>
+        )}
         {posts.length === 0 ? (
           <div className="py-20 text-center text-slate-400 text-xs font-mono space-y-1">
             <p>还没有聊天记录</p>

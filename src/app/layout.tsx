@@ -21,8 +21,21 @@ export default function RootLayout({
 }: {
   children: React.ReactNode;
 }) {
+  const supabaseOrigin = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const hasValidSupabaseOrigin = Boolean(
+    supabaseOrigin && supabaseOrigin.startsWith('http') && !supabaseOrigin.includes('your-project')
+  );
+
   return (
     <html lang="zh-CN">
+      <head>
+        {hasValidSupabaseOrigin && (
+          <>
+            <link rel="preconnect" href={supabaseOrigin} crossOrigin="anonymous" />
+            <link rel="dns-prefetch" href={supabaseOrigin} />
+          </>
+        )}
+      </head>
       <body className="antialiased min-h-screen flex flex-col bg-[#EEF3FD] text-[#2C3345]">
         <PairAuthProvider>
           <Navbar />

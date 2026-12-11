@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import { usePathname, useRouter } from 'next/navigation';
 import { usePairAuth } from '@/context/PairAuthContext';
 import {
@@ -14,7 +15,12 @@ import {
   Palette,
   HelpCircle,
   Activity,
+  Settings,
 } from 'lucide-react';
+
+const GlobalSettingsModal = dynamic(() => import('@/components/common/GlobalSettingsModal'), {
+  ssr: false,
+});
 
 export function Navbar() {
   const router = useRouter();
@@ -22,6 +28,7 @@ export function Navbar() {
   const { pairCode, isPaired, partnerOnline, partnerNickname, unbind, role } = usePairAuth();
   const [copied, setCopied] = useState(false);
   const [showUnbindModal, setShowUnbindModal] = useState(false);
+  const [showGlobalSettings, setShowGlobalSettings] = useState(false);
 
   if (!pairCode) return null;
 
@@ -128,6 +135,15 @@ export function Navbar() {
               </span>
             </div>
 
+            {/* 全局设置（API Key 房间共享） */}
+            <button
+              onClick={() => setShowGlobalSettings(true)}
+              title="全局设置与共享 AI"
+              className="p-1 rounded-md hover:bg-[#3D465C] text-slate-300 hover:text-[#D8E2FD] transition-colors"
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+
             {/* 切换房间 / 退出 */}
             <button
               onClick={() => setShowUnbindModal(true)}
@@ -139,6 +155,19 @@ export function Navbar() {
           </div>
         </div>
       </header>
+
+      {/* 懒加载全局设置弹窗 */}
+      {showGlobalSettings && (
+        <GlobalSettingsModal
+          isOpen={showGlobalSettings}
+          onClose={() => setShowGlobalSettings(false)}
+          onConfigSaved={() => {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('duo_ai_config_updated'));
+            }
+          }}
+        />
+      )}
 
       {/* 退出绑定确认弹窗 */}
       {showUnbindModal && (
