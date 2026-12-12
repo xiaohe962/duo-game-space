@@ -6,24 +6,17 @@
 - **架构铁律**：100% Next.js 纯静态导出（`output: 'export'`，`images: { unoptimized: true }`），零服务端 API 路由与 SSR。
 - **自动推送机制**：本地 `npm run build` 预检通过后，自动提交并 push 到 GitHub `main` 分支。
 
-## 2. 本轮完成：联机稳定性、跨海延迟与存储并发深度调优
-1. **阶段一（边缘缓存、反代净化与动静分离）**：
-   - 静态缓存 `/_next/static/*` 下沉至 `public/_headers`（`immutable` 零 Worker 计费）；`wrangler.toml` `run_worker_first` 收敛至 `["/sb-proxy/*"]`；
-   - `worker.js` 转发前剥离 `cf-*`、`x-forwarded-*` 等上游冲突头，消除同源 CF 反代 Error 1000 / WAF 拦截；
-   - `client.ts` 支持 `NEXT_PUBLIC_SUPABASE_WS_DIRECT='true'` 动静分离（REST 走 `/sb-proxy`，WebSocket 直连源站）；`layout.tsx` 仅在非代理或 WS 直连时按需注入 `preconnect`。
-2. **阶段二（移动端防反杀、5s 环形缓存与上线对账）**：
-   - `PairAuthContext` 新增 `hiddenAtRef` 与 `document.visibilityState !== 'hidden'` 校验，阻止 iOS/微信冻结定时器唤醒反杀新连接；
-   - 新增 5 秒状态事件缓存 `recentEventsRef`，新挂载监听器立即回放未过期状态帧；`partnerOnline` 变 `true` 后延迟 800ms 触发静默对账。
-3. **阶段三（你画我猜整型编码、限流余量与防刷新快照）**：
-   - 微批次间隔由 35ms 调为 45ms（~22fps），`getNormalizedPoint` 改为 `0~10000` 整数编码（渲染统一 `/ 10000`）；
-   - `DRAW:SYNC_RES` 每 80 段分片加入 50ms 间隔防限流；`pointerup`/清屏/撤回触发 3 秒防抖快照写入 `draw_sessions.strokes_snapshot`。
-4. **阶段四（动态空间单阶段图传、缓存保护与收敛查询）**：
-   - 改用本地 `Blob URL` 零等待乐观上屏（卸载/替换自动 `revokeObjectURL`），传毕 Storage（5000ms 超时）后单次 `INSERT` + 单次 `MOMENTS:NEW_POST` 广播；
-   - `persistPostsCache` 限制最近 30 条且剥离 >4KB Base64；`badge_logs` 限 20 条，`post_reactions` 按当页 `postIds` `.in('post_id', ...)` 精确查询。
-5. **阶段五（Guess 单调版本号、原子 RPC 与防撞房）**：
-   - `GUESS:STATE_UPDATE` 附带单调递增逻辑版本号 `rev`，严格丢弃乱序旧帧；
-   - 新增 `supabase/migration_v6_atomic_perf.sql`（含 `draw_sessions.strokes_snapshot` 与 `increment_badge_balance` 原子 RPC）并在 `moments/page.tsx` 接入；
-   - `generateSafe4DigitCode` 过滤四连号/顺子/对称号/高频黑名单并支持撞房自动重试，默认随机非规律 4 位 PIN。
+## 2. 本轮完成：联机边界竞态与资源细节收口（基于 `cf03aa5`）
+1. **GuessWhat 单调时间戳 `rev`（`src/app/guess/page.tsx`）**：
+   - 改用单调递增毫秒时间戳 `Math.max(Date.now(), revRef.current + 1)`，初始化时从数据库 `updated_at`/`created_at` 恢复 `revRef`；`reset: true` 重置指令跳过丢弃拦截。
+2. **动静分离 `Request` 兼容性与持久化外链还原（`src/lib/supabase/client.ts`、`src/app/moments/page.tsx`）**：
+   - `proxiedFetch` 支持 `Request` 入参直接透传 `fetch(nextUrl, initOrReq)`，防止移动端上传 `Blob` 报错 `Body is unusable`；
+   - `normalizeSupabasePublicUrl` 将反代前缀还原为原始 `NEXT_PUBLIC_SUPABASE_URL` 后再写入数据库与广播。
+3. **你画我猜结算清快照与分片去重重绘（`src/app/draw/page.tsx`）**：
+   - 超时/猜中进入 `settled` 时取消 3 秒防抖快照定时器并写入 `strokes_snapshot: null`；
+   - `DRAW:SYNC_RES` 按 `strokeId` + 线段坐标暂存去重，仅在尾片（或 600ms 兜底）统一执行一次 `redrawAll()`。
+4. **防初进房双倍查库与 `pagehide` 加速离线（`src/context/PairAuthContext.tsx`）**：
+   - 新增 `mountedAtRef` 区分初进房与 >3s 后的中途重连再触发 800ms 对账；注册 `pagehide` 立即执行 `channel.untrack()`。
 
-## 3. 验证与构建结论
-- **待办 SQL**：需在 Supabase SQL Editor 执行 `supabase/migration_v5_perf_indexes.sql` 与 `supabase/migration_v6_atomic_perf.sql`。
+## 3. 待办 SQL 与构建验证
+- **待办 SQL**：请在 Supabase SQL Editor 执行 `supabase/migration_v5_perf_indexes.sql` 与 `supabase/migration_v6_atomic_perf.sql`。

@@ -42,26 +42,39 @@ export const effectiveSupabaseUrl =
 
 const proxiedFetch: typeof fetch | undefined = useSplitFetchProxy
   ? (input, init) => {
-      const rewriteUrl = (raw: string) =>
-        raw.startsWith(supabaseUrl)
-          ? `${proxyOriginPrefix}${raw.slice(supabaseUrl.length)}`
-          : raw;
+      const rawUrl =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.toString()
+          : typeof Request !== 'undefined' && input instanceof Request
+          ? input.url
+          : String(input);
 
-      if (typeof input === 'string') {
-        return fetch(rewriteUrl(input), init);
-      }
-      if (input instanceof URL) {
-        return fetch(rewriteUrl(input.toString()), init);
-      }
+      const nextUrl = rawUrl.startsWith(supabaseUrl)
+        ? `${proxyOriginPrefix}${rawUrl.slice(supabaseUrl.length)}`
+        : rawUrl;
+
       if (typeof Request !== 'undefined' && input instanceof Request) {
-        const nextUrl = rewriteUrl(input.url);
         if (nextUrl !== input.url) {
-          return fetch(new Request(nextUrl, input), init);
+          return fetch(nextUrl, (init ?? input) as unknown as RequestInit);
         }
+        return fetch(input, init);
       }
-      return fetch(input, init);
+      return fetch(nextUrl, init);
     }
   : undefined;
+
+/**
+ * 将同域反代拼出的公共资源 URL 还原为标准 Supabase Storage 公开地址，避免数据库绑定反代前缀
+ */
+export function normalizeSupabasePublicUrl(url: string): string {
+  if (!url || !supabaseUrl || !proxyOriginPrefix) return url;
+  if (url.startsWith(proxyOriginPrefix)) {
+    return `${supabaseUrl}${url.slice(proxyOriginPrefix.length)}`;
+  }
+  return url;
+}
 
 // 即使开发者初次未填 key，也初始化安全兜底客户端，防止组件报 undefined 致命崩溃
 export const supabase: SupabaseClient = createClient(

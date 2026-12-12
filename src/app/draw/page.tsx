@@ -142,6 +142,8 @@ export default function DrawPage() {
   const strokeBufferRef = useRef<DrawStrokePayload[]>([]);
   const flushTimerRef = useRef<any>(null);
   const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncStagingRef = useRef<DrawStrokePayload[]>([]);
+  const syncRedrawTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 状态快照 Ref（用于在 resize/timer 等回调中安全读取当前阶段，避免闭包陈旧与不必要的重复触发）
   const sessionRef = useRef<DrawSession | null>(session);
@@ -473,6 +475,10 @@ export default function DrawPage() {
       if (!payload) return;
       if (payload.session) {
         const curSession = sessionRef.current;
+        if (payload.session.status === 'settled' && snapshotTimerRef.current) {
+          clearTimeout(snapshotTimerRef.current);
+          snapshotTimerRef.current = null;
+        }
         if (
           payload.session.status === 'word_selection' ||
           payload.clearCanvas ||
@@ -480,7 +486,12 @@ export default function DrawPage() {
         ) {
           strokeHistoryRef.current = [];
           strokeBufferRef.current = [];
+          syncStagingRef.current = [];
           syncRequestedRoundRef.current = null;
+          if (syncRedrawTimerRef.current) {
+            clearTimeout(syncRedrawTimerRef.current);
+            syncRedrawTimerRef.current = null;
+          }
           const canvas = canvasRef.current;
           if (canvas) {
             const ctx = canvas.getContext('2d');
@@ -528,25 +539,73 @@ export default function DrawPage() {
       }
     });
 
-    // 接收分片恢复画布数据并完整重绘
+    // 接收分片恢复画布数据：基于 strokeId + 线段坐标去重合并，仅在尾片或 600ms 兜底后统一 redrawAll()
+    const flushSyncRedraw = () => {
+      if (syncRedrawTimerRef.current) {
+        clearTimeout(syncRedrawTimerRef.current);
+        syncRedrawTimerRef.current = null;
+      }
+      if (syncStagingRef.current.length === 0) return;
+      const seenKeys = new Set<string>();
+      const merged: DrawStrokePayload[] = [];
+      const pushUnique = (s: DrawStrokePayload) => {
+        const key = `${s.strokeId || ''}:${s.from?.x ?? ''},${s.from?.y ?? ''}:${s.to?.x ?? ''},${s.to?.y ?? ''}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        merged.push(s);
+      };
+      syncStagingRef.current.forEach(pushUnique);
+      strokeHistoryRef.current.forEach(pushUnique);
+      syncStagingRef.current = [];
+      strokeHistoryRef.current = merged;
+      redrawAll();
+    };
+
     const unsubSyncRes = onBroadcast('DRAW:SYNC_RES', (payload: any) => {
       const curSession = sessionRef.current;
       if (!curSession || curSession.status !== 'drawing') return;
       if (payload?.roundNumber && payload.roundNumber !== curSession.round_number) return;
       if (!Array.isArray(payload?.items)) return;
 
-      const decoded = (payload.items as CompactStrokeTuple[]).map(decodeCompactStroke);
       if (payload.chunkIndex === 0) {
-        strokeHistoryRef.current = decoded;
-      } else {
-        strokeHistoryRef.current = [...strokeHistoryRef.current, ...decoded];
+        syncStagingRef.current = [];
       }
-      redrawAll();
+
+      const existingKeys = new Set<string>([
+        ...strokeHistoryRef.current.map(
+          (s) => `${s.strokeId || ''}:${s.from?.x ?? ''},${s.from?.y ?? ''}:${s.to?.x ?? ''},${s.to?.y ?? ''}`
+        ),
+        ...syncStagingRef.current.map(
+          (s) => `${s.strokeId || ''}:${s.from?.x ?? ''},${s.from?.y ?? ''}:${s.to?.x ?? ''},${s.to?.y ?? ''}`
+        ),
+      ]);
+
+      const decoded = (payload.items as CompactStrokeTuple[])
+        .filter((t) => {
+          const key = `${t[0] || ''}:${t[3]},${t[4]}:${t[5]},${t[6]}`;
+          if (existingKeys.has(key)) return false;
+          existingKeys.add(key);
+          return true;
+        })
+        .map(decodeCompactStroke);
+
+      if (decoded.length > 0) {
+        syncStagingRef.current = [...syncStagingRef.current, ...decoded];
+      }
+
+      const totalChunks = typeof payload.totalChunks === 'number' ? payload.totalChunks : 1;
+      if (payload.chunkIndex >= totalChunks - 1) {
+        flushSyncRedraw();
+      } else {
+        if (syncRedrawTimerRef.current) clearTimeout(syncRedrawTimerRef.current);
+        syncRedrawTimerRef.current = setTimeout(flushSyncRedraw, 600);
+      }
     });
 
     return () => {
       if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
       if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
+      if (syncRedrawTimerRef.current) clearTimeout(syncRedrawTimerRef.current);
       unsubStroke();
       unsubGameState();
       unsubSyncReq();
@@ -967,6 +1026,10 @@ export default function DrawPage() {
 
   const handleTimeUp = async () => {
     if (!session) return;
+    if (snapshotTimerRef.current) {
+      clearTimeout(snapshotTimerRef.current);
+      snapshotTimerRef.current = null;
+    }
     const nextSession: DrawSession = {
       ...session,
       status: 'settled',
@@ -978,7 +1041,11 @@ export default function DrawPage() {
     if (isSupabaseConfigured) {
       await supabase
         .from('draw_sessions')
-        .update({ status: 'settled', ended_at: new Date().toISOString() })
+        .update({
+          status: 'settled',
+          ended_at: new Date().toISOString(),
+          strokes_snapshot: null,
+        })
         .eq('id', session.id);
     }
   };
@@ -1157,6 +1224,11 @@ export default function DrawPage() {
     let nextSession = { ...session };
 
     if (isCorrect) {
+      // 取消尚未触发的 3 秒防抖快照定时器
+      if (snapshotTimerRef.current) {
+        clearTimeout(snapshotTimerRef.current);
+        snapshotTimerRef.current = null;
+      }
       // 1. 立即失焦手机端软键盘，杜绝键盘收起动画与 fixed 结算浮层冲突引起卡顿与视口跳动
       if (typeof document !== 'undefined') {
         (document.activeElement as HTMLElement)?.blur();
@@ -1213,6 +1285,7 @@ export default function DrawPage() {
             winner_id: userId,
             scores: nextSession.scores,
             ended_at: new Date().toISOString(),
+            strokes_snapshot: null,
           })
           .eq('id', session.id);
       }

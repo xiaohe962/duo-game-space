@@ -12,7 +12,7 @@ import {
   BadgeType,
   PostType,
 } from '@/lib/types';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase/client';
+import { supabase, isSupabaseConfigured, normalizeSupabasePublicUrl } from '@/lib/supabase/client';
 import { soundEffects } from '@/lib/audio/sound';
 import confetti from 'canvas-confetti';
 import {
@@ -746,7 +746,9 @@ export default function MomentsPage() {
                   const { data: pubData } = supabase.storage
                     .from('chat-media')
                     .getPublicUrl(fileName);
-                  if (pubData?.publicUrl) return pubData.publicUrl;
+                  if (pubData?.publicUrl) {
+                    return normalizeSupabasePublicUrl(pubData.publicUrl);
+                  }
                 }
               } catch (_) {}
               // 超时或 Storage 不可用时降级为压缩 Base64

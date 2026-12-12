@@ -130,6 +130,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
   const isDormantRef = useRef<boolean>(false);
   const prevPartnerOnlineRef = useRef<boolean>(false);
   const partnerSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedAtRef = useRef<number>(Date.now());
   const [channelEpoch, setChannelEpoch] = useState<number>(0);
 
   // 跨设备固定账号哈希
@@ -448,18 +449,39 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    // 移动端 iOS Safari / 微信 WebView 关闭标签页时立即发送 untrack 加速对方感知离线
+    const handlePageHide = () => {
+      if (channelRef.current) {
+        try {
+          channelRef.current.untrack();
+        } catch (_) {}
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', handlePageHide);
+    }
+
     return () => {
       if (bgReleaseTimerRef.current) clearTimeout(bgReleaseTimerRef.current);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pagehide', handlePageHide);
+      }
     };
   }, [pairCode, fetchRoom]);
 
-  // 3.1 队友上线确定性对账：partnerOnline 从 false -> true 时延迟 800ms 触发静默同步
+  // 记录当前房间会话挂载时间，用于区分“初次进房”与“中途重连”
+  useEffect(() => {
+    mountedAtRef.current = Date.now();
+  }, [pairCode]);
+
+  // 3.1 队友上线确定性对账：仅在页面稳定运行 >3 秒后的中途重连时延迟 800ms 触发静默同步，避免双端初进房重复查库
   useEffect(() => {
     const wasOnline = prevPartnerOnlineRef.current;
     prevPartnerOnlineRef.current = partnerOnline;
 
-    if (!wasOnline && partnerOnline && pairCode) {
+    if (!wasOnline && partnerOnline && pairCode && Date.now() - mountedAtRef.current > 3000) {
       if (partnerSyncTimerRef.current) clearTimeout(partnerSyncTimerRef.current);
       partnerSyncTimerRef.current = setTimeout(() => {
         setReconnectTick((prev) => prev + 1);

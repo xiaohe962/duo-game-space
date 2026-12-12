@@ -205,6 +205,12 @@ export default function GuessPage() {
         }
 
         setSession(sessionObj);
+        const sessionTs = new Date(
+          (sessionObj as any).updated_at || sessionObj.created_at || Date.now()
+        ).getTime();
+        if (!Number.isNaN(sessionTs)) {
+          revRef.current = Math.max(revRef.current, sessionTs);
+        }
 
         // 并发查询问题与猜词记录，消除串行瀑布流
         const [qRes, rRes] = await Promise.all([
@@ -238,6 +244,12 @@ export default function GuessPage() {
 
         if (newSession) {
           setSession(newSession as GuessSession);
+          const createdTs = new Date(
+            (newSession as any).updated_at || newSession.created_at || Date.now()
+          ).getTime();
+          if (!Number.isNaN(createdTs)) {
+            revRef.current = Math.max(revRef.current, createdTs);
+          }
         }
       }
     } catch (e) {
@@ -268,7 +280,12 @@ export default function GuessPage() {
       sound?: 'ding' | 'victory';
     }) => {
       if (!payload) return;
-      if (typeof payload.rev === 'number') {
+      if (payload.reset) {
+        revRef.current = Math.max(
+          revRef.current,
+          typeof payload.rev === 'number' ? payload.rev : Date.now()
+        );
+      } else if (typeof payload.rev === 'number') {
         if (payload.rev <= revRef.current) return;
         revRef.current = payload.rev;
       }
@@ -317,10 +334,11 @@ export default function GuessPage() {
     sound?: 'ding' | 'victory';
   }) => {
     if (!pairCode) return;
-    revRef.current += 1;
+    const nextRev = Math.max(Date.now(), revRef.current + 1);
+    revRef.current = nextRev;
     sendBroadcast('GUESS:STATE_UPDATE', {
       ...delta,
-      rev: revRef.current,
+      rev: nextRev,
     });
   };
 
