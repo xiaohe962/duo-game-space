@@ -144,6 +144,8 @@ export default function GuessPage() {
 
   const selectedThemeRef = useRef(selectedTheme);
   selectedThemeRef.current = selectedTheme;
+  // 状态帧单调递增逻辑版本号，防止弱网乱序到达的旧帧覆盖最新问答
+  const revRef = useRef<number>(0);
 
   const initOrFetchSession = useCallback(async () => {
     if (!pairCode) return;
@@ -253,11 +255,12 @@ export default function GuessPage() {
     setCandidateWords(getRandomWords(4, selectedTheme));
   }, [selectedTheme]);
 
-  // 订阅全局单频道 GUESS:STATE_UPDATE（支持增量按 id 幂等合并）
+  // 订阅全局单频道 GUESS:STATE_UPDATE（支持单调版本号 rev 防乱序与增量按 id 幂等合并）
   useEffect(() => {
     if (!pairCode) return;
 
     const unsub = onBroadcast('GUESS:STATE_UPDATE', (payload: {
+      rev?: number;
       session?: GuessSession | null;
       question?: GuessQuestion;
       record?: GuessRecord;
@@ -265,6 +268,10 @@ export default function GuessPage() {
       sound?: 'ding' | 'victory';
     }) => {
       if (!payload) return;
+      if (typeof payload.rev === 'number') {
+        if (payload.rev <= revRef.current) return;
+        revRef.current = payload.rev;
+      }
       if (payload.session) setSession(payload.session);
       if (payload.reset) {
         setQuestions([]);
@@ -310,7 +317,11 @@ export default function GuessPage() {
     sound?: 'ding' | 'victory';
   }) => {
     if (!pairCode) return;
-    sendBroadcast('GUESS:STATE_UPDATE', delta);
+    revRef.current += 1;
+    sendBroadcast('GUESS:STATE_UPDATE', {
+      ...delta,
+      rev: revRef.current,
+    });
   };
 
   const handleCategoryChange = (theme: string) => {

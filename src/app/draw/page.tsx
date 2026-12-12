@@ -138,9 +138,10 @@ export default function DrawPage() {
   const strokeHistoryRef = useRef<DrawStrokePayload[]>([]);
   const syncRequestedRoundRef = useRef<number | null>(null);
 
-  // 笔迹微批次聚合缓冲队列与计时器（将 120Hz 密集触控合并为 30fps 数据帧，彻底消除 WebSocket 队列积压延迟）
+  // 笔迹微批次聚合缓冲队列与计时器（45ms ~22fps，为 30fps 限流留出安全余量）
   const strokeBufferRef = useRef<DrawStrokePayload[]>([]);
   const flushTimerRef = useRef<any>(null);
+  const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 状态快照 Ref（用于在 resize/timer 等回调中安全读取当前阶段，避免闭包陈旧与不必要的重复触发）
   const sessionRef = useRef<DrawSession | null>(session);
@@ -319,6 +320,20 @@ export default function DrawPage() {
         }
 
         setSession(sessionObj);
+
+        // 若当前处于作画中且数据库存有防刷新快照，直接本地预恢复画布
+        if (
+          sessionObj.status === 'drawing' &&
+          Array.isArray(sessionObj.strokes_snapshot) &&
+          sessionObj.strokes_snapshot.length > 0 &&
+          strokeHistoryRef.current.length === 0
+        ) {
+          strokeHistoryRef.current = (sessionObj.strokes_snapshot as CompactStrokeTuple[]).map(
+            decodeCompactStroke
+          );
+          setTimeout(() => redrawAll(), 90);
+        }
+
         const { data: msgList } = await supabase
           .from('draw_messages')
           .select('*')
@@ -483,8 +498,8 @@ export default function DrawPage() {
       }
     });
 
-    // 响应队友画布同步请求：将本地已有笔迹压缩分片回传
-    const unsubSyncReq = onBroadcast('DRAW:SYNC_REQ', (payload: any) => {
+    // 响应队友画布同步请求：将本地已有笔迹压缩分片回传（片间增加 50ms 节流避免击穿限流）
+    const unsubSyncReq = onBroadcast('DRAW:SYNC_REQ', async (payload: any) => {
       const curSession = sessionRef.current;
       if (!curSession || curSession.status !== 'drawing') return;
       if (payload?.roundNumber && payload.roundNumber !== curSession.round_number) return;
@@ -507,6 +522,9 @@ export default function DrawPage() {
           totalChunks,
           items: chunk,
         });
+        if (i < totalChunks - 1) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
       }
     });
 
@@ -527,6 +545,8 @@ export default function DrawPage() {
     });
 
     return () => {
+      if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
+      if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
       unsubStroke();
       unsubGameState();
       unsubSyncReq();
@@ -571,16 +591,39 @@ export default function DrawPage() {
       strokeHistoryRef.current.push(stroke);
       strokeBufferRef.current.push(stroke);
 
-      // 启动固定 35ms (~28fps) 帧率微批次聚合，杜绝超频发射与 WebSocket 广播积压
+      // 启动固定 45ms (~22fps) 微批次聚合，为 30fps 限流留出安全余量
       if (!flushTimerRef.current) {
         flushTimerRef.current = setTimeout(() => {
           flushTimerRef.current = null;
           flushStrokes();
-        }, 35);
+        }, 45);
       }
     },
     [flushStrokes, pairCode]
   );
+
+  // 3 秒防抖持久化当前画布快照至数据库，保障双端同时刷新后可恢复画布
+  const scheduleSnapshotSave = useCallback(() => {
+    if (!isSupabaseConfigured || !pairCode) return;
+    if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
+    snapshotTimerRef.current = setTimeout(async () => {
+      const curSession = sessionRef.current;
+      if (!curSession || curSession.status !== 'drawing') return;
+      const compactAll: CompactStrokeTuple[] = [];
+      strokeHistoryRef.current.forEach((s) => {
+        const tuple = encodeCompactStroke(s);
+        if (tuple) compactAll.push(tuple);
+      });
+      try {
+        await supabase
+          .from('draw_sessions')
+          .update({ strokes_snapshot: compactAll })
+          .eq('id', curSession.id);
+      } catch (err) {
+        console.warn('保存画布快照异常（请确认已执行 migration_v6）:', err);
+      }
+    }, 3000);
+  }, [pairCode]);
 
   const broadcastImmediate = useCallback(
     (stroke: DrawStrokePayload) => {
@@ -610,7 +653,37 @@ export default function DrawPage() {
     });
   };
 
-  // 画布坐标重放
+  // 画布坐标重放（0~10000 整型归一化坐标映射回真实画布尺寸）
+  const drawSegmentOnCtx = (
+    ctx: CanvasRenderingContext2D,
+    rect: DOMRect,
+    stroke: DrawStrokePayload
+  ) => {
+    if (stroke.type !== 'draw' || !stroke.from || !stroke.to) return;
+    const toX = (v: number) => (v / 10000) * rect.width;
+    const toY = (v: number) => (v / 10000) * rect.height;
+
+    ctx.beginPath();
+    ctx.strokeStyle = stroke.color || '#0f172a';
+    ctx.lineWidth = stroke.size || 4;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    if (stroke.control) {
+      ctx.moveTo(toX(stroke.from.x), toY(stroke.from.y));
+      ctx.quadraticCurveTo(
+        toX(stroke.control.x),
+        toY(stroke.control.y),
+        toX(stroke.to.x),
+        toY(stroke.to.y)
+      );
+    } else {
+      ctx.moveTo(toX(stroke.from.x), toY(stroke.from.y));
+      ctx.lineTo(toX(stroke.to.x), toY(stroke.to.y));
+    }
+    ctx.stroke();
+  };
+
   const redrawAll = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -621,27 +694,7 @@ export default function DrawPage() {
     ctx.clearRect(0, 0, rect.width, rect.height);
 
     strokeHistoryRef.current.forEach((stroke) => {
-      if (stroke.type === 'draw' && stroke.from && stroke.to) {
-        ctx.beginPath();
-        ctx.strokeStyle = stroke.color || '#0f172a';
-        ctx.lineWidth = stroke.size || 4;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-
-        if (stroke.control) {
-          ctx.moveTo(stroke.from.x * rect.width, stroke.from.y * rect.height);
-          ctx.quadraticCurveTo(
-            stroke.control.x * rect.width,
-            stroke.control.y * rect.height,
-            stroke.to.x * rect.width,
-            stroke.to.y * rect.height
-          );
-        } else {
-          ctx.moveTo(stroke.from.x * rect.width, stroke.from.y * rect.height);
-          ctx.lineTo(stroke.to.x * rect.width, stroke.to.y * rect.height);
-        }
-        ctx.stroke();
-      }
+      drawSegmentOnCtx(ctx, rect, stroke);
     });
   };
 
@@ -662,25 +715,7 @@ export default function DrawPage() {
 
       stdStroke.strokes.forEach((s) => {
         if (s.type === 'draw' && s.from && s.to) {
-          ctx.beginPath();
-          ctx.strokeStyle = s.color || '#0f172a';
-          ctx.lineWidth = s.size || 4;
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
-
-          if (s.control) {
-            ctx.moveTo(s.from.x * rect.width, s.from.y * rect.height);
-            ctx.quadraticCurveTo(
-              s.control.x * rect.width,
-              s.control.y * rect.height,
-              s.to.x * rect.width,
-              s.to.y * rect.height
-            );
-          } else {
-            ctx.moveTo(s.from.x * rect.width, s.from.y * rect.height);
-            ctx.lineTo(s.to.x * rect.width, s.to.y * rect.height);
-          }
-          ctx.stroke();
+          drawSegmentOnCtx(ctx, rect, s);
           strokeHistoryRef.current.push(s);
         } else if (s.type === 'clear') {
           ctx.clearRect(0, 0, rect.width, rect.height);
@@ -724,43 +759,23 @@ export default function DrawPage() {
     }
 
     if (stdStroke.type === 'draw' && stdStroke.from && stdStroke.to) {
-      ctx.beginPath();
-      ctx.strokeStyle = stdStroke.color || '#0f172a';
-      ctx.lineWidth = stdStroke.size || 4;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-
-      if (stdStroke.control) {
-        ctx.moveTo(stdStroke.from.x * rect.width, stdStroke.from.y * rect.height);
-        ctx.quadraticCurveTo(
-          stdStroke.control.x * rect.width,
-          stdStroke.control.y * rect.height,
-          stdStroke.to.x * rect.width,
-          stdStroke.to.y * rect.height
-        );
-      } else {
-        ctx.moveTo(stdStroke.from.x * rect.width, stdStroke.from.y * rect.height);
-        ctx.lineTo(stdStroke.to.x * rect.width, stdStroke.to.y * rect.height);
-      }
-      ctx.stroke();
+      drawSegmentOnCtx(ctx, rect, stdStroke);
       strokeHistoryRef.current.push(stdStroke);
     }
   };
 
-  // 精准映射 CSS 坐标并截断为 4 位小数归一化比例 (0~1)
+  // 精准映射 CSS 坐标为 0 ~ 10000 整型归一化比例（压缩 JSON 体积约 35%）
   const getNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>): DrawStrokePoint | null => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
 
-    const clientX = e.clientX;
-    const clientY = e.clientY;
-
-    const rawX = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const rawY = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-    const x = Math.round(rawX * 10000) / 10000;
-    const y = Math.round(rawY * 10000) / 10000;
-    return { x, y };
+    const rawX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const rawY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    return {
+      x: Math.round(rawX * 10000),
+      y: Math.round(rawY * 10000),
+    };
   };
 
   // Pointer Events 平板触控笔与防误触处理
@@ -798,55 +813,30 @@ export default function DrawPage() {
     const rect = canvas.getBoundingClientRect();
 
     // 过滤无意义微小位移（平方小于 8px 时忽略，大幅削减高刷触控产生的冗余包，降低传输延迟）
-    const dx = (currentPoint.x - lastPointRef.current.x) * rect.width;
-    const dy = (currentPoint.y - lastPointRef.current.y) * rect.height;
+    const dx = ((currentPoint.x - lastPointRef.current.x) / 10000) * rect.width;
+    const dy = ((currentPoint.y - lastPointRef.current.y) / 10000) * rect.height;
     if (dx * dx + dy * dy < 8) return;
 
     const currentColor = isEraser ? '#ffffff' : brushColor;
     const currentSize = isEraser ? brushSize * 2 : brushSize;
 
-    // 中点二次贝塞尔平滑滤波
+    // 中点二次贝塞尔平滑滤波（保持 0 ~ 10000 整型）
     const midPoint: DrawStrokePoint = {
-      x: (lastPointRef.current.x + currentPoint.x) / 2,
-      y: (lastPointRef.current.y + currentPoint.y) / 2,
+      x: Math.round((lastPointRef.current.x + currentPoint.x) / 2),
+      y: Math.round((lastPointRef.current.y + currentPoint.y) / 2),
     };
 
-    ctx.beginPath();
-    ctx.strokeStyle = currentColor;
-    ctx.lineWidth = currentSize;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-
-    ctx.moveTo(lastPointRef.current.x * rect.width, lastPointRef.current.y * rect.height);
-    ctx.quadraticCurveTo(
-      lastPointRef.current.x * rect.width,
-      lastPointRef.current.y * rect.height,
-      midPoint.x * rect.width,
-      midPoint.y * rect.height
-    );
-    ctx.stroke();
-
-    // 坐标四位小数规整化，大幅缩减 WebSocket JSON 数据包体积（精度在 800px 画布下达 0.08px，绝对无损）
-    const round4 = (v: number) => Math.round(v * 10000) / 10000;
-    const fromP: DrawStrokePoint = {
-      x: round4(lastPointRef.current.x),
-      y: round4(lastPointRef.current.y),
-    };
-    const toP: DrawStrokePoint = {
-      x: round4(midPoint.x),
-      y: round4(midPoint.y),
-    };
-
-    // 广播平滑笔迹（绑定 strokeId 归属并进入微批次缓冲，极大降低网络延迟）
     const strokePayload: DrawStrokePayload = {
       type: 'draw',
       strokeId: currentStrokeIdRef.current || undefined,
       color: currentColor,
       size: currentSize,
-      from: fromP,
-      to: toP,
-      control: fromP,
+      from: lastPointRef.current,
+      to: midPoint,
+      control: lastPointRef.current,
     };
+
+    drawSegmentOnCtx(ctx, rect, strokePayload);
     queueStroke(strokePayload);
 
     lastPointRef.current = midPoint;
@@ -865,8 +855,8 @@ export default function DrawPage() {
           ctx.fillStyle = currentColor;
           ctx.beginPath();
           ctx.arc(
-            lastPointRef.current.x * rect.width,
-            lastPointRef.current.y * rect.height,
+            (lastPointRef.current.x / 10000) * rect.width,
+            (lastPointRef.current.y / 10000) * rect.height,
             currentSize / 2,
             0,
             Math.PI * 2
@@ -886,12 +876,13 @@ export default function DrawPage() {
       }
     }
 
-    // 抬笔时立即清空缓冲并瞬时发射剩余点位
+    // 抬笔时立即清空缓冲并瞬时发射剩余点位，同时触发 3 秒防抖快照持久化
     if (flushTimerRef.current) {
       clearTimeout(flushTimerRef.current);
       flushTimerRef.current = null;
     }
     flushStrokes();
+    scheduleSnapshotSave();
 
     isDrawingRef.current = false;
     lastPointRef.current = null;
@@ -913,6 +904,7 @@ export default function DrawPage() {
     if (ctx) ctx.clearRect(0, 0, rect.width, rect.height);
     strokeHistoryRef.current = [];
     broadcastImmediate({ type: 'clear' });
+    scheduleSnapshotSave();
     setShowClearConfirm(false);
   };
 
@@ -935,11 +927,13 @@ export default function DrawPage() {
       );
       redrawAll();
       broadcastImmediate({ type: 'undo', strokeId: targetStrokeId });
+      scheduleSnapshotSave();
     } else {
       // 容错兜底
       strokeHistoryRef.current.pop();
       redrawAll();
       broadcastImmediate({ type: 'undo' });
+      scheduleSnapshotSave();
     }
   };
 
@@ -1126,6 +1120,7 @@ export default function DrawPage() {
           hint: word.drawHint || `一种常见的${word.theme}`,
           remaining_seconds: 120,
           scores: nextSession.scores,
+          strokes_snapshot: [],
         })
         .eq('id', session.id);
       await supabase.from('draw_messages').insert({

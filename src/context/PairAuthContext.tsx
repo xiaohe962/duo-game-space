@@ -38,8 +38,47 @@ const STORAGE_KEY_PIN = 'duo_pin';
 const STORAGE_KEY_NICKNAME = 'duo_nickname';
 const STORAGE_KEY_ROOM_CACHE = 'duo_room_cache';
 const BG_RELEASE_DELAY_MS = 30000;
+const RECENT_EVENT_TTL_MS = 5000;
+const STATE_SYNC_EVENTS = new Set([
+  'DRAW:GAME_STATE',
+  'GUESS:STATE_UPDATE',
+  'ROOM:NICKNAME_UPDATE',
+  'ROOM:AI_CONFIG_SYNC',
+]);
 
-function generate4DigitCode(): string {
+const PREDICTABLE_CODES = new Set([
+  '5200', '5201', '1314', '0520', '2024', '2025', '2026', '2027',
+  '6688', '8866', '1688', '1000', '2000', '3000', '5000', '6000',
+  '8000', '9000', '0100', '1008', '2580',
+]);
+
+function isPredictable4Digit(code: string): boolean {
+  if (PREDICTABLE_CODES.has(code)) return true;
+  // 四连号 (0000, 1111...9999)
+  if (/^(\d)\1{3}$/.test(code)) return true;
+  // 三连号开头或结尾 (1112, 0009...)
+  if (/^(\d)\1{2}/.test(code) || /(\d)\1{2}$/.test(code)) return true;
+  // 对称规律号 (AABB / ABAB)
+  if (/^(\d)\1(\d)\2$/.test(code) || /^(\d)(\d)\1\2$/.test(code)) return true;
+  // 连续递增或递减顺子 (0123, 1234, 9876...)
+  const d = code.split('').map(Number);
+  const diff1 = d[1] - d[0];
+  if ((diff1 === 1 || diff1 === -1) && d[2] - d[1] === diff1 && d[3] - d[2] === diff1) {
+    return true;
+  }
+  return false;
+}
+
+export function generateSafe4DigitCode(): string {
+  for (let i = 0; i < 40; i++) {
+    const candidate = Math.floor(Math.random() * 10000)
+      .toString()
+      .padStart(4, '0');
+    if (!isPredictable4Digit(candidate)) {
+      return candidate;
+    }
+  }
+  // 极罕见兜底返回非四连号随机码
   return Math.floor(1000 + Math.random() * 9000).toString();
 }
 
@@ -74,7 +113,7 @@ function buildOptimisticRoom(code: string, role: PlayerRole, nick: string, pin: 
 export function PairAuthProvider({ children }: { children: React.ReactNode }) {
   const [pairCode, setPairCode] = useState<string | null>(null);
   const [role, setRole] = useState<PlayerRole>('host');
-  const [pin, setPin] = useState<string>('0000');
+  const [pin, setPin] = useState<string>(() => generateSafe4DigitCode());
   const [nickname, setNickname] = useState<string>('Player 1');
   const [room, setRoom] = useState<CoupleRoom | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -85,8 +124,12 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
   const channelRef = useRef<RealtimeChannel | null>(null);
   const channelSubscribedRef = useRef<boolean>(false);
   const listenersRef = useRef<Map<string, Set<BroadcastHandler>>>(new Map());
+  const recentEventsRef = useRef<Map<string, { payload: any; ts: number }>>(new Map());
   const bgReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hiddenAtRef = useRef<number>(0);
   const isDormantRef = useRef<boolean>(false);
+  const prevPartnerOnlineRef = useRef<boolean>(false);
+  const partnerSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [channelEpoch, setChannelEpoch] = useState<number>(0);
 
   // 跨设备固定账号哈希
@@ -111,6 +154,8 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     localStorage.removeItem(STORAGE_KEY_CODE);
     localStorage.removeItem(STORAGE_KEY_ROLE);
     localStorage.removeItem(STORAGE_KEY_PIN);
+    recentEventsRef.current.clear();
+    prevPartnerOnlineRef.current = false;
     setPairCode(null);
     setRoom(null);
     setPartnerOnline(false);
@@ -204,7 +249,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [fetchRoom]);
 
-  // 事件总线：注册/注销广播监听器
+  // 事件总线：注册/注销广播监听器（若 5 秒状态环形缓存命中则立即同步回放一次，消除切换路由瞬间的漏帧）
   const onBroadcast = useCallback((event: string, handler: BroadcastHandler) => {
     let set = listenersRef.current.get(event);
     if (!set) {
@@ -212,6 +257,22 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       listenersRef.current.set(event, set);
     }
     set.add(handler);
+
+    if (STATE_SYNC_EVENTS.has(event)) {
+      const cached = recentEventsRef.current.get(event);
+      if (cached) {
+        if (Date.now() - cached.ts <= RECENT_EVENT_TTL_MS) {
+          try {
+            handler(cached.payload);
+          } catch (err) {
+            console.error(`Replay cached broadcast [${event}] error:`, err);
+          }
+        } else {
+          recentEventsRef.current.delete(event);
+        }
+      }
+    }
+
     return () => {
       const currentSet = listenersRef.current.get(event);
       if (currentSet) {
@@ -283,6 +344,17 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
+      // 若属于核心状态类事件，存入 5 秒环形缓存以防业务路由切换瞬间丢帧
+      if (STATE_SYNC_EVENTS.has(eventName)) {
+        const now = Date.now();
+        recentEventsRef.current.set(eventName, { payload, ts: now });
+        recentEventsRef.current.forEach((v, k) => {
+          if (now - v.ts > RECENT_EVENT_TTL_MS) {
+            recentEventsRef.current.delete(k);
+          }
+        });
+      }
+
       // 派发给各业务页面订阅的回调
       const handlers = listenersRef.current.get(eventName);
       if (handlers && handlers.size > 0) {
@@ -336,14 +408,16 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [pairCode, userId, partnerUserId, role, nickname, channelEpoch, cacheRoomLocally]);
 
-  // 3. 后台挂起超过 30 秒自动释放 WebSocket 连接，切回前台自动重连并同步
+  // 3. 后台挂起超过 30 秒自动释放 WebSocket 连接，切回前台自动重连并同步（防御 iOS/微信冻结定时器唤醒反杀）
   useEffect(() => {
     if (!pairCode || !isSupabaseConfigured || typeof document === 'undefined') return;
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
+        hiddenAtRef.current = Date.now();
         if (bgReleaseTimerRef.current) clearTimeout(bgReleaseTimerRef.current);
         bgReleaseTimerRef.current = setTimeout(() => {
+          if (document.visibilityState !== 'hidden') return;
           isDormantRef.current = true;
           channelSubscribedRef.current = false;
           if (channelRef.current) {
@@ -361,7 +435,10 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           clearTimeout(bgReleaseTimerRef.current);
           bgReleaseTimerRef.current = null;
         }
-        if (isDormantRef.current || !channelRef.current) {
+        const hiddenDuration = hiddenAtRef.current > 0 ? Date.now() - hiddenAtRef.current : 0;
+        hiddenAtRef.current = 0;
+
+        if (isDormantRef.current || !channelRef.current || hiddenDuration > BG_RELEASE_DELAY_MS) {
           isDormantRef.current = false;
           setChannelEpoch((prev) => prev + 1);
           setReconnectTick((prev) => prev + 1);
@@ -377,33 +454,65 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [pairCode, fetchRoom]);
 
-  // 4. 创建新房间（生成 4 位房间码，绑定角色 A 与密钥）
-  const createRoom = async (hostNick: string, accessPin: string = '0000'): Promise<string> => {
-    const cleanNick = hostNick.trim() || 'Player 1';
-    const cleanPin = accessPin.trim() || '0000';
-    const code = generate4DigitCode();
-    const fixedHostId = `pair_${code}_host`;
+  // 3.1 队友上线确定性对账：partnerOnline 从 false -> true 时延迟 800ms 触发静默同步
+  useEffect(() => {
+    const wasOnline = prevPartnerOnlineRef.current;
+    prevPartnerOnlineRef.current = partnerOnline;
 
-    let createdRoom: CoupleRoom;
-    if (isSupabaseConfigured) {
-      const { data, error } = await supabase
-        .from('couple_rooms')
-        .insert({
-          code,
-          status: 'waiting',
-          host_user_id: fixedHostId,
-          host_nickname: cleanNick,
-          host_pin: cleanPin,
-          host_last_active: new Date().toISOString(),
-        })
-        .select()
-        .single();
+    if (!wasOnline && partnerOnline && pairCode) {
+      if (partnerSyncTimerRef.current) clearTimeout(partnerSyncTimerRef.current);
+      partnerSyncTimerRef.current = setTimeout(() => {
+        setReconnectTick((prev) => prev + 1);
+      }, 800);
+    }
 
-      if (error) {
-        throw new Error('创建房间失败: ' + error.message);
+    return () => {
+      if (partnerSyncTimerRef.current) {
+        clearTimeout(partnerSyncTimerRef.current);
+        partnerSyncTimerRef.current = null;
       }
-      createdRoom = data as CoupleRoom;
+    };
+  }, [partnerOnline, pairCode]);
+
+  // 4. 创建新房间（生成安全非规律 4 位房间码，碰撞自动重试，默认随机非规律 PIN）
+  const createRoom = async (hostNick: string, accessPin?: string): Promise<string> => {
+    const cleanNick = hostNick.trim() || 'Player 1';
+    const cleanPin = accessPin?.trim() || generateSafe4DigitCode();
+
+    let code = generateSafe4DigitCode();
+    let createdRoom: CoupleRoom | null = null;
+
+    if (isSupabaseConfigured) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        code = generateSafe4DigitCode();
+        const fixedHostId = `pair_${code}_host`;
+        const { data, error } = await supabase
+          .from('couple_rooms')
+          .insert({
+            code,
+            status: 'waiting',
+            host_user_id: fixedHostId,
+            host_nickname: cleanNick,
+            host_pin: cleanPin,
+            host_last_active: new Date().toISOString(),
+          })
+          .select()
+          .single();
+
+        if (!error && data) {
+          createdRoom = data as CoupleRoom;
+          break;
+        }
+        // 唯一键冲突则重试生成新房间码，其他错误直接抛出
+        if (error && error.code !== '23505') {
+          throw new Error('创建房间失败: ' + error.message);
+        }
+      }
+      if (!createdRoom) {
+        throw new Error('生成可用房间码失败，请重试');
+      }
     } else {
+      const fixedHostId = `pair_${code}_host`;
       createdRoom = {
         id: 'mock-room-' + code,
         code,
@@ -438,7 +547,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     code: string,
     targetRole: PlayerRole,
     userNick: string,
-    accessPin: string = '0000'
+    accessPin?: string
   ): Promise<boolean> => {
     const cleanCode = code.trim();
     if (!/^\d{4}$/.test(cleanCode)) {
@@ -446,7 +555,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     const cleanNick = userNick.trim() || (targetRole === 'host' ? 'Player 1' : 'Player 2');
-    const cleanPin = accessPin.trim() || '0000';
+    const cleanPin = accessPin?.trim() || generateSafe4DigitCode();
     const targetUserId = `pair_${cleanCode}_${targetRole}`;
 
     let finalRoom: CoupleRoom;

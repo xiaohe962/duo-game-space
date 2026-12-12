@@ -1,8 +1,8 @@
 /**
  * DUOSPACE Cloudflare Workers Static Assets 边缘加速入口
  * 功能：
- * 1. /sb-proxy/* ：同域反代至 Supabase（完整透传 HTTP 方法、认证请求头及 WebSocket 握手），减少跨海二次握手与抖动
- * 2. /_next/static/* ：补充长期强缓存头 immutable，提升二次访问首屏秒开体验
+ * 1. /sb-proxy/* ：同域反代至 Supabase（剥离 cf-* / x-forwarded-* 冲突头，完整透传 HTTP 与 WebSocket 握手）
+ * 2. 静态资源缓存（/_next/static/* immutable）已下沉至 public/_headers，由 Cloudflare Static Assets 零计费直接命中
  */
 export default {
   async fetch(request, env) {
@@ -10,7 +10,9 @@ export default {
 
     // 1. Supabase 同域反代路由（含 REST API、Storage 与 Realtime WebSocket）
     if (url.pathname.startsWith('/sb-proxy')) {
-      const upstreamBase = (env.SUPABASE_UPSTREAM_URL || env.NEXT_PUBLIC_SUPABASE_URL || '').trim().replace(/\/+$/, '');
+      const upstreamBase = (env.SUPABASE_UPSTREAM_URL || env.NEXT_PUBLIC_SUPABASE_URL || '')
+        .trim()
+        .replace(/\/+$/, '');
       if (!upstreamBase) {
         return new Response(
           JSON.stringify({
@@ -26,8 +28,21 @@ export default {
       const targetPath = url.pathname.replace(/^\/sb-proxy/, '') || '/';
       const upstreamUrl = new URL(targetPath + url.search, upstreamBase);
 
-      // 构造代理请求头：剔除原有 host，让目标节点按 upstreamBase 校验 SNI 与 Host
-      const proxyHeaders = new Headers(request.headers);
+      // 复制请求头并剥离 Cloudflare / 代理附加头，避免触发同托管于 CF 的 Supabase Error 1000 或 WAF 拦截
+      const proxyHeaders = new Headers();
+      for (const [key, value] of request.headers.entries()) {
+        const lower = key.toLowerCase();
+        if (
+          lower.startsWith('cf-') ||
+          lower.startsWith('x-forwarded-') ||
+          lower === 'x-real-ip' ||
+          lower === 'true-client-ip' ||
+          lower === 'host'
+        ) {
+          continue;
+        }
+        proxyHeaders.set(key, value);
+      }
       proxyHeaders.set('Host', upstreamUrl.host);
 
       const proxyRequest = new Request(upstreamUrl.toString(), {
@@ -39,7 +54,7 @@ export default {
 
       const response = await fetch(proxyRequest);
 
-      // WebSocket 101 升级响应直接透传，不得包装 new Response
+      // WebSocket 101 升级响应直接原生透传
       if (response.status === 101) {
         return response;
       }
@@ -53,19 +68,7 @@ export default {
       });
     }
 
-    // 2. 静态构建产物（带 Content Hash 的 JS/CSS）启用强缓存 immutable
-    if (url.pathname.startsWith('/_next/static/')) {
-      const assetResponse = await env.ASSETS.fetch(request);
-      const cachedHeaders = new Headers(assetResponse.headers);
-      cachedHeaders.set('Cache-Control', 'public, max-age=31536000, immutable');
-      return new Response(assetResponse.body, {
-        status: assetResponse.status,
-        statusText: assetResponse.statusText,
-        headers: cachedHeaders,
-      });
-    }
-
-    // 3. 其余静态资源与页面交由 Cloudflare Assets 托管返回
+    // 2. 其余静态资源与页面交由 Cloudflare Assets 托管直接返回
     return env.ASSETS.fetch(request);
   },
 };

@@ -22,14 +22,22 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   const supabaseOrigin = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const rawProxyPath = process.env.NEXT_PUBLIC_SUPABASE_PROXY_PATH?.trim();
+  const isProxyEnabled = Boolean(
+    rawProxyPath && rawProxyPath !== 'false' && rawProxyPath !== 'direct'
+  );
+  const isWsDirect = process.env.NEXT_PUBLIC_SUPABASE_WS_DIRECT?.trim() === 'true';
+
   const hasValidSupabaseOrigin = Boolean(
     supabaseOrigin && supabaseOrigin.startsWith('http') && !supabaseOrigin.includes('your-project')
   );
+  // 仅在未启用代理或开启了 WebSocket 直连时预热海外源站，避免代理模式下产生闲置握手
+  const shouldPreconnectSupabase = hasValidSupabaseOrigin && (!isProxyEnabled || isWsDirect);
 
   return (
     <html lang="zh-CN">
       <head>
-        {hasValidSupabaseOrigin && (
+        {shouldPreconnectSupabase && (
           <>
             <link rel="preconnect" href={supabaseOrigin} crossOrigin="anonymous" />
             <link rel="dns-prefetch" href={supabaseOrigin} />

@@ -1,38 +1,29 @@
 # DUOSPACE · 双人极简互动空间 状态快照 (PROGRESS.md)
 
 ## 1. 核心架构与部署配置
-- **托管平台**：Cloudflare Workers Static Assets（[wrangler.toml](wrangler.toml) + [worker.js](worker.js)，自动化拉取 GitHub `main` 分支构建 `./out` 纯静态产物）。
+- **托管平台**：Cloudflare Workers Static Assets（[wrangler.toml](wrangler.toml) + [worker.js](worker.js) + [public/_headers](public/_headers)）。
 - **线上生产地址**：`https://duo-game-space.a8425w.workers.dev/`
-- **架构铁律**：100% Next.js 纯静态导出（`output: 'export'`，`images: { unoptimized: true }`），零服务端 API 路由与 SSR，客户端直连 Supabase SDK（可选 `/sb-proxy` 同域边缘反代）与大模型 REST 接口。
+- **架构铁律**：100% Next.js 纯静态导出（`output: 'export'`，`images: { unoptimized: true }`），零服务端 API 路由与 SSR。
 - **自动推送机制**：本地 `npm run build` 预检通过后，自动提交并 push 到 GitHub `main` 分支。
 
-## 2. 全站主题配色规范（已锁定）
-- **烟青煤灰 (Deep Slate Indigo)**：`#545E79` —— 主操作按钮、行动点、发言气泡、深色卡片主体；
-- **丁香青蓝 (Muted Lavender Blue)**：`#83949C` / `#BDC6E3` —— 次级交互元素、通用卡片与输入框浅边框；
-- **清霜淡水蓝 (Soft Periwinkle Ice)**：`#D9E2EC` / `#EEF2F6` —— 高亮气泡胶囊、选中卡片浅底、徽章背景；
-- **精致冷暗灰 (Dark Accent)**：`#2C3345` / `#33405C` —— 顶部导航栏 Header、深色弹窗底色与主文字；
-- **全局护眼底色 (Base Page Fill)**：`#EEF2F6` —— 沉浸温润双人空间底色。
+## 2. 本轮完成：联机稳定性、跨海延迟与存储并发深度调优
+1. **阶段一（边缘缓存、反代净化与动静分离）**：
+   - 静态缓存 `/_next/static/*` 下沉至 `public/_headers`（`immutable` 零 Worker 计费）；`wrangler.toml` `run_worker_first` 收敛至 `["/sb-proxy/*"]`；
+   - `worker.js` 转发前剥离 `cf-*`、`x-forwarded-*` 等上游冲突头，消除同源 CF 反代 Error 1000 / WAF 拦截；
+   - `client.ts` 支持 `NEXT_PUBLIC_SUPABASE_WS_DIRECT='true'` 动静分离（REST 走 `/sb-proxy`，WebSocket 直连源站）；`layout.tsx` 仅在非代理或 WS 直连时按需注入 `preconnect`。
+2. **阶段二（移动端防反杀、5s 环形缓存与上线对账）**：
+   - `PairAuthContext` 新增 `hiddenAtRef` 与 `document.visibilityState !== 'hidden'` 校验，阻止 iOS/微信冻结定时器唤醒反杀新连接；
+   - 新增 5 秒状态事件缓存 `recentEventsRef`，新挂载监听器立即回放未过期状态帧；`partnerOnline` 变 `true` 后延迟 800ms 触发静默对账。
+3. **阶段三（你画我猜整型编码、限流余量与防刷新快照）**：
+   - 微批次间隔由 35ms 调为 45ms（~22fps），`getNormalizedPoint` 改为 `0~10000` 整数编码（渲染统一 `/ 10000`）；
+   - `DRAW:SYNC_RES` 每 80 段分片加入 50ms 间隔防限流；`pointerup`/清屏/撤回触发 3 秒防抖快照写入 `draw_sessions.strokes_snapshot`。
+4. **阶段四（动态空间单阶段图传、缓存保护与收敛查询）**：
+   - 改用本地 `Blob URL` 零等待乐观上屏（卸载/替换自动 `revokeObjectURL`），传毕 Storage（5000ms 超时）后单次 `INSERT` + 单次 `MOMENTS:NEW_POST` 广播；
+   - `persistPostsCache` 限制最近 30 条且剥离 >4KB Base64；`badge_logs` 限 20 条，`post_reactions` 按当页 `postIds` `.in('post_id', ...)` 精确查询。
+5. **阶段五（Guess 单调版本号、原子 RPC 与防撞房）**：
+   - `GUESS:STATE_UPDATE` 附带单调递增逻辑版本号 `rev`，严格丢弃乱序旧帧；
+   - 新增 `supabase/migration_v6_atomic_perf.sql`（含 `draw_sessions.strokes_snapshot` 与 `increment_badge_balance` 原子 RPC）并在 `moments/page.tsx` 接入；
+   - `generateSafe4DigitCode` 过滤四连号/顺子/对称号/高频黑名单并支持撞房自动重试，默认随机非规律 4 位 PIN。
 
-## 3. 本轮完成：双人联机全链路性能优化 + 全局共享 AI 设置
-1. **阶段一 & 二（全局会话与单频道架构）**：
-   - 彻底移除 `PairAuthContext` 12 秒写库心跳死循环，改为 **Realtime Presence** 毫秒级在线感知；
-   - 实现 `localStorage` SWR 乐观首屏 0ms 秒开渲染与后台静默房间校验；
-   - 合并全站为全局唯一房间频道 `duo_room_${pairCode}`，暴露 `sendBroadcast`/`onBroadcast` 事件总线（`DRAW:*` / `GUESS:*` / `MOMENTS:*` / `ROOM:*`），彻底淘汰各页面独立通道与 `postgres_changes`；
-   - 增加切后台 >30 秒自动释放连接、切回前台重连恢复；在 `layout.tsx` 注入 Supabase `preconnect`/`dns-prefetch`；使用 `next/dynamic` 懒加载 `GlobalSettingsModal`。
-   - 同步完成 **全局设置与房间双端共享 AI Key**（`Navbar.tsx` 齿轮入口 + `GlobalSettingsModal` + `guessAI.ts` `ROOM:AI_CONFIG_SYNC`）。
-2. **阶段三（Moments 动态空间性能重构）**：
-   - 5 张表查询改为 `Promise.all` 并发，移除 `fetchAllData` 对 `posts.length` 的依赖；
-   - 接入 `.limit(30)` 逆序游标分页与顶部「加载更早记录」增量拉取；
-   - 图片传输升级：取消 800ms 强行塞 Base64 进库，Storage 上传超时放宽至 5000ms，成功后通过 `MOMENTS:IMAGE_READY` 双端热替换为 CDN URL。
-3. **阶段四（GuessWhat 二十问优化）**：
-   - `guess_questions` 与 `guess_records` 改为 `Promise.all` 并发查询，移除 `selectedTheme` 对初始化的依赖；
-   - 全面改用增量广播载荷按 `id` 幂等合并。
-4. **阶段五（你画我猜帧压缩与断线恢复）**：
-   - `getNormalizedPoint` 截断 4 位小数 + 紧凑元组阵列 `c_batch` 传输压缩，单包体积减少约 65%~70%；
-   - 新增 `DRAW:SYNC_REQ` / `DRAW:SYNC_RES` 分片重连画布恢复协议。
-5. **阶段六（复合索引与 Cloudflare Workers 边缘反代）**：
-   - 新增 `supabase/migration_v5_perf_indexes.sql`（高频复合索引）与 `supabase/migration_v4_room_ai_config.sql`；
-   - 新增 `wrangler.toml` 与 `worker.js`（支持 `/sb-proxy/*` WebSocket/REST 透传反代及 `/_next/static/*` immutable 强缓存），`client.ts` 支持 `NEXT_PUBLIC_SUPABASE_PROXY_PATH` 可选反代开关。
-
-## 4. 验证与构建结论
-- **类型检查与静态编译**：`npx tsc --noEmit` 零报错，`npm run build` Exit code 0，全站 8 个静态路由成功导出至 `./out`。
+## 3. 验证与构建结论
+- **待办 SQL**：需在 Supabase SQL Editor 执行 `supabase/migration_v5_perf_indexes.sql` 与 `supabase/migration_v6_atomic_perf.sql`。

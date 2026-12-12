@@ -141,6 +141,7 @@ export interface DrawSession {
     round_start_time?: number;
     [key: string]: any;
   };
+  strokes_snapshot?: any[] | null;
   created_at: string;
   ended_at: string | null;
 }

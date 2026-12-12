@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
-import { usePairAuth } from '@/context/PairAuthContext';
+import { usePairAuth, generateSafe4DigitCode } from '@/context/PairAuthContext';
 import { PlayerRole } from '@/lib/types';
 import { Gamepad2, Sparkles, KeyRound, ArrowRight, Palette, HelpCircle, Activity, User, Lock } from 'lucide-react';
 
@@ -14,7 +14,7 @@ export default function HomePage() {
   const [nickname, setNickname] = useState('');
   const [inputCode, setInputCode] = useState('');
   const [selectedRole, setSelectedRole] = useState<PlayerRole>('guest');
-  const [pin, setPin] = useState('0000');
+  const [pin, setPin] = useState(() => generateSafe4DigitCode());
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -38,7 +38,7 @@ export default function HomePage() {
     setError(null);
     setSubmitting(true);
     try {
-      await createRoom(nickname || 'Player 1', pin || '0000');
+      await createRoom(nickname || 'Player 1', pin || undefined);
       router.push('/lobby');
     } catch (err: any) {
       setError(err.message || '生成失败，请重试');
@@ -56,7 +56,7 @@ export default function HomePage() {
     }
     setSubmitting(true);
     try {
-      await joinRoom(inputCode.trim(), selectedRole, nickname, pin || '0000');
+      await joinRoom(inputCode.trim(), selectedRole, nickname, pin || undefined);
       router.push('/lobby');
     } catch (err: any) {
       setError(err.message || '登录失败，请检查房间码或密钥');
@@ -138,7 +138,7 @@ export default function HomePage() {
             <div>
               <label className="block text-xs font-medium text-[#2C3345] mb-1.5 flex items-center justify-between">
                 <span>跨设备登录密钥 PIN (选填)</span>
-                <span className="text-[10px] text-[#64708F] font-mono">默认 0000</span>
+                <span className="text-[10px] text-[#64708F] font-mono">已随机生成安全密钥</span>
               </label>
               <input
                 type="text"
@@ -226,7 +226,7 @@ export default function HomePage() {
             <div>
               <label className="block text-xs font-medium text-[#2C3345] mb-1.5 flex items-center justify-between">
                 <span>身份密钥 PIN</span>
-                <span className="text-[10px] text-[#64708F] font-mono">未改动请留 0000</span>
+                <span className="text-[10px] text-[#64708F] font-mono">首次加入可自动生成</span>
               </label>
               <input
                 type="text"
