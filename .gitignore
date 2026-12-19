@@ -9,12 +9,6 @@
 /out/
 .next
 
-# Legacy Android and Build Artifacts (500MB+)
-/legacy_android/
-/sheet_music_app/
-/.gradle/
-*.apk
-*.aab
 *.log
 
 # Environment Variables (Keep .env.example only)

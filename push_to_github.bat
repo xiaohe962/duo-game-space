@@ -4,7 +4,7 @@ set "PATH=C:\Program Files\Git\cmd;%PATH%"
 cd /d "%~dp0"
 
 echo ========================================================
-echo   [DUOSPACE] Syncing local changes to GitHub and Netlify
+echo   [DUOSPACE] Syncing local changes to GitHub and Cloudflare Workers
 echo ========================================================
 
 echo [1/3] Staging modified files...
@@ -21,8 +21,8 @@ echo [3/3] Pushing to GitHub main branch...
 git push origin main
 if %ERRORLEVEL% equ 0 (
     echo ========================================================
-    echo  [OK] Online code synced! Netlify is auto-deploying.
-    echo  Site URL: https://nimble-horse-be2b07.netlify.app
+    echo  [OK] Online code synced! Cloudflare Workers is auto-deploying.
+    echo  Site URL: https://duo-game-space.a8425w.workers.dev/
     echo ========================================================
 ) else (
     echo [ERROR] Git push failed. Please check network or permissions.
