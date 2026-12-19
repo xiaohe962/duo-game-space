@@ -12,7 +12,7 @@ import {
   BadgeType,
   PostType,
 } from '@/lib/types';
-import { supabase, isSupabaseConfigured, normalizeSupabasePublicUrl } from '@/lib/supabase/client';
+import { supabase, isSupabaseConfigured, normalizeSupabasePublicUrl, createUuid, isValidUuid } from '@/lib/supabase/client';
 import { soundEffects } from '@/lib/audio/sound';
 import confetti from 'canvas-confetti';
 import {
@@ -63,12 +63,6 @@ function formatChatTime(dateStr: string): string {
     return `${hours}:${minutes}`;
   }
   return `${d.getMonth() + 1}/${d.getDate()} ${hours}:${minutes}`;
-}
-
-// 检查是否为有效 UUID
-function isValidUuid(str: string | null | undefined): boolean {
-  if (!str) return false;
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
 }
 
 // 浏览器端纯原生轻量图片压缩（将超大手机照片/截屏等压缩为 ~30KB 高清图，100% 免疫 Supabase/Realtime 尺寸截断）
@@ -224,6 +218,8 @@ export default function MomentsPage() {
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const skipAutoScrollRef = useRef<boolean>(false);
   const blobUrlsRef = useRef<Set<string>>(new Set());
+  const processedBadgeLogIdsRef = useRef<Set<string>>(new Set());
+  const badgeLogPairCodeRef = useRef<string | null>(null);
 
   const partnerUserId = pairCode ? `pair_${pairCode}_${role === 'host' ? 'guest' : 'host'}` : '';
 
@@ -278,7 +274,13 @@ export default function MomentsPage() {
       }
       const savedLogs = localStorage.getItem(`duo_moments_logs_${pairCode}`);
       if (savedLogs) {
-        setBadgeLogs(JSON.parse(savedLogs));
+        const parsedLogs = JSON.parse(savedLogs) as BadgeLog[];
+        if (badgeLogPairCodeRef.current !== pairCode) {
+          processedBadgeLogIdsRef.current.clear();
+          badgeLogPairCodeRef.current = pairCode;
+        }
+        parsedLogs.forEach((l) => { if (l?.id) processedBadgeLogIdsRef.current.add(l.id); });
+        setBadgeLogs(parsedLogs);
       }
     } catch (e) {
       console.warn('读取本地缓存失败:', e);
@@ -360,6 +362,13 @@ export default function MomentsPage() {
       }
 
       if (logsRes.data) {
+        if (badgeLogPairCodeRef.current !== pairCode) {
+          processedBadgeLogIdsRef.current.clear();
+          badgeLogPairCodeRef.current = pairCode;
+        }
+        (logsRes.data as BadgeLog[]).forEach((l) => {
+          if (l?.id) processedBadgeLogIdsRef.current.add(l.id);
+        });
         setBadgeLogs(logsRes.data as BadgeLog[]);
         try {
           localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(logsRes.data));
@@ -460,6 +469,10 @@ export default function MomentsPage() {
 
   // 3. 通过全局唯一房间通道订阅 MOMENTS:* 广播事件（彻底淘汰独立通道与 postgres_changes）
   useEffect(() => {
+    if (badgeLogPairCodeRef.current !== pairCode) {
+      processedBadgeLogIdsRef.current.clear();
+      badgeLogPairCodeRef.current = pairCode;
+    }
     if (!pairCode || !isSupabaseConfigured) return;
 
     const unsubNewPost = onBroadcast('MOMENTS:NEW_POST', (payload) => {
@@ -486,6 +499,8 @@ export default function MomentsPage() {
     const unsubBadgeUpdate = onBroadcast('MOMENTS:BADGE_UPDATE', (payload) => {
       if (!payload) return;
       const { receiverId, badgeType, delta, log } = payload;
+      if (log?.id && processedBadgeLogIdsRef.current.has(log.id)) return;
+      if (log?.id) processedBadgeLogIdsRef.current.add(log.id);
       setBalances((prev) => {
         const next = [...prev];
         const idx = next.findIndex((b) => b.user_id === receiverId && b.badge_type === badgeType);
@@ -563,12 +578,65 @@ export default function MomentsPage() {
       }
     });
 
+    const unsubDb = onBroadcast('DB:MOMENTS_CHANGED', (evt: { table?: string; change?: any }) => {
+      if (!evt?.table || !evt?.change) return;
+      const { table, change } = evt;
+      const row = change?.new;
+      const oldRow = change?.old;
+
+      if (table === 'couple_posts') {
+        if (change.eventType === 'INSERT' && row?.id) {
+          setPosts((prev) => {
+            if (prev.some((p) => p.id === row.id)) return prev;
+            const next = [...prev, row as CouplePost];
+            persistPostsCache(pairCode, next);
+            return next;
+          });
+        } else if (change.eventType === 'DELETE' && oldRow?.id) {
+          setPosts((prev) => {
+            const next = prev.filter((p) => p.id !== oldRow.id);
+            persistPostsCache(pairCode, next);
+            return next;
+          });
+        }
+      } else if (table === 'post_reactions') {
+        if (change.eventType === 'INSERT' && row?.id) {
+          setReactions((prev) => {
+            if (prev.some((r) => r.id === row.id || (r.post_id === row.post_id && r.user_id === row.user_id && r.emoji === row.emoji))) return prev;
+            return [...prev, row as PostReaction];
+          });
+        } else if (change.eventType === 'DELETE' && oldRow?.id) {
+          setReactions((prev) => prev.filter((r) => r.id !== oldRow.id));
+        }
+      } else if (table === 'badge_balances' && row?.user_id && row?.badge_type) {
+        setBalances((prev) => {
+          const next = [...prev];
+          const idx = next.findIndex((b) => b.user_id === row.user_id && b.badge_type === row.badge_type);
+          if (idx >= 0) next[idx] = row as BadgeBalance;
+          else next.push(row as BadgeBalance);
+          try { localStorage.setItem(`duo_moments_balances_${pairCode}`, JSON.stringify(next)); } catch (_) {}
+          return next;
+        });
+      } else if (table === 'badge_logs' && change.eventType === 'INSERT' && row?.id) {
+        processedBadgeLogIdsRef.current.add(row.id);
+        setBadgeLogs((prev) => {
+          if (prev.some((l) => l.id === row.id)) return prev;
+          const nextLogs = [row as BadgeLog, ...prev];
+          try { localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(nextLogs)); } catch (_) {}
+          return nextLogs;
+        });
+      } else if (table === 'user_status' && row?.user_id === partnerUserId) {
+        setPartnerStatus(row as UserStatus);
+      }
+    });
+
     return () => {
       unsubNewPost();
       unsubDeletePost();
       unsubBadgeUpdate();
       unsubStatusUpdate();
       unsubReactionUpdate();
+      unsubDb();
     };
   }, [pairCode, partnerUserId, userId, scrollToBottom, onBroadcast]);
 
@@ -632,10 +700,7 @@ export default function MomentsPage() {
     soundEffects.playPop();
 
     try {
-      const newId =
-        typeof crypto !== 'undefined' && crypto.randomUUID
-          ? crypto.randomUUID()
-          : 'p_' + Date.now();
+      const newId = createUuid();
 
       const parentPostId = currentReplyingTo && isValidUuid(currentReplyingTo.id) ? currentReplyingTo.id : null;
       const finalContent = currentContent.trim() || (imagesToUpload.length > 0 ? '[图片]' : '');
@@ -820,10 +885,7 @@ export default function MomentsPage() {
       } catch (_) {}
     }
 
-    const newId =
-      typeof crypto !== 'undefined' && crypto.randomUUID
-        ? crypto.randomUUID()
-        : 'p_' + Date.now();
+    const newId = createUuid();
 
     const newPost: CouplePost = {
       id: newId,
@@ -881,10 +943,7 @@ export default function MomentsPage() {
     if (!pairCode) return;
 
     const newLog: BadgeLog = {
-      id:
-        typeof crypto !== 'undefined' && crypto.randomUUID
-          ? crypto.randomUUID()
-          : 'log_' + Date.now(),
+      id: createUuid(),
       pair_code: pairCode,
       sender_id: userId,
       sender_nickname: nickname,
@@ -923,6 +982,7 @@ export default function MomentsPage() {
     });
 
     // B. 立即乐观更新账本流水并落盘缓存
+    processedBadgeLogIdsRef.current.add(newLog.id);
     setBadgeLogs((prev) => {
       const nextLogs = [newLog, ...prev];
       try {
@@ -959,7 +1019,8 @@ export default function MomentsPage() {
           console.warn('原子更新徽章 RPC 异常（请确认已执行 migration_v6_atomic_perf.sql）:', rpcError.message);
         }
 
-        await supabase.from('badge_logs').insert({
+        const { error: logErr } = await supabase.from('badge_logs').insert({
+          id: newLog.id,
           pair_code: pairCode,
           sender_id: userId,
           sender_nickname: nickname,
@@ -970,6 +1031,7 @@ export default function MomentsPage() {
           reason: reasonText,
           post_id: isValidUuid(postId) ? postId : null,
         });
+        if (logErr) console.warn('写入徽章流水异常:', logErr.message);
       } catch (err) {
         console.error('增加徽章持久化异常:', err);
       }
@@ -1003,7 +1065,7 @@ export default function MomentsPage() {
       }
     } else {
       const newReaction: PostReaction = {
-        id: 'react_' + Date.now(),
+        id: createUuid(),
         pair_code: pairCode,
         post_id: postId,
         user_id: userId,
@@ -1019,14 +1081,16 @@ export default function MomentsPage() {
         emoji,
         newReaction,
       });
-      if (isSupabaseConfigured) {
-        await supabase.from('post_reactions').insert({
+      if (isSupabaseConfigured && isValidUuid(postId)) {
+        const { error } = await supabase.from('post_reactions').insert({
+          id: newReaction.id,
           pair_code: pairCode,
           post_id: postId,
           user_id: userId,
           user_nickname: nickname,
           emoji,
         });
+        if (error) console.warn('写入贴纸表态异常:', error.message);
       }
     }
   };
@@ -1039,8 +1103,9 @@ export default function MomentsPage() {
 
     sendBroadcast('MOMENTS:DELETE_POST', { postId });
 
-    if (isSupabaseConfigured) {
-      await supabase.from('couple_posts').delete().eq('id', postId);
+    if (isSupabaseConfigured && isValidUuid(postId)) {
+      const { error } = await supabase.from('couple_posts').delete().eq('id', postId);
+      if (error) console.warn('删除消息失败:', error.message);
     }
   };
 

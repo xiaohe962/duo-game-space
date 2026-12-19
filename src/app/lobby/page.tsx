@@ -16,6 +16,8 @@ import {
   Info,
   X,
   Sparkles,
+  RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 
 interface ModuleInfo {
@@ -103,6 +105,8 @@ export default function LobbyPage() {
     isLoading,
     partnerOnline,
     partnerNickname,
+    connectionStatus,
+    reconnectNow,
   } = usePairAuth();
 
   const [copied, setCopied] = useState(false);
@@ -155,6 +159,51 @@ export default function LobbyPage() {
             <span className={`w-1.5 h-1.5 rounded-full ${partnerOnline ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
             <span>{partnerOnline ? 'TA 在线' : 'TA 离线'}</span>
           </div>
+
+          <div
+            className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+              connectionStatus === 'connected'
+                ? 'bg-emerald-950/50 text-emerald-300 border-emerald-700/60'
+                : connectionStatus === 'error'
+                ? 'bg-rose-950/60 text-rose-200 border-rose-700/60'
+                : connectionStatus === 'unconfigured'
+                ? 'bg-slate-800 text-slate-300 border-slate-600'
+                : 'bg-amber-950/50 text-amber-200 border-amber-700/60'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                connectionStatus === 'connected'
+                  ? 'bg-emerald-400'
+                  : connectionStatus === 'error'
+                  ? 'bg-rose-400'
+                  : connectionStatus === 'unconfigured'
+                  ? 'bg-slate-400'
+                  : 'bg-amber-400 animate-pulse'
+              }`}
+            />
+            <span>
+              {connectionStatus === 'connected'
+                ? '实时已连接'
+                : connectionStatus === 'connecting'
+                ? '通道连接中'
+                : connectionStatus === 'reconnecting'
+                ? '自动重连中'
+                : connectionStatus === 'error'
+                ? '连接异常'
+                : '本地演示模式'}
+            </span>
+            {(connectionStatus === 'error' || connectionStatus === 'reconnecting') && (
+              <button
+                type="button"
+                onClick={reconnectNow}
+                className="ml-0.5 inline-flex items-center hover:text-white"
+                title="点击重试实时连接"
+              >
+                <RefreshCw className="w-2.5 h-2.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* 右侧：房间码与身份 */}
@@ -176,6 +225,15 @@ export default function LobbyPage() {
           </button>
         </div>
       </div>
+
+      {connectionStatus === 'unconfigured' && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+          <span>
+            未检测到 Supabase 环境变量，当前处于本地演示模式，跨设备无法联机同步。请在 <code className="font-mono">.env.local</code> 或部署平台补充配置后重新构建。
+          </span>
+        </div>
+      )}
 
       {/* 模块选择主入口卡片：精简内容，仅保留标题，简介折叠至感叹号里 */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

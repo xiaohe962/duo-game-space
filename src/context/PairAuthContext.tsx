@@ -8,6 +8,19 @@ import { pullRemoteRoomAIConfig, AIConfig } from '@/lib/ai/guessAI';
 
 type BroadcastHandler = (payload: any) => void;
 
+export type RealtimeConnectionStatus =
+  | 'unconfigured'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'error';
+
+interface PendingBroadcastItem {
+  event: string;
+  payload: any;
+  queuedAt: number;
+}
+
 interface PairAuthContextType {
   pairCode: string | null;
   userId: string;
@@ -20,12 +33,14 @@ interface PairAuthContextType {
   isLoading: boolean;
   partnerOnline: boolean;
   partnerNickname: string;
+  connectionStatus: RealtimeConnectionStatus;
   reconnectTick: number;
   createRoom: (nickname: string, pin?: string) => Promise<string>;
   joinRoom: (code: string, role: PlayerRole, nickname: string, pin?: string) => Promise<boolean>;
   unbind: () => void;
   updateNickname: (newNickname: string) => Promise<void>;
   refreshRoom: () => Promise<void>;
+  reconnectNow: () => void;
   sendBroadcast: (event: string, payload?: any) => void;
   onBroadcast: (event: string, handler: BroadcastHandler) => () => void;
 }
@@ -39,12 +54,19 @@ const STORAGE_KEY_NICKNAME = 'duo_nickname';
 const STORAGE_KEY_ROOM_CACHE = 'duo_room_cache';
 const BG_RELEASE_DELAY_MS = 30000;
 const RECENT_EVENT_TTL_MS = 5000;
+const PENDING_BROADCAST_TTL_MS = 15000;
+const MAX_PENDING_BROADCASTS = 50;
+const RETRY_RECONNECT_DELAY_MS = 5000;
+
 const STATE_SYNC_EVENTS = new Set([
   'DRAW:GAME_STATE',
   'GUESS:STATE_UPDATE',
+  'ROOM:PARTNER_JOINED',
   'ROOM:NICKNAME_UPDATE',
   'ROOM:AI_CONFIG_SYNC',
 ]);
+
+const EPHEMERAL_EVENTS = new Set(['DRAW:STROKE']);
 
 const PREDICTABLE_CODES = new Set([
   '5200', '5201', '1314', '0520', '2024', '2025', '2026', '2027',
@@ -54,13 +76,9 @@ const PREDICTABLE_CODES = new Set([
 
 function isPredictable4Digit(code: string): boolean {
   if (PREDICTABLE_CODES.has(code)) return true;
-  // 四连号 (0000, 1111...9999)
   if (/^(\d)\1{3}$/.test(code)) return true;
-  // 三连号开头或结尾 (1112, 0009...)
   if (/^(\d)\1{2}/.test(code) || /(\d)\1{2}$/.test(code)) return true;
-  // 对称规律号 (AABB / ABAB)
   if (/^(\d)\1(\d)\2$/.test(code) || /^(\d)(\d)\1\2$/.test(code)) return true;
-  // 连续递增或递减顺子 (0123, 1234, 9876...)
   const d = code.split('').map(Number);
   const diff1 = d[1] - d[0];
   if ((diff1 === 1 || diff1 === -1) && d[2] - d[1] === diff1 && d[3] - d[2] === diff1) {
@@ -71,14 +89,9 @@ function isPredictable4Digit(code: string): boolean {
 
 export function generateSafe4DigitCode(): string {
   for (let i = 0; i < 40; i++) {
-    const candidate = Math.floor(Math.random() * 10000)
-      .toString()
-      .padStart(4, '0');
-    if (!isPredictable4Digit(candidate)) {
-      return candidate;
-    }
+    const candidate = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
+    if (!isPredictable4Digit(candidate)) return candidate;
   }
-  // 极罕见兜底返回非四连号随机码
   return Math.floor(1000 + Math.random() * 9000).toString();
 }
 
@@ -118,11 +131,19 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
   const [room, setRoom] = useState<CoupleRoom | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [partnerOnline, setPartnerOnline] = useState<boolean>(false);
+  const [connectionStatus, setConnectionStatus] = useState<RealtimeConnectionStatus>(
+    isSupabaseConfigured ? 'connecting' : 'unconfigured'
+  );
   const [reconnectTick, setReconnectTick] = useState<number>(0);
 
-  // 唯一全局 Realtime 频道与事件总线
   const channelRef = useRef<RealtimeChannel | null>(null);
+  const channelPairCodeRef = useRef<string | null>(null);
   const channelSubscribedRef = useRef<boolean>(false);
+  const hadChannelSubscribedRef = useRef<boolean>(false);
+  const hadChannelDisconnectRef = useRef<boolean>(false);
+  const pendingBroadcastsRef = useRef<PendingBroadcastItem[]>([]);
+  const retryReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryAttemptsRef = useRef<number>(0);
   const listenersRef = useRef<Map<string, Set<BroadcastHandler>>>(new Map());
   const recentEventsRef = useRef<Map<string, { payload: any; ts: number }>>(new Map());
   const bgReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -133,9 +154,18 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
   const mountedAtRef = useRef<number>(Date.now());
   const [channelEpoch, setChannelEpoch] = useState<number>(0);
 
-  // 跨设备固定账号哈希
+  // 易变状态镜像 Ref，避免频道 Effect 因昵称修改等无关变动无谓重建 WebSocket
+  const pairCodeRef = useRef<string | null>(pairCode);
+  const roleRef = useRef<PlayerRole>(role);
+  const nicknameRef = useRef<string>(nickname);
+  pairCodeRef.current = pairCode;
+  roleRef.current = role;
+  nicknameRef.current = nickname;
+
   const userId = pairCode ? `pair_${pairCode}_${role}` : '';
   const partnerUserId = pairCode ? `pair_${pairCode}_${role === 'host' ? 'guest' : 'host'}` : '';
+  const userIdRef = useRef<string>(userId);
+  userIdRef.current = userId;
   const isHost = role === 'host';
   const isPaired = Boolean(room && room.status === 'paired' && room.guest_user_id);
   const partnerNickname = isHost ? (room?.guest_nickname || '队友') : (room?.host_nickname || '房主');
@@ -147,7 +177,19 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     } catch (_) {}
   }, []);
 
-  // 退出绑定清理
+  const emitLocalEvent = useCallback((eventName: string, payload?: any) => {
+    const handlers = listenersRef.current.get(eventName);
+    if (handlers && handlers.size > 0) {
+      handlers.forEach((cb) => {
+        try {
+          cb(payload);
+        } catch (err) {
+          console.error(`Local event handler [${eventName}] error:`, err);
+        }
+      });
+    }
+  }, []);
+
   const unbind = useCallback(() => {
     if (pairCode) {
       localStorage.removeItem(`${STORAGE_KEY_ROOM_CACHE}_${pairCode}`);
@@ -155,34 +197,47 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     localStorage.removeItem(STORAGE_KEY_CODE);
     localStorage.removeItem(STORAGE_KEY_ROLE);
     localStorage.removeItem(STORAGE_KEY_PIN);
+    channelSubscribedRef.current = false;
+    channelRef.current = null;
+    channelPairCodeRef.current = null;
     recentEventsRef.current.clear();
+    pendingBroadcastsRef.current = [];
     prevPartnerOnlineRef.current = false;
+    hadChannelSubscribedRef.current = false;
+    hadChannelDisconnectRef.current = false;
+    retryAttemptsRef.current = 0;
+    if (retryReconnectTimerRef.current) {
+      clearTimeout(retryReconnectTimerRef.current);
+      retryReconnectTimerRef.current = null;
+    }
+    if (partnerSyncTimerRef.current) {
+      clearTimeout(partnerSyncTimerRef.current);
+      partnerSyncTimerRef.current = null;
+    }
     setPairCode(null);
     setRoom(null);
     setPartnerOnline(false);
+    setConnectionStatus(isSupabaseConfigured ? 'connecting' : 'unconfigured');
   }, [pairCode]);
 
-  // 查询房间详情并静默更新缓存
   const fetchRoom = useCallback(
-    async (
-      code: string,
-      verifyRole?: PlayerRole,
-      verifyPin?: string
-    ): Promise<CoupleRoom | null> => {
+    async (code: string, verifyRole?: PlayerRole, verifyPin?: string): Promise<CoupleRoom | null> => {
       if (!isSupabaseConfigured) {
-        const mockRoom = buildOptimisticRoom(code, verifyRole || 'host', 'Player 1', verifyPin || '0000');
+        const mockRoom = buildOptimisticRoom(
+          code,
+          verifyRole || roleRef.current,
+          nicknameRef.current || 'Player 1',
+          verifyPin || '0000'
+        );
         setRoom(mockRoom);
         return mockRoom;
       }
-
       try {
         const { data, error } = await supabase
           .from('couple_rooms')
           .select('*')
           .eq('code', code)
           .maybeSingle();
-
-        // 明确查不到房间（无网络错误且返回 null）时回退登录页
         if (!error && !data) {
           localStorage.removeItem(STORAGE_KEY_CODE);
           localStorage.removeItem(`${STORAGE_KEY_ROOM_CACHE}_${code}`);
@@ -190,14 +245,8 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           setRoom(null);
           return null;
         }
-
-        if (error || !data) {
-          return null;
-        }
-
+        if (error || !data) return null;
         const remoteRoom = data as CoupleRoom;
-
-        // 后台核验 PIN 凭据是否仍有效
         if (verifyRole && verifyPin) {
           const expectedPin = verifyRole === 'host' ? remoteRoom.host_pin : remoteRoom.guest_pin;
           if (expectedPin && expectedPin !== verifyPin) {
@@ -209,7 +258,6 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
             return null;
           }
         }
-
         setRoom(remoteRoom);
         cacheRoomLocally(remoteRoom);
         return remoteRoom;
@@ -221,24 +269,19 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     [cacheRoomLocally]
   );
 
-  // 1. SWR 乐观首屏秒开：存在本地房间码立即释放 loading，后台静默核验房间与 AI 共享配置
   useEffect(() => {
     const savedCode = localStorage.getItem(STORAGE_KEY_CODE);
     const savedRole = (localStorage.getItem(STORAGE_KEY_ROLE) as PlayerRole) || 'host';
     const savedPin = localStorage.getItem(STORAGE_KEY_PIN) || '0000';
     const savedNickname =
       localStorage.getItem(STORAGE_KEY_NICKNAME) || (savedRole === 'host' ? 'Player 1' : 'Player 2');
-
     setRole(savedRole);
     setPin(savedPin);
     setNickname(savedNickname);
-
     if (savedCode && /^\d{4}$/.test(savedCode)) {
       setPairCode(savedCode);
       setRoom(buildOptimisticRoom(savedCode, savedRole, savedNickname, savedPin));
-      setIsLoading(false); // 0ms 秒开渲染
-
-      // 后台静默同步房间与房间共享 AI 配置
+      setIsLoading(false);
       fetchRoom(savedCode, savedRole, savedPin);
       pullRemoteRoomAIConfig(savedCode).then((cfg) => {
         if (cfg && typeof window !== 'undefined') {
@@ -250,7 +293,6 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [fetchRoom]);
 
-  // 事件总线：注册/注销广播监听器（若 5 秒状态环形缓存命中则立即同步回放一次，消除切换路由瞬间的漏帧）
   const onBroadcast = useCallback((event: string, handler: BroadcastHandler) => {
     let set = listenersRef.current.get(event);
     if (!set) {
@@ -258,7 +300,6 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       listenersRef.current.set(event, set);
     }
     set.add(handler);
-
     if (STATE_SYNC_EVENTS.has(event)) {
       const cached = recentEventsRef.current.get(event);
       if (cached) {
@@ -273,51 +314,120 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         }
       }
     }
-
     return () => {
       const currentSet = listenersRef.current.get(event);
       if (currentSet) {
         currentSet.delete(handler);
-        if (currentSet.size === 0) {
-          listenersRef.current.delete(event);
-        }
+        if (currentSet.size === 0) listenersRef.current.delete(event);
       }
     };
   }, []);
 
-  // 事件总线：通过唯一全局频道发送广播
-  const sendBroadcast = useCallback((event: string, payload: any = {}) => {
-    const ch = channelRef.current;
-    if (!ch || !channelSubscribedRef.current) return;
-    ch.send({
-      type: 'broadcast',
-      event,
-      payload,
-    });
+  const dispatchOnChannel = useCallback((ch: RealtimeChannel, event: string, payload: any) => {
+    const isEphemeral = EPHEMERAL_EVENTS.has(event);
+    const sendPromise = ch.send({ type: 'broadcast', event, payload });
+    if (!isEphemeral && sendPromise && typeof sendPromise.then === 'function') {
+      sendPromise
+        .then((status) => {
+          if (status !== 'ok' && typeof ch.httpSend === 'function') {
+            ch.httpSend(event, payload ?? {}).catch((err) => {
+              console.warn(`Broadcast [${event}] httpSend fallback failed:`, err);
+            });
+          }
+        })
+        .catch(() => {
+          if (typeof ch.httpSend === 'function') {
+            ch.httpSend(event, payload ?? {}).catch((err) => {
+              console.warn(`Broadcast [${event}] httpSend fallback failed:`, err);
+            });
+          }
+        });
+    }
   }, []);
 
-  // 2. 全局唯一房间频道：多路复用广播总线 + Realtime Presence 在线感知（彻底淘汰 12s 轮询写库与 postgres_changes）
+  const enqueuePendingBroadcast = useCallback((event: string, payload: any) => {
+    if (EPHEMERAL_EVENTS.has(event)) return;
+    const now = Date.now();
+    const filtered = pendingBroadcastsRef.current.filter(
+      (item) => now - item.queuedAt <= PENDING_BROADCAST_TTL_MS
+    );
+    filtered.push({ event, payload, queuedAt: now });
+    if (filtered.length > MAX_PENDING_BROADCASTS) {
+      filtered.splice(0, filtered.length - MAX_PENDING_BROADCASTS);
+    }
+    pendingBroadcastsRef.current = filtered;
+  }, []);
+
+  const flushPendingBroadcasts = useCallback(
+    (ch: RealtimeChannel) => {
+      if (pendingBroadcastsRef.current.length === 0) return;
+      const now = Date.now();
+      const items = pendingBroadcastsRef.current.filter(
+        (item) => now - item.queuedAt <= PENDING_BROADCAST_TTL_MS
+      );
+      pendingBroadcastsRef.current = [];
+      items.forEach((item) => dispatchOnChannel(ch, item.event, item.payload));
+    },
+    [dispatchOnChannel]
+  );
+
+  const sendBroadcast = useCallback(
+    (event: string, payload: any = {}) => {
+      if (!isSupabaseConfigured) return;
+      const ch = channelRef.current;
+      if (
+        !ch ||
+        !channelSubscribedRef.current ||
+        (pairCodeRef.current && channelPairCodeRef.current !== pairCodeRef.current)
+      ) {
+        enqueuePendingBroadcast(event, payload);
+        return;
+      }
+      dispatchOnChannel(ch, event, payload);
+    },
+    [dispatchOnChannel, enqueuePendingBroadcast]
+  );
+
+  const reconnectNow = useCallback(() => {
+    if (!isSupabaseConfigured || !pairCodeRef.current) return;
+    retryAttemptsRef.current = 0;
+    isDormantRef.current = false;
+    if (retryReconnectTimerRef.current) {
+      clearTimeout(retryReconnectTimerRef.current);
+      retryReconnectTimerRef.current = null;
+    }
+    setConnectionStatus('reconnecting');
+    setChannelEpoch((prev) => prev + 1);
+    setReconnectTick((prev) => prev + 1);
+    fetchRoom(pairCodeRef.current);
+  }, [fetchRoom]);
+
+  // 2. 全局唯一房间频道：广播总线 + Presence 在线感知 + 轻量 postgres_changes 状态兜底
   useEffect(() => {
-    if (!pairCode || !userId || !isSupabaseConfigured) return;
+    if (!isSupabaseConfigured) {
+      setConnectionStatus('unconfigured');
+      return;
+    }
+    if (!pairCode || !userId) return;
 
     isDormantRef.current = false;
     channelSubscribedRef.current = false;
+    setConnectionStatus(hadChannelSubscribedRef.current ? 'reconnecting' : 'connecting');
 
     const channel = supabase.channel(`duo_room_${pairCode}`, {
       config: {
-        broadcast: { self: false },
+        broadcast: { self: false, ack: true },
         presence: { key: userId },
       },
     });
     channelRef.current = channel;
+    channelPairCodeRef.current = pairCode;
 
-    // 统一广播分发器
     channel.on('broadcast', { event: '*' }, (msg: any) => {
       const eventName: string | undefined = msg?.event;
       const payload = msg?.payload;
       if (!eventName) return;
 
-      // 内置房间级系统事件处理
       if (eventName === 'ROOM:PARTNER_JOINED' && payload?.room) {
         const nextRoom = payload.room as CoupleRoom;
         setRoom(nextRoom);
@@ -345,36 +455,116 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // 若属于核心状态类事件，存入 5 秒环形缓存以防业务路由切换瞬间丢帧
       if (STATE_SYNC_EVENTS.has(eventName)) {
         const now = Date.now();
         recentEventsRef.current.set(eventName, { payload, ts: now });
         recentEventsRef.current.forEach((v, k) => {
-          if (now - v.ts > RECENT_EVENT_TTL_MS) {
-            recentEventsRef.current.delete(k);
-          }
+          if (now - v.ts > RECENT_EVENT_TTL_MS) recentEventsRef.current.delete(k);
         });
       }
 
-      // 派发给各业务页面订阅的回调
-      const handlers = listenersRef.current.get(eventName);
-      if (handlers && handlers.size > 0) {
-        handlers.forEach((cb) => {
-          try {
-            cb(payload);
-          } catch (err) {
-            console.error(`Broadcast handler [${eventName}] error:`, err);
-          }
-        });
-      }
+      emitLocalEvent(eventName, payload);
     });
 
-    // Realtime Presence 在线状态同步（毫秒级响应，零 DB 写入）
+    const roomFilter = `pair_code=eq.${pairCode}`;
+    channel
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'couple_rooms', filter: `code=eq.${pairCode}` },
+        (change: any) => {
+          const nextRow = change?.new as CoupleRoom | undefined;
+          if (nextRow && nextRow.code === pairCode) {
+            setRoom(nextRow);
+            cacheRoomLocally(nextRow);
+          } else if (change?.eventType === 'DELETE') {
+            fetchRoom(pairCode);
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'guess_sessions', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:GUESS_CHANGED', { table: 'guess_sessions', change })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'guess_questions', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:GUESS_CHANGED', { table: 'guess_questions', change })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'guess_records', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:GUESS_CHANGED', { table: 'guess_records', change })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'draw_sessions', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:DRAW_CHANGED', { table: 'draw_sessions', change })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'draw_messages', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:DRAW_CHANGED', { table: 'draw_messages', change })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'couple_posts', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:MOMENTS_CHANGED', { table: 'couple_posts', change })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'post_reactions', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:MOMENTS_CHANGED', { table: 'post_reactions', change })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'badge_balances', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:MOMENTS_CHANGED', { table: 'badge_balances', change })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'badge_logs', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:MOMENTS_CHANGED', { table: 'badge_logs', change })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'user_status', filter: roomFilter },
+        (change: any) => {
+          const row = (change?.new?.user_id ? change.new : change?.old) as any;
+          if (row?.user_id === `room_ai_config_${pairCode}`) {
+            pullRemoteRoomAIConfig(pairCode).then((cfg) => {
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: cfg }));
+              }
+            });
+            return;
+          }
+          emitLocalEvent('DB:MOMENTS_CHANGED', { table: 'user_status', change });
+        }
+      );
+
     const evaluatePresence = () => {
       const state = channel.presenceState();
       const presentKeys = Object.keys(state || {});
-      const isPartnerHere = presentKeys.some((k) => k === partnerUserId || (k !== userId && k.startsWith(`pair_${pairCode}_`)));
+      const isPartnerHere = presentKeys.some(
+        (k) => k === partnerUserId || (k !== userId && k.startsWith(`pair_${pairCode}_`))
+      );
       setPartnerOnline(isPartnerHere);
+    };
+
+    const scheduleChannelRecovery = () => {
+      if (isDormantRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        return;
+      }
+      if (retryReconnectTimerRef.current) return;
+      const delay = Math.min(RETRY_RECONNECT_DELAY_MS * Math.max(1, retryAttemptsRef.current + 1), 15000);
+      retryReconnectTimerRef.current = setTimeout(() => {
+        retryReconnectTimerRef.current = null;
+        if (!channelSubscribedRef.current && !isDormantRef.current && pairCodeRef.current === pairCode) {
+          retryAttemptsRef.current += 1;
+          setChannelEpoch((prev) => prev + 1);
+        }
+      }, delay);
     };
 
     channel
@@ -383,33 +573,69 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       .on('presence', { event: 'leave' }, evaluatePresence)
       .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
+          const wasDisconnected = hadChannelDisconnectRef.current;
+          const isSubsequentSubscribe = hadChannelSubscribedRef.current;
+          hadChannelSubscribedRef.current = true;
+          hadChannelDisconnectRef.current = false;
+          retryAttemptsRef.current = 0;
+          if (retryReconnectTimerRef.current) {
+            clearTimeout(retryReconnectTimerRef.current);
+            retryReconnectTimerRef.current = null;
+          }
           channelSubscribedRef.current = true;
+          setConnectionStatus('connected');
+
+          flushPendingBroadcasts(channel);
+
+          if (isSubsequentSubscribe && wasDisconnected) {
+            setReconnectTick((prev) => prev + 1);
+            fetchRoom(pairCode);
+          }
+
           try {
             await channel.track({
               userId,
-              role,
-              nickname,
+              role: roleRef.current,
+              nickname: nicknameRef.current,
               onlineAt: Date.now(),
             });
           } catch (e) {
             console.warn('Presence track 异常:', e);
           }
-        } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR') {
+        } else if (status === 'TIMED_OUT' || status === 'CHANNEL_ERROR') {
           channelSubscribedRef.current = false;
+          hadChannelDisconnectRef.current = true;
+          if (!isDormantRef.current) {
+            setConnectionStatus(status === 'CHANNEL_ERROR' ? 'error' : 'reconnecting');
+            scheduleChannelRecovery();
+          }
+        } else if (status === 'CLOSED') {
+          channelSubscribedRef.current = false;
+          hadChannelDisconnectRef.current = true;
+          if (!isDormantRef.current) {
+            setConnectionStatus('reconnecting');
+          }
         }
       });
 
     return () => {
       channelSubscribedRef.current = false;
-      channelRef.current = null;
+      if (channelRef.current === channel) {
+        channelRef.current = null;
+        channelPairCodeRef.current = null;
+      }
+      if (retryReconnectTimerRef.current) {
+        clearTimeout(retryReconnectTimerRef.current);
+        retryReconnectTimerRef.current = null;
+      }
       try {
         channel.untrack();
       } catch (_) {}
       supabase.removeChannel(channel);
     };
-  }, [pairCode, userId, partnerUserId, role, nickname, channelEpoch, cacheRoomLocally]);
+  }, [pairCode, userId, partnerUserId, channelEpoch, cacheRoomLocally, emitLocalEvent, fetchRoom, flushPendingBroadcasts]);
 
-  // 3. 后台挂起超过 30 秒自动释放 WebSocket 连接，切回前台自动重连并同步（防御 iOS/微信冻结定时器唤醒反杀）
+  // 3. 后台挂起超过 30 秒自动释放 WebSocket 连接，切回前台自动重连并同步
   useEffect(() => {
     if (!pairCode || !isSupabaseConfigured || typeof document === 'undefined') return;
 
@@ -421,6 +647,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           if (document.visibilityState !== 'hidden') return;
           isDormantRef.current = true;
           channelSubscribedRef.current = false;
+          hadChannelDisconnectRef.current = true;
           if (channelRef.current) {
             const stale = channelRef.current;
             channelRef.current = null;
@@ -439,8 +666,14 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         const hiddenDuration = hiddenAtRef.current > 0 ? Date.now() - hiddenAtRef.current : 0;
         hiddenAtRef.current = 0;
 
-        if (isDormantRef.current || !channelRef.current || hiddenDuration > BG_RELEASE_DELAY_MS) {
+        if (
+          isDormantRef.current ||
+          !channelRef.current ||
+          !channelSubscribedRef.current ||
+          hiddenDuration > BG_RELEASE_DELAY_MS
+        ) {
           isDormantRef.current = false;
+          setConnectionStatus('reconnecting');
           setChannelEpoch((prev) => prev + 1);
           setReconnectTick((prev) => prev + 1);
           fetchRoom(pairCode);
@@ -450,7 +683,6 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    // 移动端 iOS Safari / 微信 WebView 关闭标签页时立即发送 untrack 加速对方感知离线
     const handlePageHide = () => {
       if (channelRef.current) {
         try {
@@ -458,8 +690,14 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         } catch (_) {}
       }
     };
+    const handleOnline = () => {
+      if (!channelSubscribedRef.current && pairCodeRef.current) {
+        reconnectNow();
+      }
+    };
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', handlePageHide);
+      window.addEventListener('online', handleOnline);
     }
 
     return () => {
@@ -467,16 +705,16 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (typeof window !== 'undefined') {
         window.removeEventListener('pagehide', handlePageHide);
+        window.removeEventListener('online', handleOnline);
       }
     };
-  }, [pairCode, fetchRoom]);
+  }, [pairCode, fetchRoom, reconnectNow]);
 
-  // 记录当前房间会话挂载时间，用于区分“初次进房”与“中途重连”
   useEffect(() => {
     mountedAtRef.current = Date.now();
   }, [pairCode]);
 
-  // 3.1 队友上线确定性对账：仅在页面稳定运行 >3 秒后的中途重连时延迟 800ms 触发静默同步，避免双端初进房重复查库
+  // 3.1 队友上线确定性对账：仅在页面稳定运行 >3 秒后的中途重连时延迟 800ms 触发静默同步
   useEffect(() => {
     const wasOnline = prevPartnerOnlineRef.current;
     prevPartnerOnlineRef.current = partnerOnline;
@@ -485,6 +723,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       if (partnerSyncTimerRef.current) clearTimeout(partnerSyncTimerRef.current);
       partnerSyncTimerRef.current = setTimeout(() => {
         setReconnectTick((prev) => prev + 1);
+        fetchRoom(pairCode);
       }, 800);
     }
 
@@ -494,9 +733,8 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         partnerSyncTimerRef.current = null;
       }
     };
-  }, [partnerOnline, pairCode]);
+  }, [partnerOnline, pairCode, fetchRoom]);
 
-  // 4. 创建新房间（生成安全非规律 4 位房间码，碰撞自动重试，默认随机非规律 PIN）
   const createRoom = async (hostNick: string, accessPin?: string): Promise<string> => {
     const cleanNick = hostNick.trim() || 'Player 1';
     const cleanPin = accessPin?.trim() || generateSafe4DigitCode();
@@ -525,7 +763,6 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           createdRoom = data as CoupleRoom;
           break;
         }
-        // 唯一键冲突则重试生成新房间码，其他错误直接抛出
         if (error && error.code !== '23505') {
           throw new Error('创建房间失败: ' + error.message);
         }
@@ -551,6 +788,28 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       };
     }
 
+    const switchingRoom = pairCodeRef.current !== code || channelPairCodeRef.current !== code;
+    pendingBroadcastsRef.current = [];
+    if (switchingRoom) {
+      recentEventsRef.current.clear();
+      channelSubscribedRef.current = false;
+      channelRef.current = null;
+      channelPairCodeRef.current = null;
+      hadChannelSubscribedRef.current = false;
+      hadChannelDisconnectRef.current = false;
+      retryAttemptsRef.current = 0;
+      prevPartnerOnlineRef.current = false;
+      if (retryReconnectTimerRef.current) {
+        clearTimeout(retryReconnectTimerRef.current);
+        retryReconnectTimerRef.current = null;
+      }
+      if (partnerSyncTimerRef.current) {
+        clearTimeout(partnerSyncTimerRef.current);
+        partnerSyncTimerRef.current = null;
+      }
+      setPartnerOnline(false);
+    }
+    pairCodeRef.current = code;
     setRoom(createdRoom);
     cacheRoomLocally(createdRoom);
     setPairCode(code);
@@ -564,7 +823,6 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     return code;
   };
 
-  // 5. 输入 4 位码加入或跨设备认领登录
   const joinRoom = async (
     code: string,
     targetRole: PlayerRole,
@@ -627,6 +885,28 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       finalRoom = buildOptimisticRoom(cleanCode, targetRole, cleanNick, cleanPin);
     }
 
+    const switchingRoom = pairCodeRef.current !== cleanCode || channelPairCodeRef.current !== cleanCode;
+    pendingBroadcastsRef.current = [];
+    if (switchingRoom) {
+      recentEventsRef.current.clear();
+      channelSubscribedRef.current = false;
+      channelRef.current = null;
+      channelPairCodeRef.current = null;
+      hadChannelSubscribedRef.current = false;
+      hadChannelDisconnectRef.current = false;
+      retryAttemptsRef.current = 0;
+      prevPartnerOnlineRef.current = false;
+      if (retryReconnectTimerRef.current) {
+        clearTimeout(retryReconnectTimerRef.current);
+        retryReconnectTimerRef.current = null;
+      }
+      if (partnerSyncTimerRef.current) {
+        clearTimeout(partnerSyncTimerRef.current);
+        partnerSyncTimerRef.current = null;
+      }
+      setPartnerOnline(false);
+    }
+    pairCodeRef.current = cleanCode;
     setRoom(finalRoom);
     cacheRoomLocally(finalRoom);
     setPairCode(cleanCode);
@@ -638,40 +918,59 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     localStorage.setItem(STORAGE_KEY_PIN, cleanPin);
     localStorage.setItem(STORAGE_KEY_NICKNAME, cleanNick);
 
-    // 静默拉取房间共享 AI 配置
     pullRemoteRoomAIConfig(cleanCode).then((cfg) => {
       if (cfg && typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: cfg }));
       }
     });
 
-    // 若之前房主在线等待中，短延迟广播通知房间状态变更
-    if (finalRoom.status === 'paired') {
-      setTimeout(() => {
-        sendBroadcast('ROOM:PARTNER_JOINED', { room: finalRoom });
-      }, 600);
+    // 直接进入待发队列，在频道 SUBSCRIBED 后自动 flush，彻底避免固定延迟丢包
+    if (finalRoom.status === 'paired' && isSupabaseConfigured) {
+      sendBroadcast('ROOM:PARTNER_JOINED', { room: finalRoom });
     }
 
     return true;
   };
 
-  // 6. 更新昵称（同时广播通知队友）
   const updateNickname = async (newNickname: string) => {
     const clean = newNickname.trim() || '玩家';
     setNickname(clean);
+    nicknameRef.current = clean;
     localStorage.setItem(STORAGE_KEY_NICKNAME, clean);
+
+    setRoom((prev) => {
+      if (!prev) return prev;
+      const field = isHost ? 'host_nickname' : 'guest_nickname';
+      const next = { ...prev, [field]: clean };
+      cacheRoomLocally(next);
+      return next;
+    });
 
     if (pairCode) {
       sendBroadcast('ROOM:NICKNAME_UPDATE', { role, nickname: clean });
     }
 
-    if (isSupabaseConfigured && pairCode && room) {
-      const field = isHost ? 'host_nickname' : 'guest_nickname';
-      await supabase.from('couple_rooms').update({ [field]: clean }).eq('code', pairCode);
+    if (channelRef.current && channelSubscribedRef.current && userIdRef.current) {
+      try {
+        await channelRef.current.track({
+          userId: userIdRef.current,
+          role: roleRef.current,
+          nickname: clean,
+          onlineAt: Date.now(),
+        });
+      } catch (_) {}
+    }
+
+    if (isSupabaseConfigured && pairCode) {
+      const field = (roleRef.current || role) === 'host' ? 'host_nickname' : 'guest_nickname';
+      const { error } = await supabase
+        .from('couple_rooms')
+        .update({ [field]: clean })
+        .eq('code', pairCode);
+      if (error) console.warn('更新昵称持久化失败:', error.message);
     }
   };
 
-  // 7. 刷新房间数据
   const refreshRoom = async () => {
     if (pairCode) {
       await fetchRoom(pairCode);
@@ -692,12 +991,14 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         isLoading,
         partnerOnline,
         partnerNickname,
+        connectionStatus,
         reconnectTick,
         createRoom,
         joinRoom,
         unbind,
         updateNickname,
         refreshRoom,
+        reconnectNow,
         sendBroadcast,
         onBroadcast,
       }}

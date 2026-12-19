@@ -22,10 +22,18 @@ const GlobalSettingsModal = dynamic(() => import('@/components/common/GlobalSett
   ssr: false,
 });
 
+const CONNECTION_META = {
+  connected: { dot: 'bg-emerald-400', label: '已连接', title: '实时通道已连接' },
+  connecting: { dot: 'bg-amber-400 animate-pulse', label: '连接中', title: '正在建立实时联机通道' },
+  reconnecting: { dot: 'bg-amber-400 animate-pulse', label: '重连中', title: '实时通道断开，正在自动重连' },
+  error: { dot: 'bg-rose-400', label: '重试', title: '实时通道异常，点击立即重连' },
+  unconfigured: { dot: 'bg-slate-400', label: '本地模式', title: '未配置 Supabase 环境变量，当前仅本地演示' },
+} as const;
+
 export function Navbar() {
   const router = useRouter();
   const pathname = usePathname();
-  const { pairCode, isPaired, partnerOnline, partnerNickname, unbind, role } = usePairAuth();
+  const { pairCode, partnerOnline, partnerNickname, connectionStatus, reconnectNow, unbind, role } = usePairAuth();
   const [copied, setCopied] = useState(false);
   const [showUnbindModal, setShowUnbindModal] = useState(false);
   const [showGlobalSettings, setShowGlobalSettings] = useState(false);
@@ -40,6 +48,7 @@ export function Navbar() {
   };
 
   const isLobby = pathname === '/' || pathname === '/lobby';
+  const connMeta = CONNECTION_META[connectionStatus];
 
   // 映射当前板块名称与图标
   const getPlateInfo = () => {
@@ -118,6 +127,23 @@ export function Navbar() {
               ) : (
                 <Copy className="w-3 h-3 text-[#BDC6E3]" />
               )}
+            </button>
+
+            {/* 实时通道状态 */}
+            <button
+              type="button"
+              onClick={() => {
+                if (connectionStatus === 'error' || connectionStatus === 'reconnecting') {
+                  reconnectNow();
+                }
+              }}
+              title={connMeta.title}
+              className={`flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#3D465C]/80 border border-[#545E79] text-[10px] font-mono ${
+                connectionStatus === 'error' ? 'hover:bg-[#545E79] cursor-pointer text-rose-200' : 'text-slate-300 cursor-default'
+              }`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${connMeta.dot}`} />
+              <span className="hidden md:inline">{connMeta.label}</span>
             </button>
 
             {/* 在线指示点 */}

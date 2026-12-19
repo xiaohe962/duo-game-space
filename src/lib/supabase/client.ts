@@ -40,28 +40,110 @@ const useSplitFetchProxy = isUsingSupabaseProxy && isWsDirect && isSupabaseConfi
 export const effectiveSupabaseUrl =
   isUsingSupabaseProxy && !useSplitFetchProxy ? proxyOriginPrefix : supabaseUrl;
 
-const proxiedFetch: typeof fetch | undefined = useSplitFetchProxy
-  ? (input, init) => {
-      const rawUrl =
-        typeof input === 'string'
-          ? input
-          : input instanceof URL
-          ? input.toString()
-          : typeof Request !== 'undefined' && input instanceof Request
-          ? input.url
-          : String(input);
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-      const nextUrl = rawUrl.startsWith(supabaseUrl)
-        ? `${proxyOriginPrefix}${rawUrl.slice(supabaseUrl.length)}`
-        : rawUrl;
+export function isValidUuid(str: string | null | undefined): boolean {
+  if (!str) return false;
+  return UUID_REGEX.test(str);
+}
 
-      if (typeof Request !== 'undefined' && input instanceof Request) {
-        if (nextUrl !== input.url) {
-          return fetch(nextUrl, (init ?? input) as unknown as RequestInit);
+/**
+ * 生成客户端标准 UUID v4（优先使用 crypto.randomUUID，兼容低版本 WebView / 非 HTTPS 局域网）
+ */
+export function createUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function getRequestMethod(input: RequestInfo | URL, init?: RequestInit): string {
+  if (init?.method) return init.method.toUpperCase();
+  if (typeof Request !== 'undefined' && input instanceof Request) {
+    return (input.method || 'GET').toUpperCase();
+  }
+  return 'GET';
+}
+
+function extractRawUrl(input: RequestInfo | URL): string {
+  if (typeof input === 'string') return input;
+  if (input instanceof URL) return input.toString();
+  if (typeof Request !== 'undefined' && input instanceof Request) return input.url;
+  return String(input);
+}
+
+function executeFetch(url: string, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  if (typeof Request !== 'undefined' && input instanceof Request) {
+    if (url !== input.url) {
+      const rewritten = new Request(url, input);
+      return init ? fetch(rewritten, init) : fetch(rewritten);
+    }
+    return fetch(input, init);
+  }
+  return fetch(url, init);
+}
+
+function isStreamBody(body: BodyInit | null | undefined): boolean {
+  return typeof ReadableStream !== 'undefined' && body instanceof ReadableStream;
+}
+
+const customFetch: typeof fetch | undefined = isBrowser && isSupabaseConfigured
+  ? async (input, init) => {
+      const rawUrl = extractRawUrl(input);
+      const method = getRequestMethod(input, init);
+      const isIdempotent = method === 'GET' || method === 'HEAD';
+
+      // 模式 A：动静分离代理，/sb-proxy 失败或未配置环境变量时平滑回退直连
+      if (useSplitFetchProxy && rawUrl.startsWith(supabaseUrl)) {
+        const proxiedUrl = `${proxyOriginPrefix}${rawUrl.slice(supabaseUrl.length)}`;
+        const canCloneRequest =
+          typeof Request !== 'undefined' && input instanceof Request && !input.bodyUsed;
+        const canRetryBody = isIdempotent || !isStreamBody(init?.body);
+        const fallbackReq = canCloneRequest && canRetryBody ? input.clone() : null;
+
+        try {
+          const res = await executeFetch(proxiedUrl, input, init);
+          const proxyErr = res.headers.get('X-Proxy-Error');
+          if (proxyErr === 'unconfigured' && (fallbackReq || !(input instanceof Request)) && canRetryBody) {
+            return await executeFetch(rawUrl, fallbackReq ?? input, init);
+          }
+          if (isIdempotent && (res.status === 502 || res.status === 503 || res.status === 504)) {
+            return await executeFetch(rawUrl, fallbackReq ?? input, init);
+          }
+          return res;
+        } catch (err) {
+          if ((fallbackReq || !(input instanceof Request)) && isIdempotent) {
+            return await executeFetch(rawUrl, fallbackReq ?? input, init);
+          }
+          throw err;
         }
-        return fetch(input, init);
       }
-      return fetch(nextUrl, init);
+
+      // 模式 B：直连或全量代理模式下，对偶发网络中断（如 ERR_CONNECTION_CLOSED）的幂等读请求做 1 次轻量重试
+      const canCloneForRetry =
+        isIdempotent && typeof Request !== 'undefined' && input instanceof Request && !input.bodyUsed;
+      const backupInput = canCloneForRetry ? input.clone() : input;
+      try {
+        return await executeFetch(rawUrl, input, init);
+      } catch (err) {
+        if (isIdempotent) {
+          await new Promise((r) => setTimeout(r, 250));
+          return await executeFetch(rawUrl, backupInput, init);
+        }
+        throw err;
+      }
     }
   : undefined;
 
@@ -84,8 +166,14 @@ export const supabase: SupabaseClient = createClient(
     auth: {
       persistSession: false,
     },
-    ...(proxiedFetch ? { global: { fetch: proxiedFetch } } : {}),
+    ...(customFetch ? { global: { fetch: customFetch } } : {}),
     realtime: {
+      heartbeatIntervalMs: 15000,
+      reconnectAfterMs: (tries: number) => {
+        const schedule = [500, 1000, 2000, 5000, 8000];
+        const idx = Math.max(0, tries - 1);
+        return schedule[Math.min(idx, schedule.length - 1)];
+      },
       params: {
         eventsPerSecond: 30, // 优化高频画笔广播
       },

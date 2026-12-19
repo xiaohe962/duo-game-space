@@ -6,7 +6,7 @@ import { useRouter } from 'next/navigation';
 import { usePairAuth } from '@/context/PairAuthContext';
 import { getRandomWords, WordItem } from '@/lib/data/wordBank';
 import { DrawSession, DrawMessage, DrawStrokePayload, DrawStrokePoint } from '@/lib/types';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase/client';
+import { supabase, isSupabaseConfigured, createUuid, isValidUuid } from '@/lib/supabase/client';
 import { soundEffects } from '@/lib/audio/sound';
 import confetti from 'canvas-confetti';
 import CustomColorPicker from '@/components/draw/CustomColorPicker';
@@ -144,6 +144,7 @@ export default function DrawPage() {
   const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncStagingRef = useRef<DrawStrokePayload[]>([]);
   const syncRedrawTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dbSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 状态快照 Ref（用于在 resize/timer 等回调中安全读取当前阶段，避免闭包陈旧与不必要的重复触发）
   const sessionRef = useRef<DrawSession | null>(session);
@@ -602,16 +603,60 @@ export default function DrawPage() {
       }
     });
 
+    const unsubDb = onBroadcast('DB:DRAW_CHANGED', (evt: { table?: string; change?: any }) => {
+      if (!evt?.table || !evt?.change) return;
+      const { table, change } = evt;
+      const row = change?.new;
+      const curSession = sessionRef.current;
+
+      if (table === 'draw_messages' && row?.id && curSession?.id === row.session_id) {
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === row.id)) return prev;
+          return [...prev, row as DrawMessage];
+        });
+        return;
+      }
+
+      if (table === 'draw_sessions' && row?.id) {
+        const curScores = (curSession?.scores || {}) as any;
+        const nextScores = (row.scores || {}) as any;
+        const changed =
+          !curSession ||
+          curSession.id !== row.id ||
+          curSession.status !== row.status ||
+          curSession.painter_id !== row.painter_id ||
+          curSession.guesser_id !== row.guesser_id ||
+          curSession.word !== row.word ||
+          curSession.winner_id !== row.winner_id ||
+          curSession.round_number !== row.round_number ||
+          curScores.host !== nextScores.host ||
+          curScores.guest !== nextScores.guest ||
+          curScores.round_start_time !== nextScores.round_start_time;
+        if (!changed) return;
+
+        if (dbSyncTimerRef.current) clearTimeout(dbSyncTimerRef.current);
+        dbSyncTimerRef.current = setTimeout(() => {
+          dbSyncTimerRef.current = null;
+          initOrFetchSession();
+        }, 450);
+      }
+    });
+
     return () => {
       if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
       if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
       if (syncRedrawTimerRef.current) clearTimeout(syncRedrawTimerRef.current);
+      if (dbSyncTimerRef.current) {
+        clearTimeout(dbSyncTimerRef.current);
+        dbSyncTimerRef.current = null;
+      }
       unsubStroke();
       unsubGameState();
       unsubSyncReq();
       unsubSyncRes();
+      unsubDb();
     };
-  }, [pairCode, onBroadcast, sendBroadcast, triggerVictoryConfetti]);
+  }, [pairCode, onBroadcast, sendBroadcast, triggerVictoryConfetti, initOrFetchSession]);
 
   // 笔迹微批次聚合发射：将 35ms 内的高频笔迹压缩为紧凑元组数组 c_batch，体积减小约 65%~70%
   const flushStrokes = useCallback(() => {
@@ -667,7 +712,7 @@ export default function DrawPage() {
     if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
     snapshotTimerRef.current = setTimeout(async () => {
       const curSession = sessionRef.current;
-      if (!curSession || curSession.status !== 'drawing') return;
+      if (!curSession || curSession.status !== 'drawing' || !isValidUuid(curSession.id)) return;
       const compactAll: CompactStrokeTuple[] = [];
       strokeHistoryRef.current.forEach((s) => {
         const tuple = encodeCompactStroke(s);
@@ -1025,28 +1070,31 @@ export default function DrawPage() {
   }, [session?.status, (session?.scores as any)?.round_start_time, getRemainingSeconds, isPainter]);
 
   const handleTimeUp = async () => {
-    if (!session) return;
+    const cur = sessionRef.current || session;
+    if (!cur || cur.status === 'settled') return;
     if (snapshotTimerRef.current) {
       clearTimeout(snapshotTimerRef.current);
       snapshotTimerRef.current = null;
     }
+    const endedAt = new Date().toISOString();
     const nextSession: DrawSession = {
-      ...session,
+      ...cur,
       status: 'settled',
-      ended_at: new Date().toISOString(),
+      ended_at: endedAt,
     };
     setSession(nextSession);
     broadcastState(nextSession, messages);
 
-    if (isSupabaseConfigured) {
-      await supabase
+    if (isSupabaseConfigured && isValidUuid(cur.id)) {
+      const { error } = await supabase
         .from('draw_sessions')
         .update({
           status: 'settled',
-          ended_at: new Date().toISOString(),
+          ended_at: endedAt,
           strokes_snapshot: null,
         })
-        .eq('id', session.id);
+        .eq('id', cur.id);
+      if (error) console.warn('超时结算写入失败:', error.message);
     }
   };
 
@@ -1054,7 +1102,7 @@ export default function DrawPage() {
   const handleRestartGame = async () => {
     if (!pairCode) return;
     const restartedSession: DrawSession = {
-      id: 'draw_' + Date.now(),
+      id: createUuid(),
       pair_code: pairCode,
       round_number: 1,
       status: 'word_selection',
@@ -1087,7 +1135,8 @@ export default function DrawPage() {
     broadcastState(restartedSession, [], 'DING', true);
 
     if (isSupabaseConfigured) {
-      await supabase.from('draw_sessions').insert({
+      const { error } = await supabase.from('draw_sessions').insert({
+        id: restartedSession.id,
         pair_code: pairCode,
         round_number: 1,
         status: 'word_selection',
@@ -1095,6 +1144,7 @@ export default function DrawPage() {
         guesser_id: guestId,
         scores: { host: 0, guest: 0 },
       });
+      if (error) console.warn('重开你画我猜失败:', error.message);
     }
   };
 
@@ -1117,8 +1167,8 @@ export default function DrawPage() {
     soundEffects.playDing();
     broadcastState(nextSession, messages, 'DING');
 
-    if (isSupabaseConfigured) {
-      await supabase
+    if (isSupabaseConfigured && isValidUuid(session.id)) {
+      const { error } = await supabase
         .from('draw_sessions')
         .update({
           status: 'word_selection',
@@ -1129,6 +1179,7 @@ export default function DrawPage() {
           hint: '',
         })
         .eq('id', session.id);
+      if (error) console.warn('切换画师写入失败:', error.message);
     }
   };
 
@@ -1162,7 +1213,7 @@ export default function DrawPage() {
     setRemainingTime(120);
 
     const startMsg: DrawMessage = {
-      id: 'm_' + Date.now(),
+      id: createUuid(),
       pair_code: pairCode || '',
       session_id: session.id,
       sender_id: 'system',
@@ -1177,8 +1228,8 @@ export default function DrawPage() {
 
     broadcastState(nextSession, nextMsgs, 'DING', true);
 
-    if (isSupabaseConfigured) {
-      await supabase
+    if (isSupabaseConfigured && isValidUuid(session.id)) {
+      const { error: sErr } = await supabase
         .from('draw_sessions')
         .update({
           status: 'drawing',
@@ -1190,7 +1241,9 @@ export default function DrawPage() {
           strokes_snapshot: [],
         })
         .eq('id', session.id);
-      await supabase.from('draw_messages').insert({
+      if (sErr) console.warn('选词更新失败:', sErr.message);
+      const { error: mErr } = await supabase.from('draw_messages').insert({
+        id: startMsg.id,
         pair_code: pairCode,
         session_id: session.id,
         sender_id: 'system',
@@ -1198,6 +1251,7 @@ export default function DrawPage() {
         message: startMsg.message,
         is_system: true,
       });
+      if (mErr) console.warn('写入系统开局消息失败:', mErr.message);
     }
   };
 
@@ -1209,7 +1263,7 @@ export default function DrawPage() {
 
     const isCorrect = text === session.word && !isPainter;
     const newMsg: DrawMessage = {
-      id: 'm_' + Date.now(),
+      id: createUuid(),
       pair_code: pairCode || '',
       session_id: session.id,
       sender_id: userId,
@@ -1246,7 +1300,7 @@ export default function DrawPage() {
       };
 
       const systemWinMsg: DrawMessage = {
-        id: 'win_' + Date.now(),
+        id: createUuid(),
         pair_code: pairCode || '',
         session_id: session.id,
         sender_id: 'system',
@@ -1267,8 +1321,9 @@ export default function DrawPage() {
 
     broadcastState(nextSession, nextMsgs, isCorrect ? 'CORRECT' : 'DING');
 
-    if (isSupabaseConfigured) {
-      await supabase.from('draw_messages').insert({
+    if (isSupabaseConfigured && isValidUuid(session.id)) {
+      const { error: mErr } = await supabase.from('draw_messages').insert({
+        id: newMsg.id,
         pair_code: pairCode,
         session_id: session.id,
         sender_id: userId,
@@ -1276,18 +1331,20 @@ export default function DrawPage() {
         message: text,
         is_correct: isCorrect,
       });
+      if (mErr) console.warn('写入竞猜消息失败:', mErr.message);
 
       if (isCorrect) {
-        await supabase
+        const { error: sErr } = await supabase
           .from('draw_sessions')
           .update({
             status: 'settled',
             winner_id: userId,
             scores: nextSession.scores,
-            ended_at: new Date().toISOString(),
+            ended_at: nextSession.ended_at,
             strokes_snapshot: null,
           })
           .eq('id', session.id);
+        if (sErr) console.warn('更新猜中结算失败:', sErr.message);
       }
     }
   };
@@ -1308,7 +1365,7 @@ export default function DrawPage() {
 
     const nextRound = (session.round_number || 1) + 1;
     const nextSession: DrawSession = {
-      id: 'draw_' + Date.now(),
+      id: createUuid(),
       pair_code: pairCode,
       round_number: nextRound,
       status: 'word_selection',
@@ -1340,9 +1397,10 @@ export default function DrawPage() {
     broadcastState(nextSession, [], 'DING', true);
 
     if (isSupabaseConfigured) {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('draw_sessions')
         .insert({
+          id: nextSession.id,
           pair_code: pairCode,
           round_number: nextRound,
           status: 'word_selection',
@@ -1352,6 +1410,7 @@ export default function DrawPage() {
         })
         .select()
         .single();
+      if (error) console.warn('开启下一轮你画我猜失败:', error.message);
       if (data) setSession(data as DrawSession);
     }
   };

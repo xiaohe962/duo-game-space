@@ -16,7 +16,7 @@ import {
   GuessRecord,
   AnswerType,
 } from '@/lib/types';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase/client';
+import { supabase, isSupabaseConfigured, createUuid, isValidUuid } from '@/lib/supabase/client';
 import { soundEffects } from '@/lib/audio/sound';
 import confetti from 'canvas-confetti';
 import {
@@ -146,6 +146,9 @@ export default function GuessPage() {
   selectedThemeRef.current = selectedTheme;
   // 状态帧单调递增逻辑版本号，防止弱网乱序到达的旧帧覆盖最新问答
   const revRef = useRef<number>(0);
+  const dbSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionRef = useRef<GuessSession | null>(null);
+  sessionRef.current = session;
 
   const initOrFetchSession = useCallback(async () => {
     if (!pairCode) return;
@@ -323,8 +326,68 @@ export default function GuessPage() {
       }
     });
 
-    return () => unsub();
-  }, [pairCode, onBroadcast]);
+    const unsubDb = onBroadcast('DB:GUESS_CHANGED', (evt: { table?: string; change?: any }) => {
+      if (!evt?.table || !evt?.change) return;
+      const { table, change } = evt;
+      const row = change?.new;
+      const curSession = sessionRef.current;
+
+      if (table === 'guess_questions' && row?.id && curSession?.id === row.session_id) {
+        setQuestions((prev) => {
+          const idx = prev.findIndex((q) => q.id === row.id || q.question_number === row.question_number);
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = { ...next[idx], ...row };
+            return next;
+          }
+          return [...prev, row as GuessQuestion].sort((a, b) => a.question_number - b.question_number);
+        });
+        return;
+      }
+
+      if (table === 'guess_records' && row?.id && curSession?.id === row.session_id) {
+        setRecords((prev) => {
+          if (prev.some((r) => r.id === row.id)) return prev;
+          return [...prev, row as GuessRecord];
+        });
+        return;
+      }
+
+      if (table === 'guess_sessions') {
+        const isDelete = change.eventType === 'DELETE';
+        if (!isDelete) {
+          if (!row?.id) return;
+          const changed =
+            !curSession ||
+            curSession.id !== row.id ||
+            curSession.status !== row.status ||
+            curSession.round_number !== row.round_number ||
+            curSession.master_id !== row.master_id ||
+            curSession.guesser_id !== row.guesser_id ||
+            curSession.theme !== row.theme ||
+            curSession.secret_word !== row.secret_word ||
+            curSession.result !== row.result ||
+            curSession.questions_count !== row.questions_count ||
+            curSession.wrong_guesses_count !== row.wrong_guesses_count;
+          if (!changed) return;
+        }
+        if (dbSyncTimerRef.current) clearTimeout(dbSyncTimerRef.current);
+        dbSyncTimerRef.current = setTimeout(() => {
+          dbSyncTimerRef.current = null;
+          initOrFetchSession();
+        }, 450);
+      }
+    });
+
+    return () => {
+      if (dbSyncTimerRef.current) {
+        clearTimeout(dbSyncTimerRef.current);
+        dbSyncTimerRef.current = null;
+      }
+      unsub();
+      unsubDb();
+    };
+  }, [pairCode, onBroadcast, initOrFetchSession]);
 
   const broadcastDelta = (delta: {
     session?: GuessSession | null;
@@ -360,8 +423,8 @@ export default function GuessPage() {
 
     setSession(updated);
 
-    if (isSupabaseConfigured) {
-      await supabase
+    if (isSupabaseConfigured && isValidUuid(session.id)) {
+      const { error } = await supabase
         .from('guess_sessions')
         .update({
           status: 'playing',
@@ -371,6 +434,7 @@ export default function GuessPage() {
           secret_word_note: word.note || null,
         })
         .eq('id', session.id);
+      if (error) console.warn('更新选词状态失败:', error.message);
     }
 
     soundEffects.playPop();
@@ -383,7 +447,7 @@ export default function GuessPage() {
     setSubmitting(true);
 
     const newQ: GuessQuestion = {
-      id: 'q_' + Date.now(),
+      id: createUuid(),
       session_id: session.id,
       pair_code: pairCode || '',
       question_number: questions.length + 1,
@@ -404,17 +468,20 @@ export default function GuessPage() {
     soundEffects.playPop();
     broadcastDelta({ session: nextSession, question: newQ, sound: 'ding' });
 
-    if (isSupabaseConfigured) {
-      await supabase.from('guess_questions').insert({
+    if (isSupabaseConfigured && isValidUuid(session.id)) {
+      const { error: qErr } = await supabase.from('guess_questions').insert({
+        id: newQ.id,
         session_id: session.id,
         pair_code: pairCode,
         question_number: newQ.question_number,
         text: qText,
       });
-      await supabase
+      if (qErr) console.warn('写入提问失败:', qErr.message);
+      const { error: sErr } = await supabase
         .from('guess_sessions')
         .update({ questions_count: nextQuestions.length })
         .eq('id', session.id);
+      if (sErr) console.warn('更新提问计数失败:', sErr.message);
     }
   };
 
@@ -436,14 +503,15 @@ export default function GuessPage() {
       broadcastDelta({ question: updatedQ, sound: 'ding' });
     }
 
-    if (isSupabaseConfigured) {
-      await supabase
+    if (isSupabaseConfigured && isValidUuid(qId)) {
+      const { error } = await supabase
         .from('guess_questions')
         .update({
           answer: ans,
-          answered_at: new Date().toISOString(),
+          answered_at: answeredAt,
         })
         .eq('id', qId);
+      if (error) console.warn('更新回答失败:', error.message);
     }
   };
 
@@ -456,7 +524,7 @@ export default function GuessPage() {
     const isCorrect = gText === session.secret_word;
 
     const newRecord: GuessRecord = {
-      id: 'g_' + Date.now(),
+      id: createUuid(),
       session_id: session.id,
       pair_code: pairCode || '',
       guess_text: gText,
@@ -489,28 +557,32 @@ export default function GuessPage() {
       sound: isCorrect ? 'victory' : 'ding',
     });
 
-    if (isSupabaseConfigured) {
-      await supabase.from('guess_records').insert({
+    if (isSupabaseConfigured && isValidUuid(session.id)) {
+      const { error: rErr } = await supabase.from('guess_records').insert({
+        id: newRecord.id,
         session_id: session.id,
         pair_code: pairCode,
         guess_text: gText,
         is_correct: isCorrect,
       });
+      if (rErr) console.warn('写入猜词记录失败:', rErr.message);
 
       if (isCorrect) {
-        await supabase
+        const { error: sErr } = await supabase
           .from('guess_sessions')
           .update({
             status: 'settled',
             result: 'guessed',
-            ended_at: new Date().toISOString(),
+            ended_at: nextSession.ended_at,
           })
           .eq('id', session.id);
+        if (sErr) console.warn('更新猜中结算失败:', sErr.message);
       } else {
-        await supabase
+        const { error: sErr } = await supabase
           .from('guess_sessions')
           .update({ wrong_guesses_count: nextSession.wrong_guesses_count })
           .eq('id', session.id);
+        if (sErr) console.warn('更新错误次数失败:', sErr.message);
       }
     }
   };
@@ -643,7 +715,7 @@ export default function GuessPage() {
     const text = hintText.trim();
     if (!text || !session) return;
     const hintQ: GuessQuestion = {
-      id: 'hint_' + Date.now(),
+      id: createUuid(),
       session_id: session.id,
       pair_code: pairCode || '',
       question_number: questions.length + 1,
@@ -657,8 +729,9 @@ export default function GuessPage() {
     soundEffects.playDing();
     broadcastDelta({ question: hintQ, sound: 'ding' });
 
-    if (isSupabaseConfigured) {
-      await supabase.from('guess_questions').insert({
+    if (isSupabaseConfigured && isValidUuid(session.id)) {
+      const { error } = await supabase.from('guess_questions').insert({
+        id: hintQ.id,
         session_id: session.id,
         pair_code: pairCode,
         question_number: hintQ.question_number,
@@ -666,6 +739,7 @@ export default function GuessPage() {
         answer: 'yes',
         answered_at: hintQ.answered_at,
       });
+      if (error) console.warn('写入线索提示失败:', error.message);
     }
   };
 
@@ -684,15 +758,16 @@ export default function GuessPage() {
     soundEffects.playPop();
     broadcastDelta({ session: nextSession, sound: 'ding' });
 
-    if (isSupabaseConfigured) {
-      await supabase
+    if (isSupabaseConfigured && isValidUuid(session.id)) {
+      const { error } = await supabase
         .from('guess_sessions')
         .update({
           status: 'settled',
           result: 'surrendered',
-          ended_at: new Date().toISOString(),
+          ended_at: nextSession.ended_at,
         })
         .eq('id', session.id);
+      if (error) console.warn('更新认输状态失败:', error.message);
     }
   };
 
@@ -702,7 +777,7 @@ export default function GuessPage() {
     if (!window.confirm('确定要重新开始对局吗？')) return;
 
     const restartedSession: GuessSession = {
-      id: 'guess_' + Date.now(),
+      id: createUuid(),
       pair_code: pairCode,
       round_number: 1,
       status: 'word_selection',
@@ -731,7 +806,8 @@ export default function GuessPage() {
     broadcastDelta({ session: restartedSession, reset: true, sound: 'ding' });
 
     if (isSupabaseConfigured) {
-      await supabase.from('guess_sessions').insert({
+      const { error } = await supabase.from('guess_sessions').insert({
+        id: restartedSession.id,
         pair_code: pairCode,
         round_number: 1,
         status: 'word_selection',
@@ -739,6 +815,7 @@ export default function GuessPage() {
         guesser_id: guestId,
         theme: selectedTheme,
       });
+      if (error) console.warn('重开 GuessWhat 对局失败:', error.message);
     }
   };
 
@@ -749,7 +826,7 @@ export default function GuessPage() {
     const otherGuesserId = isHost ? guestId : hostId;
     const updatedSession: GuessSession = {
       ...(session || {
-        id: 'guess_' + Date.now(),
+        id: createUuid(),
         pair_code: pairCode,
         round_number: 1,
         status: 'word_selection',
@@ -775,8 +852,8 @@ export default function GuessPage() {
     broadcastDelta({ session: updatedSession, reset: true, sound: 'ding' });
 
     if (isSupabaseConfigured) {
-      if (session) {
-        await supabase
+      if (session && isValidUuid(session.id)) {
+        const { error } = await supabase
           .from('guess_sessions')
           .update({
             status: 'word_selection',
@@ -784,8 +861,10 @@ export default function GuessPage() {
             guesser_id: otherGuesserId,
           })
           .eq('id', session.id);
+        if (error) console.warn('抢占出题人更新失败:', error.message);
       } else {
-        await supabase.from('guess_sessions').insert({
+        const { error } = await supabase.from('guess_sessions').insert({
+          id: updatedSession.id,
           pair_code: pairCode,
           round_number: 1,
           status: 'word_selection',
@@ -793,6 +872,7 @@ export default function GuessPage() {
           guesser_id: otherGuesserId,
           theme: selectedTheme,
         });
+        if (error) console.warn('抢占出题人建局失败:', error.message);
       }
     }
   };
@@ -804,7 +884,7 @@ export default function GuessPage() {
     const nextGuesserId = swapRoles ? session.master_id : session.guesser_id;
 
     const nextSession: GuessSession = {
-      id: 'guess_' + Date.now(),
+      id: createUuid(),
       pair_code: pairCode,
       round_number: (session.round_number || 1) + 1,
       status: 'word_selection',
@@ -833,7 +913,8 @@ export default function GuessPage() {
     broadcastDelta({ session: nextSession, reset: true, sound: 'ding' });
 
     if (isSupabaseConfigured) {
-      await supabase.from('guess_sessions').insert({
+      const { error } = await supabase.from('guess_sessions').insert({
+        id: nextSession.id,
         pair_code: pairCode,
         round_number: nextSession.round_number,
         status: 'word_selection',
@@ -841,6 +922,7 @@ export default function GuessPage() {
         guesser_id: nextGuesserId,
         theme: selectedTheme,
       });
+      if (error) console.warn('开启新一轮 GuessWhat 失败:', error.message);
     }
   };
 

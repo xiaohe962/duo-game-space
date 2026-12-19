@@ -185,6 +185,12 @@ BEGIN
     END LOOP;
 END $$;
 
+-- 6.1 为使用非主键列过滤订阅的 Realtime 表开启 REPLICA IDENTITY FULL，确保 DELETE/UPDATE 兜底不漏推
+ALTER TABLE public.couple_rooms REPLICA IDENTITY FULL;
+ALTER TABLE public.couple_posts REPLICA IDENTITY FULL;
+ALTER TABLE public.post_reactions REPLICA IDENTITY FULL;
+ALTER TABLE public.user_status REPLICA IDENTITY FULL;
+
 -- 7. 启用行级安全策略 (RLS)
 ALTER TABLE public.couple_rooms ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.couple_posts ENABLE ROW LEVEL SECURITY;
