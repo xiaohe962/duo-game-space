@@ -12,4 +12,4 @@
 1. 将合法修改加入暂存区：`git add .`（严格遵循现有的 `.gitignore` 过滤，严禁暂存 `.next/`、`node_modules/` 等）；
 2. 提交规范的 Commit 说明（如 `feat(...)`、`fix(...)`、`chore(...)`）；
 3. 推送到远程主分支：`git push origin main`；
-4. 提示用户：“✅ 线上代码已同步，Netlify 正在后台自动部署”。
+4. 提示用户：“✅ 线上代码已同步，Cloudflare Workers 正在后台自动部署”。

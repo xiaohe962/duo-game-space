@@ -6,17 +6,16 @@
 - **架构铁律**：100% Next.js 纯静态导出（`output: 'export'`，`images: { unoptimized: true }`），零服务端 API 路由与 SSR。
 - **自动推送机制**：本地 `npm run build` 预检通过后，自动提交并 push 到 GitHub `main` 分支。
 
-## 2. 本轮完成：联机边界竞态与资源细节收口（基于 `cf03aa5`）
-1. **GuessWhat 单调时间戳 `rev`（`src/app/guess/page.tsx`）**：
-   - 改用单调递增毫秒时间戳 `Math.max(Date.now(), revRef.current + 1)`，初始化时从数据库 `updated_at`/`created_at` 恢复 `revRef`；`reset: true` 重置指令跳过丢弃拦截。
-2. **动静分离 `Request` 兼容性与持久化外链还原（`src/lib/supabase/client.ts`、`src/app/moments/page.tsx`）**：
-   - `proxiedFetch` 支持 `Request` 入参直接透传 `fetch(nextUrl, initOrReq)`，防止移动端上传 `Blob` 报错 `Body is unusable`；
-   - `normalizeSupabasePublicUrl` 将反代前缀还原为原始 `NEXT_PUBLIC_SUPABASE_URL` 后再写入数据库与广播。
-3. **你画我猜结算清快照与分片去重重绘（`src/app/draw/page.tsx`）**：
-   - 超时/猜中进入 `settled` 时取消 3 秒防抖快照定时器并写入 `strokes_snapshot: null`；
-   - `DRAW:SYNC_RES` 按 `strokeId` + 线段坐标暂存去重，仅在尾片（或 600ms 兜底）统一执行一次 `redrawAll()`。
-4. **防初进房双倍查库与 `pagehide` 加速离线（`src/context/PairAuthContext.tsx`）**：
-   - 新增 `mountedAtRef` 区分初进房与 >3s 后的中途重连再触发 800ms 对账；注册 `pagehide` 立即执行 `channel.untrack()`。
+## 2. 近期核心演进与状态
+1. **边缘代理与静态缓存下沉**：
+   - `public/_headers` 为 `/_next/static/*` 配置 `immutable` 长期缓存，`wrangler.toml` 将 `run_worker_first` 收敛至 `["/sb-proxy", "/sb-proxy/*"]`；
+   - `worker.js` 剥离 `cf-*`/`x-forwarded-*` 等上游冲突头并完整透传 HTTP 与 WebSocket 握手；`src/lib/supabase/client.ts` 支持 `NEXT_PUBLIC_SUPABASE_WS_DIRECT='true'` 动静分离。
+2. **实时同步、移动端唤醒与并发一致性（含 `5a34858` 修复）**：
+   - `PairAuthContext` 维护全局唯一房间频道与 Presence 在线感知，支持 5 秒状态环形缓存、`visibilitychange` 防唤醒反杀及 `pagehide` 快速 `untrack`；
+   - 统一数据库记录 UUID 主键与状态竞态防护，[migration_v7_replica_identity.sql](supabase/migration_v7_replica_identity.sql) 为核心同步表开启 `REPLICA IDENTITY FULL`；
+   - GuessWhat 采用单调毫秒时间戳 `rev` 与 `reset: true` 跳过策略；你画我猜采用 `0~10000` 整型压缩、45ms 微批次与 3 秒防抖快照（结算时显式清空）；动态空间采用 `Blob URL` 单阶段图传、30 条/4KB 缓存保护及 `increment_badge_balance` 原子 RPC。
+3. **目录迁移与可移植性检查**：
+   - 本地项目已整体迁移至独立目录 `duospace`；全仓源码、`.bat` 脚本（均采用 `cd /d "%~dp0"`）与说明文档已清理完毕，零旧绝对路径硬编码依赖。
 
-## 3. 待办 SQL 与构建验证
-- **待办 SQL**：请在 Supabase SQL Editor 执行 `supabase/migration_v5_perf_indexes.sql` 与 `supabase/migration_v6_atomic_perf.sql`。
+## 3. 待办 SQL（首次部署需确认）
+- 在 Supabase SQL Editor 按需确认已执行 `supabase/migration_v5_perf_indexes.sql`、`supabase/migration_v6_atomic_perf.sql` 与 `supabase/migration_v7_replica_identity.sql`。
