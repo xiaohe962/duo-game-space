@@ -144,7 +144,7 @@ SECURITY DEFINER
 SET search_path = public, auth, extensions
 AS $$
 DECLARE
-  v_profile public.user_profiles\%ROWTYPE;
+  v_profile public.user_profiles%ROWTYPE;
   v_email text;
   v_meta jsonb;
   v_username text;
