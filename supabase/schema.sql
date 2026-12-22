@@ -34,17 +34,17 @@ CREATE TABLE IF NOT EXISTS public.couple_posts (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 
--- 2.1 徽章与小红花账户表
+-- 2.1 情侣空间资产账户表（复用原表名以保持历史数据与实时订阅兼容）
 CREATE TABLE IF NOT EXISTS public.badge_balances (
     pair_code VARCHAR(4) NOT NULL REFERENCES public.couple_rooms(code) ON DELETE CASCADE,
     user_id VARCHAR(64) NOT NULL,
-    badge_type VARCHAR(32) NOT NULL, -- 'flower', 'star', 'coffee', 'hug'
+    badge_type VARCHAR(32) NOT NULL, -- 活跃资产: 'meow_coin'(实际枚数, 千级交互), 'meow_card', 'flower'；兼容历史: 'star', 'coffee', 'hug'
     count INT NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ DEFAULT now(),
     PRIMARY KEY (pair_code, user_id, badge_type)
 );
 
--- 2.2 徽章收支明细流水表
+-- 2.2 情侣空间资产收支明细流水表（badge_type 同上，兼容历史旧徽章）
 CREATE TABLE IF NOT EXISTS public.badge_logs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     pair_code VARCHAR(4) NOT NULL REFERENCES public.couple_rooms(code) ON DELETE CASCADE,

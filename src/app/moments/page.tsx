@@ -9,6 +9,7 @@ import {
   BadgeLog,
   PostReaction,
   UserStatus,
+  AssetType,
   BadgeType,
   PostType,
 } from '@/lib/types';
@@ -27,7 +28,13 @@ import {
   Smile,
   ChevronDown,
 } from 'lucide-react';
-import BadgeLedgerModal, { BADGE_CONFIG } from '@/components/moments/BadgeLedgerModal';
+import BadgeLedgerModal, {
+  ACTIVE_ASSET_TYPES,
+  ASSET_CONFIG,
+  LedgerTab,
+  formatAssetCount,
+  isSameUserInRoom,
+} from '@/components/moments/BadgeLedgerModal';
 import DoodleModal from '@/components/moments/DoodleModal';
 import ReactionCapsules from '@/components/moments/ReactionCapsules';
 import QuickStatusBar from '@/components/moments/QuickStatusBar';
@@ -210,6 +217,8 @@ export default function MomentsPage() {
   // 弹窗状态
   const [showBadgeLedger, setShowBadgeLedger] = useState(false);
   const [prefilledPostId, setPrefilledPostId] = useState<string | null>(null);
+  const [ledgerDefaultTab, setLedgerDefaultTab] = useState<LedgerTab | undefined>(undefined);
+  const [ledgerDefaultAsset, setLedgerDefaultAsset] = useState<AssetType | undefined>(undefined);
   const [showDoodleModal, setShowDoodleModal] = useState(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
 
@@ -303,7 +312,7 @@ export default function MomentsPage() {
           pair_code: pairCode,
           author_id: partnerUserId || 'partner_user',
           author_nickname: partnerNickname || 'TA',
-          content: '欢迎来到我们的专属聊天与动态空间！这里支持文字、截图直传、即兴涂鸦与小红花互动。',
+          content: '欢迎来到我们的专属聊天与动态空间！这里支持文字、截图直传、即兴涂鸦与资产互动（喵喵币、喵喵卡、小红花）。',
           mood: '✨',
           post_type: 'normal',
           created_at: new Date().toISOString(),
@@ -503,7 +512,7 @@ export default function MomentsPage() {
       if (log?.id) processedBadgeLogIdsRef.current.add(log.id);
       setBalances((prev) => {
         const next = [...prev];
-        const idx = next.findIndex((b) => b.user_id === receiverId && b.badge_type === badgeType);
+        const idx = next.findIndex((b) => b.badge_type === badgeType && isSameUserInRoom(b.user_id, receiverId));
         if (idx >= 0) {
           next[idx] = {
             ...next[idx],
@@ -611,7 +620,7 @@ export default function MomentsPage() {
       } else if (table === 'badge_balances' && row?.user_id && row?.badge_type) {
         setBalances((prev) => {
           const next = [...prev];
-          const idx = next.findIndex((b) => b.user_id === row.user_id && b.badge_type === row.badge_type);
+          const idx = next.findIndex((b) => b.badge_type === row.badge_type && isSameUserInRoom(b.user_id, row.user_id));
           if (idx >= 0) next[idx] = row as BadgeBalance;
           else next.push(row as BadgeBalance);
           try { localStorage.setItem(`duo_moments_balances_${pairCode}`, JSON.stringify(next)); } catch (_) {}
@@ -959,7 +968,7 @@ export default function MomentsPage() {
     // A. 立即乐观更新当前用户的徽章余额并落盘缓存
     setBalances((prev) => {
       const next = [...prev];
-      const idx = next.findIndex((b) => b.user_id === receiverId && b.badge_type === badgeType);
+      const idx = next.findIndex((b) => b.badge_type === badgeType && isSameUserInRoom(b.user_id, receiverId));
       if (idx >= 0) {
         next[idx] = {
           ...next[idx],
@@ -1124,54 +1133,53 @@ export default function MomentsPage() {
     );
   }
 
-  // 徽章与小红花余额统计（兼容 pair_{code}_host 与 host/guest 标识）
-  const getBadgeCountForUser = (targetUid: string, bType: BadgeType) => {
+  // 资产余额统计（复用统一的房间角色匹配工具）
+  const getAssetCountForUser = (targetUid: string, assetType: AssetType) => {
     if (!targetUid) return 0;
-    const isTargetHost = targetUid.includes('host') || targetUid === 'host';
-    const targetRole = isTargetHost ? 'host' : 'guest';
     const item = balances.find(
-      (b) =>
-        b &&
-        b.badge_type === bType &&
-        (b.user_id === targetUid ||
-          b.user_id === targetRole ||
-          (typeof b.user_id === 'string' && b.user_id.endsWith('_' + targetRole)))
+      (b) => b && b.badge_type === assetType && isSameUserInRoom(b.user_id, targetUid)
     );
     return item ? item.count : 0;
   };
 
-  const myFlowerCount = getBadgeCountForUser(userId, 'flower');
-  const partnerFlowerCount = getBadgeCountForUser(partnerUserId, 'flower');
+  const openAssetLedger = (opts?: { assetType?: AssetType; tab?: LedgerTab; postId?: string | null }) => {
+    setPrefilledPostId(opts?.postId ?? null);
+    setLedgerDefaultAsset(opts?.assetType);
+    setLedgerDefaultTab(opts?.tab);
+    setShowBadgeLedger(true);
+  };
 
   return (
     <div className="h-[calc(100dvh-50px)] max-w-3xl mx-auto px-2 sm:px-4 py-1.5 flex flex-col justify-between overflow-hidden">
-      {/* 顶部紧凑看板：徽章条与对方状态（自适应小屏，拥挤时自动换行） */}
-      <div className="bg-[#2C3345] rounded-xl px-3 py-2 text-white border border-[#3D465C] shadow-xs flex flex-wrap items-center justify-between gap-y-2 gap-x-2 shrink-0">
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <button
-            onClick={() => {
-              setPrefilledPostId(null);
-              setShowBadgeLedger(true);
-            }}
-            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#3D465C] hover:bg-[#545E79] border border-[#545E79] text-xs transition-all shadow-xs group"
-          >
-            <Award className="w-3.5 h-3.5 text-rose-400 group-hover:scale-110 transition-transform" />
-            <span className="font-semibold text-rose-300">🌸 我的红花: {myFlowerCount}</span>
-            <span className="text-slate-400 font-mono text-[10px]">|</span>
-            <span className="text-[#D8E2FD]">TA: {partnerFlowerCount}</span>
-          </button>
-
-          {(['star', 'coffee', 'hug'] as BadgeType[]).map((bType) => {
-            const cfg = BADGE_CONFIG[bType];
-            const cnt = getBadgeCountForUser(userId, bType);
+      {/* 顶部紧凑看板：三大资产（喵喵币 / 喵喵卡 / 小红花）与对方状态，小屏自动换行防溢出 */}
+      <div className="bg-[#2C3345] rounded-xl px-2.5 sm:px-3 py-2 text-white border border-[#3D465C] shadow-xs flex flex-wrap items-center justify-between gap-y-2 gap-x-2 shrink-0">
+        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+          {ACTIVE_ASSET_TYPES.map((assetType) => {
+            const cfg = ASSET_CONFIG[assetType];
+            const myCnt = getAssetCountForUser(userId, assetType);
+            const taCnt = getAssetCountForUser(partnerUserId, assetType);
+            const accentClass =
+              assetType === 'meow_coin'
+                ? 'text-amber-300'
+                : assetType === 'meow_card'
+                ? 'text-indigo-200'
+                : 'text-rose-300';
             return (
               <button
-                key={bType}
-                onClick={() => setShowBadgeLedger(true)}
-                className="px-2 py-0.5 rounded-md bg-[#3D465C]/80 hover:bg-[#545E79] border border-[#545E79] text-[11px] text-[#D8E2FD] flex items-center gap-1"
+                key={assetType}
+                type="button"
+                onClick={() => openAssetLedger({ assetType, tab: 'balances', postId: null })}
+                title={`查看${cfg.name}资产（我 ${formatAssetCount(myCnt, assetType)} ${cfg.unit} / TA ${formatAssetCount(taCnt, assetType)} ${cfg.unit}）`}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#3D465C] hover:bg-[#545E79] border border-[#545E79] text-[11px] transition-all shadow-xs active:scale-95"
               >
                 <span>{cfg.emoji}</span>
-                <span className="font-mono font-bold">{cnt}</span>
+                <span className={`font-mono font-bold ${accentClass}`}>
+                  {formatAssetCount(myCnt, assetType, true)}
+                </span>
+                <span className="text-slate-400 font-mono text-[10px]">|</span>
+                <span className="text-[#D8E2FD] font-mono text-[10px]">
+                  TA {formatAssetCount(taCnt, assetType, true)}
+                </span>
               </button>
             );
           })}
@@ -1372,16 +1380,13 @@ export default function MomentsPage() {
                       <MessageSquareReply className="w-3.5 h-3.5" />
                     </button>
 
-                    {/* 若是对方发送，支持打赏小红花 */}
+                    {/* 若是对方发送，支持针对此动态发放资产 */}
                     {!isMine && (
                       <button
                         type="button"
-                        onClick={() => {
-                          setPrefilledPostId(post.id);
-                          setShowBadgeLedger(true);
-                        }}
-                        className="p-1 text-slate-400 hover:text-rose-500 transition-colors"
-                        title="给此动态打赏小红花"
+                        onClick={() => openAssetLedger({ tab: 'adjust', postId: post.id })}
+                        className="p-1 text-slate-400 hover:text-amber-500 transition-colors"
+                        title="给此动态发放资产"
                       >
                         <Award className="w-3.5 h-3.5" />
                       </button>
@@ -1592,10 +1597,15 @@ export default function MomentsPage() {
         </form>
       </div>
 
-      {/* 徽章与小红花账本 Modal */}
+      {/* 情侣资产账本 Modal */}
       <BadgeLedgerModal
         isOpen={showBadgeLedger}
-        onClose={() => setShowBadgeLedger(false)}
+        onClose={() => {
+          setShowBadgeLedger(false);
+          setPrefilledPostId(null);
+          setLedgerDefaultTab(undefined);
+          setLedgerDefaultAsset(undefined);
+        }}
         pairCode={pairCode}
         userId={userId}
         nickname={nickname}
@@ -1605,6 +1615,8 @@ export default function MomentsPage() {
         logs={badgeLogs}
         onAddBadge={handleAddBadge}
         prefilledPostId={prefilledPostId}
+        defaultTab={ledgerDefaultTab}
+        defaultAssetType={ledgerDefaultAsset}
       />
 
       {/* 即兴手绘涂鸦 Modal（保存后加入待发送多媒体队列，支持与照片一起发送） */}

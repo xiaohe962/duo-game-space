@@ -23,7 +23,9 @@ export interface CoupleRoom {
 
 // 模块 3：动态空间
 export type PostType = 'normal' | 'status' | 'badge_reward' | 'doodle';
-export type BadgeType = 'flower' | 'star' | 'coffee' | 'hug';
+export type AssetType = 'meow_coin' | 'meow_card' | 'flower';
+export type LegacyBadgeType = 'star' | 'coffee' | 'hug';
+export type BadgeType = AssetType | LegacyBadgeType;
 
 export interface CouplePost {
   id: string;
