@@ -101,6 +101,7 @@ export default function LobbyPage() {
     pairCode,
     nickname,
     role,
+    room,
     isPaired,
     isLoading,
     partnerOnline,
@@ -218,7 +219,11 @@ export default function LobbyPage() {
         <div className="rounded-xl border border-[#BDC6E3] bg-white px-3.5 py-2.5 text-xs text-[#2C3345] flex flex-wrap items-center justify-between gap-2 shadow-xs">
           <div className="flex items-center gap-2">
             <Link2 className="w-4 h-4 text-[#545E79] shrink-0" />
-            <span>当前尚未完成双人配对，可前往配对页生成或输入 2 分钟临时匹配码。</span>
+            <span>
+              {room?.status === 'closed'
+                ? '对方已退出或当前房间已结束，可前往配对页退出旧房间并重新生成/输入匹配码。'
+                : '当前尚未完成双人配对，可前往配对页生成或输入 2 分钟临时匹配码。'}
+            </span>
           </div>
           <Link
             href="/"

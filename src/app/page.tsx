@@ -19,6 +19,7 @@ import {
   Clock,
   LogOut,
   Link2,
+  Unlink,
   ChevronDown,
   ChevronUp,
   Eye,
@@ -41,12 +42,14 @@ export default function HomePage() {
     isPaired,
     isLoading,
     pairCode,
+    room,
     nickname,
     activeMatchCode,
     serverClockOffsetMs,
     signInWithAccount,
     signUpWithAccount,
     signOutAccount,
+    leaveRoom,
     generateMatchCode,
     joinByMatchCode,
     claimLegacyRoom,
@@ -198,6 +201,21 @@ export default function HomePage() {
     }
   };
 
+  const handleLeaveRoom = async () => {
+    setError(null);
+    setNotice(null);
+    setSubmitting(true);
+    try {
+      await leaveRoom();
+      setCopiedMatch(false);
+      setNotice('已退出上一房间（历史记录已保留），现在可以重新生成匹配码或加入新房间');
+    } catch (err: any) {
+      setError(err?.message || '退出房间失败，请重试');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleSignOut = async () => {
     setError(null);
     setNotice(null);
@@ -220,8 +238,19 @@ export default function HomePage() {
 
       <div className="bg-white rounded-2xl p-6 md:p-7 shadow-sm border border-[#BDC6E3]">
         {error && (
-          <div className="mb-4 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-600 leading-relaxed">
-            {error}
+          <div className="mb-4 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-600 leading-relaxed space-y-2">
+            <div>{error}</div>
+            {isAuthenticated && (error.includes('退出房间') || error.includes('已在双人房间') || error.includes('已绑定其他')) && (
+              <button
+                type="button"
+                onClick={handleLeaveRoom}
+                disabled={submitting}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:bg-amber-300 text-white text-[11px] font-semibold"
+              >
+                <Unlink className="w-3 h-3" />
+                {submitting ? '正在退出房间...' : '立即退出当前房间'}
+              </button>
+            )}
           </div>
         )}
         {notice && (
@@ -393,15 +422,38 @@ export default function HomePage() {
                 <p className="text-xs font-bold text-[#2C3345] truncate">{nickname}</p>
                 <p className="text-[11px] font-mono text-[#64708F] truncate">@{account?.username || 'account'}</p>
               </div>
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#BDC6E3] bg-white hover:bg-slate-50 text-[11px] font-medium text-[#545E79] shrink-0"
-              >
-                <LogOut className="w-3 h-3" />
-                退出
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {pairCode && (
+                  <button
+                    type="button"
+                    onClick={handleLeaveRoom}
+                    disabled={submitting}
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-60 text-[11px] font-medium text-amber-800"
+                    title="解除当前房间绑定并保留登录状态"
+                  >
+                    <Unlink className="w-3 h-3" />
+                    退出房间
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#BDC6E3] bg-white hover:bg-slate-50 text-[11px] font-medium text-[#545E79]"
+                  title="仅退出本设备账号登录"
+                >
+                  <LogOut className="w-3 h-3" />
+                  退出账号
+                </button>
+              </div>
             </div>
+
+            {pairCode && !isPaired && (
+              <div className={`p-2.5 rounded-xl border text-[11px] leading-relaxed ${room?.status === 'closed' ? 'bg-amber-50 border-amber-200 text-amber-900' : 'bg-[#F7FAFE] border-[#CAD4EE] text-[#545E79]'}`}>
+                {room?.status === 'closed'
+                  ? '上一房间已结束或对方已退出；你可以直接发起新匹配、输入新匹配码，或点击「退出房间」清理旧状态。'
+                  : `当前处于等待配对房间（#${pairCode}），可继续生成/刷新匹配码，或点击「退出房间」重新开始。`}
+              </div>
+            )}
 
             <div className="flex bg-[#EEF3FD] p-1 rounded-xl border border-[#BDC6E3]/60">
               <button

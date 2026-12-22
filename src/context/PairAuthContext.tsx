@@ -38,6 +38,10 @@ interface SessionRpcResult {
   match_code?: string | null;
   expires_at?: string | null;
   active_match_code?: ActiveMatchCode | null;
+  already_paired?: boolean;
+  left_room_codes?: string[];
+  left_role?: PlayerRole | null;
+  detach_result?: string | null;
   server_now?: string | null;
 }
 
@@ -65,6 +69,7 @@ interface PairAuthContextType {
   generateMatchCode: () => Promise<ActiveMatchCode>;
   joinByMatchCode: (code: string) => Promise<string>;
   claimLegacyRoom: (roomCode: string, pin: string, role: PlayerRole) => Promise<string>;
+  leaveRoom: () => Promise<void>;
   unbind: () => void;
   updateNickname: (newNickname: string) => Promise<void>;
   refreshRoom: () => Promise<void>;
@@ -134,6 +139,28 @@ function clearLocalDuoCaches() {
   try {
     Object.keys(localStorage).forEach((k) => {
       if (k.startsWith('duo_')) localStorage.removeItem(k);
+    });
+  } catch (_) {}
+}
+
+function clearRoomLocalCaches(roomCodes: string[] = []) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(STORAGE_KEY_CODE);
+    localStorage.removeItem(STORAGE_KEY_ROLE);
+    localStorage.removeItem(STORAGE_KEY_MOCK_ROOM);
+    localStorage.removeItem(STORAGE_KEY_MOCK_MATCH);
+    localStorage.removeItem('duo_guess_ai_config');
+    for (const code of roomCodes) {
+      if (code) {
+        localStorage.removeItem(`${STORAGE_KEY_ROOM_CACHE}_${code}`);
+        localStorage.removeItem(`duo_room_ai_config_${code}`);
+      }
+    }
+    Object.keys(localStorage).forEach((k) => {
+      if (k.startsWith(`${STORAGE_KEY_ROOM_CACHE}_`)) {
+        localStorage.removeItem(k);
+      }
     });
   } catch (_) {}
 }
@@ -301,10 +328,16 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         (nextCode !== null && channelPairCodeRef.current !== null && channelPairCodeRef.current !== nextCode);
 
       if (switchingRoom) {
+        if (pairCodeRef.current && nextCode !== pairCodeRef.current && typeof window !== 'undefined') {
+          try {
+            localStorage.removeItem('duo_guess_ai_config');
+          } catch (_) {}
+        }
         resetChannelRuntime();
       }
 
       pairCodeRef.current = nextCode;
+      roomRef.current = nextRoom;
       setPairCode(nextCode);
       setRoom(nextRoom);
       setRole(nextRole);
@@ -622,9 +655,92 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     setConnectionStatus(isSupabaseConfigured ? 'connecting' : 'unconfigured');
   }, [resetChannelRuntime]);
 
+  const leaveRoom = useCallback(async () => {
+    sessionFetchSeqRef.current += 1;
+    const prevCode = pairCodeRef.current;
+    const prevRole = roleRef.current;
+    const prevChannel = channelRef.current;
+    const prevSubscribed = channelSubscribedRef.current;
+
+    if (!isSupabaseConfigured) {
+      resetChannelRuntime();
+      clearRoomLocalCaches(prevCode ? [prevCode] : []);
+      pairCodeRef.current = null;
+      roomRef.current = null;
+      roleRef.current = 'host';
+      setPairCode(null);
+      setRoom(null);
+      setActiveMatchCode(null);
+      setRole('host');
+      return;
+    }
+
+    const { data, error } = await supabase.rpc('leave_current_room');
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      if (error.code === 'PGRST202' || msg.includes('leave_current_room') || msg.includes('schema cache')) {
+        throw new Error('数据库尚未升级退出房间功能，请先在 Supabase SQL Editor 执行 supabase/migration_v9_leave_and_switch_room.sql');
+      }
+      throw new Error('退出房间失败: ' + error.message);
+    }
+
+    const res = data as SessionRpcResult | null;
+    if (!res?.ok) {
+      throw new Error(res?.error || '退出房间失败，请重试');
+    }
+
+    const leftCodes = Array.isArray(res.left_room_codes) && res.left_room_codes.length > 0
+      ? res.left_room_codes
+      : (prevCode ? [prevCode] : []);
+
+    if (prevChannel && prevCode) {
+      const leavePayload = {
+        role: res.left_role || prevRole,
+        roomCode: prevCode,
+        at: Date.now(),
+      };
+      try {
+        if (typeof prevChannel.httpSend === 'function') {
+          await Promise.race([
+            prevChannel.httpSend('ROOM:PARTNER_LEFT', leavePayload),
+            new Promise((resolve) => setTimeout(resolve, 400)),
+          ]);
+        } else if (prevSubscribed) {
+          await Promise.race([
+            prevChannel.send({ type: 'broadcast', event: 'ROOM:PARTNER_LEFT', payload: leavePayload }),
+            new Promise((resolve) => setTimeout(resolve, 250)),
+          ]);
+        }
+      } catch (_) {}
+    }
+
+    resetChannelRuntime();
+    clearRoomLocalCaches(leftCodes);
+    applyServerClock(res.server_now);
+    if (res.profile) {
+      setAccount(res.profile);
+      accountRef.current = res.profile;
+      if (res.profile.nickname) {
+        setNickname(res.profile.nickname);
+        nicknameRef.current = res.profile.nickname;
+        try {
+          localStorage.setItem(STORAGE_KEY_NICKNAME, res.profile.nickname);
+        } catch (_) {}
+      }
+    }
+    pairCodeRef.current = null;
+    roomRef.current = null;
+    roleRef.current = 'host';
+    setPairCode(null);
+    setRoom(null);
+    setActiveMatchCode(null);
+    setRole('host');
+    setConnectionStatus('connecting');
+  }, [applyServerClock, resetChannelRuntime]);
+
   const unbind = useCallback(() => {
-    void signOutAccount();
-  }, [signOutAccount]);
+    void leaveRoom();
+  }, [leaveRoom]);
 
   const generateMatchCode = async (): Promise<ActiveMatchCode> => {
     if (!isSupabaseConfigured) {
@@ -923,6 +1039,8 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           localStorage.removeItem('duo_guess_ai_config');
           window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: null }));
         }
+      } else if (eventName === 'ROOM:PARTNER_LEFT') {
+        void refreshSessionRoom();
       }
 
       if (STATE_SYNC_EVENTS.has(eventName)) {
@@ -946,7 +1064,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           if (nextRow && nextRow.code === pairCode) {
             setRoom(nextRow);
             cacheRoomLocally(nextRow);
-            if (nextRow.guest_account_id) setActiveMatchCode(null);
+            if (nextRow.guest_account_id || nextRow.status === 'closed') setActiveMatchCode(null);
           } else if (change?.eventType === 'DELETE') {
             refreshSessionRoom();
           }
@@ -1288,6 +1406,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         generateMatchCode,
         joinByMatchCode,
         claimLegacyRoom,
+        leaveRoom,
         unbind,
         updateNickname,
         refreshRoom,

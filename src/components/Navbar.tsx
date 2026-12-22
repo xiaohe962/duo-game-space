@@ -40,11 +40,14 @@ export function Navbar() {
     partnerNickname,
     connectionStatus,
     reconnectNow,
+    leaveRoom,
     signOutAccount,
     role,
   } = usePairAuth();
   const [showSignOutModal, setShowSignOutModal] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [leavingRoom, setLeavingRoom] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [showGlobalSettings, setShowGlobalSettings] = useState(false);
 
   if (!pairCode || pathname === '/') return null;
@@ -63,8 +66,23 @@ export function Navbar() {
   const plateInfo = getPlateInfo();
   const PlateIcon = plateInfo.icon;
 
+  const handleConfirmLeaveRoom = async () => {
+    setLeavingRoom(true);
+    setModalError(null);
+    try {
+      await leaveRoom();
+      setShowSignOutModal(false);
+      router.replace('/');
+    } catch (err: any) {
+      setModalError(err?.message || '退出房间失败，请重试');
+    } finally {
+      setLeavingRoom(false);
+    }
+  };
+
   const handleConfirmSignOut = async () => {
     setSigningOut(true);
+    setModalError(null);
     try {
       await signOutAccount();
       setShowSignOutModal(false);
@@ -165,8 +183,8 @@ export function Navbar() {
 
             <button
               type="button"
-              onClick={() => setShowSignOutModal(true)}
-              title="退出当前账号"
+              onClick={() => { setModalError(null); setShowSignOutModal(true); }}
+              title="退出房间 / 退出账号"
               className="p-1 rounded-md hover:bg-[#3D465C] text-slate-300 hover:text-red-400 transition-colors ml-0.5"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -190,27 +208,43 @@ export function Navbar() {
       {showSignOutModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
           <div className="bg-[#2C3345] border border-[#3D465C] rounded-2xl p-5 max-w-xs w-full shadow-2xl text-slate-100">
-            <h3 className="text-sm font-bold text-white mb-1.5">退出当前账号？</h3>
-            <p className="text-xs text-slate-400 mb-4 leading-relaxed">
-              将仅退出本设备上的账号{account?.username ? `（@${account.username}）` : ''}，其他已登录设备不受影响。下次登录自动恢复空间与全部历史记录。
+            <h3 className="text-sm font-bold text-white mb-1.5">退出房间或账号</h3>
+            <p className="text-xs text-slate-400 mb-3 leading-relaxed">
+              • <span className="text-slate-200 font-semibold">退出房间</span>：解除当前账号与房间的绑定（保留登录态与历史记录），之后可重新生成匹配码或加入新房间。<br />
+              • <span className="text-slate-200 font-semibold">仅退出账号</span>：仅退出本设备上的账号{account?.username ? `（@${account.username}）` : ''}，房间绑定保留，下次登录自动恢复。
             </p>
-            <div className="flex gap-2">
+            {modalError && (
+              <div className="mb-3 p-2.5 rounded-xl bg-red-950/60 border border-red-700/70 text-[11px] text-red-200 leading-relaxed">
+                {modalError}
+              </div>
+            )}
+            <div className="space-y-2">
               <button
                 type="button"
-                onClick={() => setShowSignOutModal(false)}
-                disabled={signingOut}
-                className="flex-1 py-2 rounded-xl border border-slate-700 text-slate-300 text-xs font-medium hover:bg-slate-800 transition-colors"
+                onClick={handleConfirmLeaveRoom}
+                disabled={leavingRoom || signingOut}
+                className="w-full py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:bg-amber-900 text-white text-xs font-semibold transition-colors"
               >
-                取消
+                {leavingRoom ? '正在退出房间...' : '退出房间（可重新配对）'}
               </button>
-              <button
-                type="button"
-                onClick={handleConfirmSignOut}
-                disabled={signingOut}
-                className="flex-1 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:bg-red-900 text-white text-xs font-semibold transition-colors"
-              >
-                {signingOut ? '退出中...' : '退出登录'}
-              </button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSignOutModal(false)}
+                  disabled={leavingRoom || signingOut}
+                  className="flex-1 py-2 rounded-xl border border-slate-700 text-slate-300 text-xs font-medium hover:bg-slate-800 transition-colors"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmSignOut}
+                  disabled={leavingRoom || signingOut}
+                  className="flex-1 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:bg-red-900 text-white text-xs font-semibold transition-colors"
+                >
+                  {signingOut ? '退出中...' : '仅退出账号'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

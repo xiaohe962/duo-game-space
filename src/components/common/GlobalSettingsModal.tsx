@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   X,
   Key,
@@ -15,6 +16,7 @@ import {
   Loader2,
   User,
   LogOut,
+  Unlink,
 } from 'lucide-react';
 import {
   getAIConfig,
@@ -33,7 +35,8 @@ interface Props {
 }
 
 export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: Props) {
-  const { account, pairCode, nickname, partnerNickname, sendBroadcast, updateNickname, signOutAccount } = usePairAuth();
+  const router = useRouter();
+  const { account, pairCode, nickname, partnerNickname, sendBroadcast, updateNickname, leaveRoom, signOutAccount } = usePairAuth();
 
   const [provider, setProvider] = useState<AIProvider>('openai');
   const [apiKey, setApiKey] = useState('');
@@ -45,6 +48,8 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
   const [editNick, setEditNick] = useState(nickname);
   const [nickSaved, setNickSaved] = useState(false);
   const [savingNick, setSavingNick] = useState(false);
+  const [leavingRoom, setLeavingRoom] = useState(false);
+  const [leaveError, setLeaveError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -187,18 +192,51 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                   </span>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={async () => {
-                  onClose();
-                  await signOutAccount();
-                }}
-                className="text-[11px] text-rose-600 hover:text-rose-700 font-medium flex items-center gap-1"
-              >
-                <LogOut className="w-3 h-3" />
-                退出本机
-              </button>
+              <div className="flex items-center gap-2.5">
+                {pairCode && (
+                  <button
+                    type="button"
+                    disabled={leavingRoom}
+                    onClick={async () => {
+                      if (typeof window !== 'undefined' && !window.confirm('确认退出当前房间？退出后将解除房间绑定（保留历史记录），并可重新生成或输入匹配码加入新房间。')) {
+                        return;
+                      }
+                      setLeavingRoom(true);
+                      setLeaveError(null);
+                      try {
+                        await leaveRoom();
+                        onClose();
+                        router.replace('/');
+                      } catch (err: any) {
+                        setLeaveError(err?.message || '退出房间失败，请重试');
+                      } finally {
+                        setLeavingRoom(false);
+                      }
+                    }}
+                    className="text-[11px] text-amber-700 hover:text-amber-800 disabled:text-slate-400 font-medium flex items-center gap-1"
+                  >
+                    <Unlink className="w-3 h-3" />
+                    {leavingRoom ? '退出中...' : '退出房间'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    onClose();
+                    await signOutAccount();
+                  }}
+                  className="text-[11px] text-rose-600 hover:text-rose-700 font-medium flex items-center gap-1"
+                >
+                  <LogOut className="w-3 h-3" />
+                  退出本机
+                </button>
+              </div>
             </div>
+            {leaveError && (
+              <div className="text-[11px] text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                {leaveError}
+              </div>
+            )}
             <div className="flex items-center gap-2">
               <input
                 type="text"
