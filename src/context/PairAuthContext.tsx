@@ -2,8 +2,14 @@
 
 import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import type { RealtimeChannel } from '@supabase/supabase-js';
-import { CoupleRoom, PlayerRole } from '@/lib/types';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase/client';
+import { ActiveMatchCode, CoupleRoom, PlayerRole, UserProfile } from '@/lib/types';
+import {
+  supabase,
+  isSupabaseConfigured,
+  USERNAME_REGEX,
+  normalizeUsername,
+  usernameToAuthEmail,
+} from '@/lib/supabase/client';
 import { pullRemoteRoomAIConfig, AIConfig } from '@/lib/ai/guessAI';
 
 type BroadcastHandler = (payload: any) => void;
@@ -21,12 +27,30 @@ interface PendingBroadcastItem {
   queuedAt: number;
 }
 
+interface SessionRpcResult {
+  ok: boolean;
+  error?: string;
+  profile?: UserProfile | null;
+  room?: CoupleRoom | null;
+  role?: PlayerRole | null;
+  user_id?: string | null;
+  pair_code?: string | null;
+  match_code?: string | null;
+  expires_at?: string | null;
+  active_match_code?: ActiveMatchCode | null;
+  server_now?: string | null;
+}
+
 interface PairAuthContextType {
+  account: UserProfile | null;
+  isAuthenticated: boolean;
+  isPartnerAccountBound: boolean;
+  activeMatchCode: ActiveMatchCode | null;
+  serverClockOffsetMs: number;
   pairCode: string | null;
   userId: string;
   role: PlayerRole;
   nickname: string;
-  pin: string;
   room: CoupleRoom | null;
   isHost: boolean;
   isPaired: boolean;
@@ -35,11 +59,16 @@ interface PairAuthContextType {
   partnerNickname: string;
   connectionStatus: RealtimeConnectionStatus;
   reconnectTick: number;
-  createRoom: (nickname: string, pin?: string) => Promise<string>;
-  joinRoom: (code: string, role: PlayerRole, nickname: string, pin?: string) => Promise<boolean>;
+  signUpWithAccount: (username: string, password: string, nickname: string) => Promise<void>;
+  signInWithAccount: (username: string, password: string) => Promise<void>;
+  signOutAccount: () => Promise<void>;
+  generateMatchCode: () => Promise<ActiveMatchCode>;
+  joinByMatchCode: (code: string) => Promise<string>;
+  claimLegacyRoom: (roomCode: string, pin: string, role: PlayerRole) => Promise<string>;
   unbind: () => void;
   updateNickname: (newNickname: string) => Promise<void>;
   refreshRoom: () => Promise<void>;
+  refreshSessionRoom: () => Promise<void>;
   reconnectNow: () => void;
   sendBroadcast: (event: string, payload?: any) => void;
   onBroadcast: (event: string, handler: BroadcastHandler) => () => void;
@@ -49,9 +78,12 @@ const PairAuthContext = createContext<PairAuthContextType | null>(null);
 
 const STORAGE_KEY_CODE = 'duo_pair_code';
 const STORAGE_KEY_ROLE = 'duo_role';
-const STORAGE_KEY_PIN = 'duo_pin';
 const STORAGE_KEY_NICKNAME = 'duo_nickname';
 const STORAGE_KEY_ROOM_CACHE = 'duo_room_cache';
+const STORAGE_KEY_MOCK_ACCOUNT = 'duo_mock_account';
+const STORAGE_KEY_MOCK_ROOM = 'duo_mock_room';
+const STORAGE_KEY_MOCK_MATCH = 'duo_mock_match_code';
+
 const BG_RELEASE_DELAY_MS = 30000;
 const RECENT_EVENT_TTL_MS = 5000;
 const PENDING_BROADCAST_TTL_MS = 15000;
@@ -68,67 +100,74 @@ const STATE_SYNC_EVENTS = new Set([
 
 const EPHEMERAL_EVENTS = new Set(['DRAW:STROKE']);
 
-const PREDICTABLE_CODES = new Set([
-  '5200', '5201', '1314', '0520', '2024', '2025', '2026', '2027',
-  '6688', '8866', '1688', '1000', '2000', '3000', '5000', '6000',
-  '8000', '9000', '0100', '1008', '2580',
-]);
-
-function isPredictable4Digit(code: string): boolean {
-  if (PREDICTABLE_CODES.has(code)) return true;
-  if (/^(\d)\1{3}$/.test(code)) return true;
-  if (/^(\d)\1{2}/.test(code) || /(\d)\1{2}$/.test(code)) return true;
-  if (/^(\d)\1(\d)\2$/.test(code) || /^(\d)(\d)\1\2$/.test(code)) return true;
-  const d = code.split('').map(Number);
-  const diff1 = d[1] - d[0];
-  if ((diff1 === 1 || diff1 === -1) && d[2] - d[1] === diff1 && d[3] - d[2] === diff1) {
-    return true;
-  }
-  return false;
+function sanitizeRoomRow(row: CoupleRoom | null | undefined): CoupleRoom | null {
+  if (!row) return null;
+  const copy = { ...row };
+  delete copy.host_pin;
+  delete copy.guest_pin;
+  return copy;
 }
 
-export function generateSafe4DigitCode(): string {
-  for (let i = 0; i < 40; i++) {
-    const candidate = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
-    if (!isPredictable4Digit(candidate)) return candidate;
+function mapAuthError(rawMessage: string | undefined): string {
+  const msg = (rawMessage || '').trim();
+  const lower = msg.toLowerCase();
+  if (lower.includes('invalid login credentials')) return '账号或密码错误';
+  if (lower.includes('user already registered')) return '该账号已被注册，请直接登录或更换账号';
+  if (lower.includes('email not confirmed')) {
+    return '账号尚未完成验证，请在 Supabase 后台关闭 Confirm email';
   }
-  return Math.floor(1000 + Math.random() * 9000).toString();
+  if (lower.includes('password should be at least')) return '密码长度不足，请至少输入 6 位字符';
+  if (lower.includes('rate limit') || lower.includes('too many requests')) return '操作过于频繁，请稍后再试';
+  if (lower.includes('signup is disabled') || lower.includes('signups not allowed')) return '后台已关闭注册功能';
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('network request failed')
+  ) {
+    return '网络连接异常，请检查网络或代理设置后重试';
+  }
+  return msg || '认证请求失败，请稍后重试';
 }
 
-function buildOptimisticRoom(code: string, role: PlayerRole, nick: string, pin: string): CoupleRoom {
-  if (typeof window !== 'undefined') {
-    try {
-      const cached = localStorage.getItem(`${STORAGE_KEY_ROOM_CACHE}_${code}`);
-      if (cached) {
-        const parsed = JSON.parse(cached) as CoupleRoom;
-        if (parsed && parsed.code === code) return parsed;
-      }
-    } catch (_) {}
+function clearLocalDuoCaches() {
+  if (typeof window === 'undefined') return;
+  try {
+    Object.keys(localStorage).forEach((k) => {
+      if (k.startsWith('duo_')) localStorage.removeItem(k);
+    });
+  } catch (_) {}
+}
+
+function generateMockDigits(len: number): string {
+  const bytes = new Uint8Array(len);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => String(b % 10)).join('');
   }
-  const nowIso = new Date().toISOString();
-  return {
-    id: `optimistic-${code}`,
-    code,
-    status: 'paired',
-    host_user_id: `pair_${code}_host`,
-    host_nickname: role === 'host' ? nick : '房主',
-    host_pin: role === 'host' ? pin : undefined,
-    guest_user_id: `pair_${code}_guest`,
-    guest_nickname: role === 'guest' ? nick : '队友',
-    guest_pin: role === 'guest' ? pin : undefined,
-    host_last_active: nowIso,
-    guest_last_active: nowIso,
-    created_at: nowIso,
-    updated_at: nowIso,
-  };
+  let out = '';
+  for (let i = 0; i < len; i++) out += String(Math.floor(Math.random() * 10));
+  return out;
+}
+
+function syncRealtimeAuth(token: string | undefined | null) {
+  if (!isSupabaseConfigured || !token) return;
+  try {
+    supabase.realtime.setAuth(token);
+  } catch (_) {}
 }
 
 export function PairAuthProvider({ children }: { children: React.ReactNode }) {
+  const [account, setAccount] = useState<UserProfile | null>(null);
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const [authInitialized, setAuthInitialized] = useState<boolean>(false);
+
   const [pairCode, setPairCode] = useState<string | null>(null);
   const [role, setRole] = useState<PlayerRole>('host');
-  const [pin, setPin] = useState<string>(() => generateSafe4DigitCode());
-  const [nickname, setNickname] = useState<string>('Player 1');
+  const [nickname, setNickname] = useState<string>('玩家');
   const [room, setRoom] = useState<CoupleRoom | null>(null);
+  const [activeMatchCode, setActiveMatchCode] = useState<ActiveMatchCode | null>(null);
+  const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(0);
+
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [partnerOnline, setPartnerOnline] = useState<boolean>(false);
   const [connectionStatus, setConnectionStatus] = useState<RealtimeConnectionStatus>(
@@ -154,51 +193,51 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
   const mountedAtRef = useRef<number>(Date.now());
   const [channelEpoch, setChannelEpoch] = useState<number>(0);
 
-  // 易变状态镜像 Ref，避免频道 Effect 因昵称修改等无关变动无谓重建 WebSocket
+  const sessionUserIdRef = useRef<string | null>(null);
+  const sessionFetchSeqRef = useRef<number>(0);
   const pairCodeRef = useRef<string | null>(pairCode);
   const roleRef = useRef<PlayerRole>(role);
   const nicknameRef = useRef<string>(nickname);
+  const roomRef = useRef<CoupleRoom | null>(room);
+  const accountRef = useRef<UserProfile | null>(account);
   pairCodeRef.current = pairCode;
   roleRef.current = role;
   nicknameRef.current = nickname;
+  roomRef.current = room;
+  accountRef.current = account;
 
+  const isAuthenticated = Boolean(account || sessionUserId);
   const userId = pairCode ? `pair_${pairCode}_${role}` : '';
   const partnerUserId = pairCode ? `pair_${pairCode}_${role === 'host' ? 'guest' : 'host'}` : '';
   const userIdRef = useRef<string>(userId);
   userIdRef.current = userId;
   const isHost = role === 'host';
-  const isPaired = Boolean(room && room.status === 'paired' && room.guest_user_id);
-  const partnerNickname = isHost ? (room?.guest_nickname || '队友') : (room?.host_nickname || '房主');
+  const isPartnerAccountBound = Boolean(room && room.host_account_id && room.guest_account_id);
+  const isPaired = Boolean(
+    room && room.status === 'paired' && (room.guest_account_id || room.guest_user_id)
+  );
+  const partnerNickname = isHost
+    ? (room?.guest_nickname || '队友')
+    : (room?.host_nickname || '房主');
 
   const cacheRoomLocally = useCallback((r: CoupleRoom) => {
-    if (typeof window === 'undefined' || !r?.code) return;
+    const clean = sanitizeRoomRow(r);
+    if (typeof window === 'undefined' || !clean?.code) return;
     try {
-      localStorage.setItem(`${STORAGE_KEY_ROOM_CACHE}_${r.code}`, JSON.stringify(r));
+      localStorage.setItem(`${STORAGE_KEY_ROOM_CACHE}_${clean.code}`, JSON.stringify(clean));
     } catch (_) {}
   }, []);
 
-  const emitLocalEvent = useCallback((eventName: string, payload?: any) => {
-    const handlers = listenersRef.current.get(eventName);
-    if (handlers && handlers.size > 0) {
-      handlers.forEach((cb) => {
-        try {
-          cb(payload);
-        } catch (err) {
-          console.error(`Local event handler [${eventName}] error:`, err);
-        }
-      });
+  const resetChannelRuntime = useCallback(() => {
+    if (channelRef.current) {
+      const stale = channelRef.current;
+      channelRef.current = null;
+      try {
+        stale.untrack();
+      } catch (_) {}
+      supabase.removeChannel(stale);
     }
-  }, []);
-
-  const unbind = useCallback(() => {
-    if (pairCode) {
-      localStorage.removeItem(`${STORAGE_KEY_ROOM_CACHE}_${pairCode}`);
-    }
-    localStorage.removeItem(STORAGE_KEY_CODE);
-    localStorage.removeItem(STORAGE_KEY_ROLE);
-    localStorage.removeItem(STORAGE_KEY_PIN);
     channelSubscribedRef.current = false;
-    channelRef.current = null;
     channelPairCodeRef.current = null;
     recentEventsRef.current.clear();
     pendingBroadcastsRef.current = [];
@@ -214,84 +253,512 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       clearTimeout(partnerSyncTimerRef.current);
       partnerSyncTimerRef.current = null;
     }
-    setPairCode(null);
-    setRoom(null);
     setPartnerOnline(false);
-    setConnectionStatus(isSupabaseConfigured ? 'connecting' : 'unconfigured');
-  }, [pairCode]);
+  }, []);
 
-  const fetchRoom = useCallback(
-    async (code: string, verifyRole?: PlayerRole, verifyPin?: string): Promise<CoupleRoom | null> => {
-      if (!isSupabaseConfigured) {
-        const mockRoom = buildOptimisticRoom(
-          code,
-          verifyRole || roleRef.current,
-          nicknameRef.current || 'Player 1',
-          verifyPin || '0000'
-        );
-        setRoom(mockRoom);
-        return mockRoom;
-      }
-      try {
-        const { data, error } = await supabase
-          .from('couple_rooms')
-          .select('*')
-          .eq('code', code)
-          .maybeSingle();
-        if (!error && !data) {
-          localStorage.removeItem(STORAGE_KEY_CODE);
-          localStorage.removeItem(`${STORAGE_KEY_ROOM_CACHE}_${code}`);
-          setPairCode(null);
-          setRoom(null);
-          return null;
-        }
-        if (error || !data) return null;
-        const remoteRoom = data as CoupleRoom;
-        if (verifyRole && verifyPin) {
-          const expectedPin = verifyRole === 'host' ? remoteRoom.host_pin : remoteRoom.guest_pin;
-          if (expectedPin && expectedPin !== verifyPin) {
-            localStorage.removeItem(STORAGE_KEY_CODE);
-            localStorage.removeItem(STORAGE_KEY_PIN);
-            localStorage.removeItem(`${STORAGE_KEY_ROOM_CACHE}_${code}`);
-            setPairCode(null);
-            setRoom(null);
-            return null;
-          }
-        }
-        setRoom(remoteRoom);
-        cacheRoomLocally(remoteRoom);
-        return remoteRoom;
-      } catch (e) {
-        console.warn('后台校验房间异常（保留乐观缓存）:', e);
-        return null;
-      }
-    },
-    [cacheRoomLocally]
-  );
-
-  useEffect(() => {
-    const savedCode = localStorage.getItem(STORAGE_KEY_CODE);
-    const savedRole = (localStorage.getItem(STORAGE_KEY_ROLE) as PlayerRole) || 'host';
-    const savedPin = localStorage.getItem(STORAGE_KEY_PIN) || '0000';
-    const savedNickname =
-      localStorage.getItem(STORAGE_KEY_NICKNAME) || (savedRole === 'host' ? 'Player 1' : 'Player 2');
-    setRole(savedRole);
-    setPin(savedPin);
-    setNickname(savedNickname);
-    if (savedCode && /^\d{4}$/.test(savedCode)) {
-      setPairCode(savedCode);
-      setRoom(buildOptimisticRoom(savedCode, savedRole, savedNickname, savedPin));
-      setIsLoading(false);
-      fetchRoom(savedCode, savedRole, savedPin);
-      pullRemoteRoomAIConfig(savedCode).then((cfg) => {
-        if (cfg && typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: cfg }));
+  const emitLocalEvent = useCallback((eventName: string, payload?: any) => {
+    const handlers = listenersRef.current.get(eventName);
+    if (handlers && handlers.size > 0) {
+      handlers.forEach((cb) => {
+        try {
+          cb(payload);
+        } catch (err) {
+          console.error(`Local event handler [${eventName}] error:`, err);
         }
       });
-    } else {
-      setIsLoading(false);
     }
-  }, [fetchRoom]);
+  }, []);
+
+  const applyServerClock = useCallback((serverNow?: string | null) => {
+    if (!serverNow) return;
+    const ts = Date.parse(serverNow);
+    if (Number.isFinite(ts)) {
+      setServerClockOffsetMs(ts - Date.now());
+    }
+  }, []);
+
+  const applyRoomSessionState = useCallback(
+    (res: SessionRpcResult) => {
+      applyServerClock(res.server_now);
+      if (res.profile) {
+        setAccount(res.profile);
+        accountRef.current = res.profile;
+        if (res.profile.nickname) {
+          setNickname(res.profile.nickname);
+          nicknameRef.current = res.profile.nickname;
+          try {
+            localStorage.setItem(STORAGE_KEY_NICKNAME, res.profile.nickname);
+          } catch (_) {}
+        }
+      }
+
+      const nextRoom = sanitizeRoomRow(res.room);
+      const nextCode = nextRoom?.code ?? null;
+      const nextRole: PlayerRole = res.role === 'guest' ? 'guest' : 'host';
+
+      const switchingRoom =
+        nextCode !== pairCodeRef.current ||
+        (nextCode !== null && channelPairCodeRef.current !== null && channelPairCodeRef.current !== nextCode);
+
+      if (switchingRoom) {
+        resetChannelRuntime();
+      }
+
+      pairCodeRef.current = nextCode;
+      setPairCode(nextCode);
+      setRoom(nextRoom);
+      setRole(nextRole);
+      roleRef.current = nextRole;
+
+      if (nextRoom && nextCode) {
+        cacheRoomLocally(nextRoom);
+        try {
+          localStorage.setItem(STORAGE_KEY_CODE, nextCode);
+          localStorage.setItem(STORAGE_KEY_ROLE, nextRole);
+        } catch (_) {}
+        const resolvedNick =
+          res.profile?.nickname ||
+          (nextRole === 'host' ? nextRoom.host_nickname : nextRoom.guest_nickname) ||
+          nicknameRef.current ||
+          '玩家';
+        setNickname(resolvedNick);
+        nicknameRef.current = resolvedNick;
+        try {
+          localStorage.setItem(STORAGE_KEY_NICKNAME, resolvedNick);
+        } catch (_) {}
+
+        pullRemoteRoomAIConfig(nextCode).then((cfg) => {
+          if (cfg && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: cfg }));
+          }
+        });
+      } else {
+        try {
+          localStorage.removeItem(STORAGE_KEY_CODE);
+          localStorage.removeItem(STORAGE_KEY_ROLE);
+        } catch (_) {}
+      }
+
+      if (res.active_match_code && !nextRoom?.guest_account_id) {
+        setActiveMatchCode(res.active_match_code);
+      } else if (res.match_code && res.expires_at && !nextRoom?.guest_account_id) {
+        setActiveMatchCode({ code: res.match_code, expires_at: res.expires_at });
+      } else {
+        setActiveMatchCode(null);
+      }
+    },
+    [applyServerClock, cacheRoomLocally, resetChannelRuntime]
+  );
+
+  const refreshSessionRoom = useCallback(async () => {
+    if (!isSupabaseConfigured) {
+      if (typeof window === 'undefined') return;
+      try {
+        const rawAcc = localStorage.getItem(STORAGE_KEY_MOCK_ACCOUNT);
+        const rawRoom = localStorage.getItem(STORAGE_KEY_MOCK_ROOM);
+        const rawMatch = localStorage.getItem(STORAGE_KEY_MOCK_MATCH);
+        const parsedAcc = rawAcc ? (JSON.parse(rawAcc) as UserProfile) : null;
+        const parsedRoom = rawRoom ? (JSON.parse(rawRoom) as CoupleRoom) : null;
+        const parsedMatch = rawMatch ? (JSON.parse(rawMatch) as ActiveMatchCode) : null;
+        setAccount(parsedAcc);
+        if (parsedAcc?.nickname) {
+          setNickname(parsedAcc.nickname);
+          nicknameRef.current = parsedAcc.nickname;
+        }
+        setRoom(parsedRoom);
+        setPairCode(parsedRoom?.code ?? null);
+        pairCodeRef.current = parsedRoom?.code ?? null;
+        if (parsedRoom && parsedAcc && parsedRoom.guest_account_id === parsedAcc.id) {
+          setRole('guest');
+          roleRef.current = 'guest';
+        } else {
+          setRole('host');
+          roleRef.current = 'host';
+        }
+        setActiveMatchCode(
+          parsedMatch && Date.parse(parsedMatch.expires_at) > Date.now() ? parsedMatch : null
+        );
+      } catch (_) {}
+      return;
+    }
+
+    const seq = ++sessionFetchSeqRef.current;
+    try {
+      const { data, error } = await supabase.rpc('get_my_room_session');
+      if (seq !== sessionFetchSeqRef.current) return;
+      if (error) {
+        console.warn('同步账号会话与房间状态失败:', error.message);
+        return;
+      }
+      const res = data as SessionRpcResult | null;
+      if (res?.ok) {
+        applyRoomSessionState(res);
+      }
+    } catch (err) {
+      console.warn('拉取会话房间异常:', err);
+    }
+  }, [applyRoomSessionState]);
+
+  // 1. 初始化 Supabase Auth 会话并监听账号切换（避免在 onAuthStateChange 内直接 await RPC 防死锁）
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      refreshSessionRoom().finally(() => {
+        setAuthInitialized(true);
+        setIsLoading(false);
+        setConnectionStatus('unconfigured');
+      });
+      return;
+    }
+
+    let cancelled = false;
+    supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (cancelled) return;
+        syncRealtimeAuth(data?.session?.access_token);
+        const uid = data?.session?.user?.id ?? null;
+        sessionUserIdRef.current = uid;
+        setSessionUserId(uid);
+        setAuthInitialized(true);
+        if (!uid) {
+          setIsLoading(false);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        sessionUserIdRef.current = null;
+        setSessionUserId(null);
+        setAuthInitialized(true);
+        setIsLoading(false);
+      });
+
+    const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
+      syncRealtimeAuth(session?.access_token);
+      const nextUid = session?.user?.id ?? null;
+      if (event === 'SIGNED_OUT') {
+        sessionUserIdRef.current = null;
+        setSessionUserId(null);
+        return;
+      }
+      // 忽略相同账号的 TOKEN_REFRESHED，避免无谓重拉状态导致界面闪烁
+      if (nextUid !== sessionUserIdRef.current) {
+        sessionUserIdRef.current = nextUid;
+        setSessionUserId(nextUid);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      authSub.subscription.unsubscribe();
+    };
+  }, [refreshSessionRoom]);
+
+  // 1.1 登录账号变化时，自动恢复/清空绑定的房间与资料
+  useEffect(() => {
+    if (!isSupabaseConfigured || !authInitialized) return;
+
+    if (!sessionUserId) {
+      sessionFetchSeqRef.current += 1;
+      resetChannelRuntime();
+      pairCodeRef.current = null;
+      setAccount(null);
+      accountRef.current = null;
+      setPairCode(null);
+      setRoom(null);
+      setActiveMatchCode(null);
+      setIsLoading(false);
+      setConnectionStatus('connecting');
+      return;
+    }
+
+    let active = true;
+    setIsLoading(true);
+    refreshSessionRoom().finally(() => {
+      if (active) setIsLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [authInitialized, sessionUserId, refreshSessionRoom, resetChannelRuntime]);
+
+  const signUpWithAccount = async (rawUsername: string, password: string, rawNickname: string) => {
+    const cleanUsername = normalizeUsername(rawUsername);
+    const cleanNick = rawNickname.trim() || cleanUsername;
+
+    if (!USERNAME_REGEX.test(cleanUsername)) {
+      throw new Error('账号需为 3~24 位英文字母、数字或下划线');
+    }
+    if (password.length < 6) {
+      throw new Error('密码长度请至少为 6 位');
+    }
+
+    if (!isSupabaseConfigured) {
+      const nowIso = new Date().toISOString();
+      const mockProfile: UserProfile = {
+        id: `mock-user-${cleanUsername}`,
+        username: cleanUsername,
+        nickname: cleanNick,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      localStorage.setItem(STORAGE_KEY_MOCK_ACCOUNT, JSON.stringify(mockProfile));
+      localStorage.removeItem(STORAGE_KEY_MOCK_ROOM);
+      localStorage.removeItem(STORAGE_KEY_MOCK_MATCH);
+      setAccount(mockProfile);
+      setSessionUserId(mockProfile.id);
+      setNickname(cleanNick);
+      nicknameRef.current = cleanNick;
+      setRoom(null);
+      setPairCode(null);
+      pairCodeRef.current = null;
+      setActiveMatchCode(null);
+      return;
+    }
+
+    const { data, error } = await supabase.auth.signUp({
+      email: usernameToAuthEmail(cleanUsername),
+      password,
+      options: {
+        data: {
+          username: cleanUsername,
+          nickname: cleanNick,
+        },
+      },
+    });
+
+    if (error) {
+      throw new Error(mapAuthError(error.message));
+    }
+
+    // Supabase 开启 Confirm email 时，重复注册会返回 identities=[] 的伪用户
+    if (data?.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      throw new Error('该账号已被注册，请直接登录');
+    }
+
+    if (!data?.session) {
+      throw new Error('账号已创建，但后台尚未关闭邮箱确认（Confirm email），请联系管理员关闭后登录');
+    }
+
+    syncRealtimeAuth(data.session.access_token);
+    sessionUserIdRef.current = data.session.user.id;
+    setSessionUserId(data.session.user.id);
+    await refreshSessionRoom();
+  };
+
+  const signInWithAccount = async (rawUsername: string, password: string) => {
+    const cleanUsername = normalizeUsername(rawUsername);
+    if (!USERNAME_REGEX.test(cleanUsername)) {
+      throw new Error('请输入正确的账号（3~24 位字母、数字或下划线）');
+    }
+    if (!password) {
+      throw new Error('请输入密码');
+    }
+
+    if (!isSupabaseConfigured) {
+      const nowIso = new Date().toISOString();
+      const rawExisting = localStorage.getItem(STORAGE_KEY_MOCK_ACCOUNT);
+      const parsed = rawExisting ? (JSON.parse(rawExisting) as UserProfile) : null;
+      const mockProfile: UserProfile =
+        parsed && parsed.username === cleanUsername
+          ? parsed
+          : {
+              id: `mock-user-${cleanUsername}`,
+              username: cleanUsername,
+              nickname: cleanUsername,
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+      localStorage.setItem(STORAGE_KEY_MOCK_ACCOUNT, JSON.stringify(mockProfile));
+      setAccount(mockProfile);
+      setSessionUserId(mockProfile.id);
+      setNickname(mockProfile.nickname);
+      nicknameRef.current = mockProfile.nickname;
+      await refreshSessionRoom();
+      return;
+    }
+
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: usernameToAuthEmail(cleanUsername),
+      password,
+    });
+
+    if (error) {
+      throw new Error(mapAuthError(error.message));
+    }
+    if (!data?.session) {
+      throw new Error('登录未返回有效会话，请重试');
+    }
+
+    syncRealtimeAuth(data.session.access_token);
+    sessionUserIdRef.current = data.session.user.id;
+    setSessionUserId(data.session.user.id);
+    await refreshSessionRoom();
+  };
+
+  const signOutAccount = useCallback(async () => {
+    sessionFetchSeqRef.current += 1;
+    resetChannelRuntime();
+
+    if (isSupabaseConfigured) {
+      try {
+        await supabase.auth.signOut();
+      } catch (err) {
+        console.warn('退出登录异常:', err);
+      }
+    }
+
+    clearLocalDuoCaches();
+    sessionUserIdRef.current = null;
+    pairCodeRef.current = null;
+    accountRef.current = null;
+    roomRef.current = null;
+    setSessionUserId(null);
+    setAccount(null);
+    setPairCode(null);
+    setRoom(null);
+    setActiveMatchCode(null);
+    setRole('host');
+    setNickname('玩家');
+    setConnectionStatus(isSupabaseConfigured ? 'connecting' : 'unconfigured');
+  }, [resetChannelRuntime]);
+
+  const unbind = useCallback(() => {
+    void signOutAccount();
+  }, [signOutAccount]);
+
+  const generateMatchCode = async (): Promise<ActiveMatchCode> => {
+    if (!isSupabaseConfigured) {
+      const code = pairCodeRef.current || generateMockDigits(4);
+      const matchCode = generateMockDigits(6);
+      const expiresAt = new Date(Date.now() + 2 * 60 * 1000).toISOString();
+      const nowIso = new Date().toISOString();
+      const mockRoom: CoupleRoom = roomRef.current || {
+        id: `mock-room-${code}`,
+        code,
+        status: 'waiting',
+        host_user_id: `pair_${code}_host`,
+        host_nickname: nicknameRef.current || 'Player 1',
+        host_account_id: accountRef.current?.id || 'mock-host',
+        guest_user_id: null,
+        guest_nickname: null,
+        guest_account_id: null,
+        host_last_active: nowIso,
+        guest_last_active: null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      const matchObj: ActiveMatchCode = { code: matchCode, expires_at: expiresAt };
+      localStorage.setItem(STORAGE_KEY_MOCK_ROOM, JSON.stringify(mockRoom));
+      localStorage.setItem(STORAGE_KEY_MOCK_MATCH, JSON.stringify(matchObj));
+      setRoom(mockRoom);
+      setPairCode(code);
+      pairCodeRef.current = code;
+      setRole('host');
+      setActiveMatchCode(matchObj);
+      setServerClockOffsetMs(0);
+      return matchObj;
+    }
+
+    const { data, error } = await supabase.rpc('create_room_match_code');
+    if (error) {
+      throw new Error('生成匹配码失败: ' + error.message);
+    }
+    const res = data as SessionRpcResult | null;
+    if (!res?.ok || !res.match_code || !res.expires_at) {
+      throw new Error(res?.error || '生成匹配码失败，请重试');
+    }
+
+    applyRoomSessionState(res);
+    return { code: res.match_code, expires_at: res.expires_at };
+  };
+
+  const joinByMatchCode = async (rawCode: string): Promise<string> => {
+    const clean = rawCode.replace(/\D/g, '');
+    if (!/^\d{6}$/.test(clean)) {
+      throw new Error('请输入 6 位数字临时匹配码');
+    }
+
+    if (!isSupabaseConfigured) {
+      const code = generateMockDigits(4);
+      const nowIso = new Date().toISOString();
+      const mockRoom: CoupleRoom = {
+        id: `mock-room-${code}`,
+        code,
+        status: 'paired',
+        host_user_id: `pair_${code}_host`,
+        host_nickname: 'TA',
+        host_account_id: 'mock-host',
+        guest_user_id: `pair_${code}_guest`,
+        guest_nickname: nicknameRef.current || '我',
+        guest_account_id: accountRef.current?.id || 'mock-guest',
+        host_last_active: nowIso,
+        guest_last_active: nowIso,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      localStorage.setItem(STORAGE_KEY_MOCK_ROOM, JSON.stringify(mockRoom));
+      localStorage.removeItem(STORAGE_KEY_MOCK_MATCH);
+      setRoom(mockRoom);
+      setPairCode(code);
+      pairCodeRef.current = code;
+      setRole('guest');
+      setActiveMatchCode(null);
+      return code;
+    }
+
+    const { data, error } = await supabase.rpc('join_room_by_match_code', {
+      p_match_code: clean,
+    });
+    if (error) {
+      throw new Error('匹配连接失败: ' + error.message);
+    }
+    const res = data as SessionRpcResult | null;
+    if (!res?.ok || !res.room?.code) {
+      throw new Error(res?.error || '匹配码无效或已过期');
+    }
+
+    applyRoomSessionState(res);
+
+    const joinedRoom = sanitizeRoomRow(res.room);
+    if (joinedRoom) {
+      sendBroadcast('ROOM:PARTNER_JOINED', { room: joinedRoom });
+    }
+    return res.room.code;
+  };
+
+  const claimLegacyRoom = async (
+    roomCode: string,
+    pin: string,
+    targetRole: PlayerRole
+  ): Promise<string> => {
+    const cleanCode = roomCode.trim();
+    const cleanPin = pin.trim();
+    if (!/^\d{4}$/.test(cleanCode)) {
+      throw new Error('请输入正确的 4 位旧房间码');
+    }
+    if (!cleanPin) {
+      throw new Error('请输入旧房间对应的原 PIN 密钥');
+    }
+    if (!isSupabaseConfigured) {
+      throw new Error('本地演示模式不支持认领线上旧房间');
+    }
+
+    const { data, error } = await supabase.rpc('claim_legacy_room', {
+      p_room_code: cleanCode,
+      p_pin: cleanPin,
+      p_role: targetRole,
+    });
+    if (error) {
+      throw new Error('认领旧房间失败: ' + error.message);
+    }
+    const res = data as SessionRpcResult | null;
+    if (!res?.ok || !res.room?.code) {
+      throw new Error(res?.error || '房间号或 PIN 不正确');
+    }
+
+    applyRoomSessionState(res);
+    return res.room.code;
+  };
 
   const onBroadcast = useCallback((event: string, handler: BroadcastHandler) => {
     let set = listenersRef.current.get(event);
@@ -399,16 +866,16 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     setConnectionStatus('reconnecting');
     setChannelEpoch((prev) => prev + 1);
     setReconnectTick((prev) => prev + 1);
-    fetchRoom(pairCodeRef.current);
-  }, [fetchRoom]);
+    refreshSessionRoom();
+  }, [refreshSessionRoom]);
 
-  // 2. 全局唯一房间频道：广播总线 + Presence 在线感知 + 轻量 postgres_changes 状态兜底
+  // 2. 全局唯一房间频道：广播总线 + Presence 在线感知 + postgres_changes 状态兜底
   useEffect(() => {
     if (!isSupabaseConfigured) {
       setConnectionStatus('unconfigured');
       return;
     }
-    if (!pairCode || !userId) return;
+    if (!sessionUserId || !pairCode || !userId) return;
 
     isDormantRef.current = false;
     channelSubscribedRef.current = false;
@@ -429,9 +896,12 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       if (!eventName) return;
 
       if (eventName === 'ROOM:PARTNER_JOINED' && payload?.room) {
-        const nextRoom = payload.room as CoupleRoom;
-        setRoom(nextRoom);
-        cacheRoomLocally(nextRoom);
+        const nextRoom = sanitizeRoomRow(payload.room as CoupleRoom);
+        if (nextRoom) {
+          setRoom(nextRoom);
+          cacheRoomLocally(nextRoom);
+          if (nextRoom.guest_account_id) setActiveMatchCode(null);
+        }
       } else if (eventName === 'ROOM:NICKNAME_UPDATE' && payload?.nickname) {
         setRoom((prev) => {
           if (!prev) return prev;
@@ -472,49 +942,40 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         'postgres_changes',
         { event: '*', schema: 'public', table: 'couple_rooms', filter: `code=eq.${pairCode}` },
         (change: any) => {
-          const nextRow = change?.new as CoupleRoom | undefined;
+          const nextRow = sanitizeRoomRow(change?.new as CoupleRoom | undefined);
           if (nextRow && nextRow.code === pairCode) {
             setRoom(nextRow);
             cacheRoomLocally(nextRow);
+            if (nextRow.guest_account_id) setActiveMatchCode(null);
           } else if (change?.eventType === 'DELETE') {
-            fetchRoom(pairCode);
+            refreshSessionRoom();
           }
         }
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'guess_sessions', filter: roomFilter },
-        (change: any) => emitLocalEvent('DB:GUESS_CHANGED', { table: 'guess_sessions', change })
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'guess_questions', filter: roomFilter },
-        (change: any) => emitLocalEvent('DB:GUESS_CHANGED', { table: 'guess_questions', change })
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'guess_records', filter: roomFilter },
-        (change: any) => emitLocalEvent('DB:GUESS_CHANGED', { table: 'guess_records', change })
-      )
-      .on(
-        'postgres_changes',
         { event: '*', schema: 'public', table: 'draw_sessions', filter: roomFilter },
-        (change: any) => emitLocalEvent('DB:DRAW_CHANGED', { table: 'draw_sessions', change })
+        (change: any) => emitLocalEvent('DB:DRAW_SESSION_CHANGED', change)
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'draw_messages', filter: roomFilter },
-        (change: any) => emitLocalEvent('DB:DRAW_CHANGED', { table: 'draw_messages', change })
+        { event: 'INSERT', schema: 'public', table: 'draw_messages', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:DRAW_MESSAGE_INSERTED', change?.new)
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'guess_sessions', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:GUESS_SESSION_CHANGED', change)
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'guess_questions', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:GUESS_QUESTION_INSERTED', change?.new)
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'couple_posts', filter: roomFilter },
         (change: any) => emitLocalEvent('DB:MOMENTS_CHANGED', { table: 'couple_posts', change })
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'post_reactions', filter: roomFilter },
-        (change: any) => emitLocalEvent('DB:MOMENTS_CHANGED', { table: 'post_reactions', change })
       )
       .on(
         'postgres_changes',
@@ -528,9 +989,14 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       )
       .on(
         'postgres_changes',
+        { event: '*', schema: 'public', table: 'post_reactions', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:MOMENTS_CHANGED', { table: 'post_reactions', change })
+      )
+      .on(
+        'postgres_changes',
         { event: '*', schema: 'public', table: 'user_status', filter: roomFilter },
         (change: any) => {
-          const row = (change?.new?.user_id ? change.new : change?.old) as any;
+          const row = change?.new;
           if (row?.user_id === `room_ai_config_${pairCode}`) {
             pullRemoteRoomAIConfig(pairCode).then((cfg) => {
               if (typeof window !== 'undefined') {
@@ -589,7 +1055,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
 
           if (isSubsequentSubscribe && wasDisconnected) {
             setReconnectTick((prev) => prev + 1);
-            fetchRoom(pairCode);
+            refreshSessionRoom();
           }
 
           try {
@@ -633,11 +1099,11 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       } catch (_) {}
       supabase.removeChannel(channel);
     };
-  }, [pairCode, userId, partnerUserId, channelEpoch, cacheRoomLocally, emitLocalEvent, fetchRoom, flushPendingBroadcasts]);
+  }, [sessionUserId, pairCode, userId, partnerUserId, channelEpoch, cacheRoomLocally, emitLocalEvent, refreshSessionRoom, flushPendingBroadcasts]);
 
-  // 3. 后台挂起超过 30 秒自动释放 WebSocket 连接，切回前台自动重连并同步
+  // 3. 后台挂起超过 30 秒释放 WebSocket；回到前台强制对账会话（防止漏接配对事件）
   useEffect(() => {
-    if (!pairCode || !isSupabaseConfigured || typeof document === 'undefined') return;
+    if (!sessionUserId || !isSupabaseConfigured || typeof document === 'undefined') return;
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
@@ -666,17 +1132,21 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         const hiddenDuration = hiddenAtRef.current > 0 ? Date.now() - hiddenAtRef.current : 0;
         hiddenAtRef.current = 0;
 
+        const isWaitingUnpaired = Boolean(roomRef.current && !roomRef.current.guest_account_id);
         if (
+          isWaitingUnpaired ||
           isDormantRef.current ||
           !channelRef.current ||
           !channelSubscribedRef.current ||
           hiddenDuration > BG_RELEASE_DELAY_MS
         ) {
-          isDormantRef.current = false;
-          setConnectionStatus('reconnecting');
-          setChannelEpoch((prev) => prev + 1);
-          setReconnectTick((prev) => prev + 1);
-          fetchRoom(pairCode);
+          if (pairCodeRef.current) {
+            isDormantRef.current = false;
+            setConnectionStatus('reconnecting');
+            setChannelEpoch((prev) => prev + 1);
+            setReconnectTick((prev) => prev + 1);
+          }
+          refreshSessionRoom();
         }
       }
     };
@@ -708,13 +1178,13 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         window.removeEventListener('online', handleOnline);
       }
     };
-  }, [pairCode, fetchRoom, reconnectNow]);
+  }, [sessionUserId, refreshSessionRoom, reconnectNow]);
 
   useEffect(() => {
     mountedAtRef.current = Date.now();
   }, [pairCode]);
 
-  // 3.1 队友上线确定性对账：仅在页面稳定运行 >3 秒后的中途重连时延迟 800ms 触发静默同步
+  // 3.1 队友上线确定性对账
   useEffect(() => {
     const wasOnline = prevPartnerOnlineRef.current;
     prevPartnerOnlineRef.current = partnerOnline;
@@ -723,7 +1193,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       if (partnerSyncTimerRef.current) clearTimeout(partnerSyncTimerRef.current);
       partnerSyncTimerRef.current = setTimeout(() => {
         setReconnectTick((prev) => prev + 1);
-        fetchRoom(pairCode);
+        refreshSessionRoom();
       }, 800);
     }
 
@@ -733,211 +1203,17 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         partnerSyncTimerRef.current = null;
       }
     };
-  }, [partnerOnline, pairCode, fetchRoom]);
-
-  const createRoom = async (hostNick: string, accessPin?: string): Promise<string> => {
-    const cleanNick = hostNick.trim() || 'Player 1';
-    const cleanPin = accessPin?.trim() || generateSafe4DigitCode();
-
-    let code = generateSafe4DigitCode();
-    let createdRoom: CoupleRoom | null = null;
-
-    if (isSupabaseConfigured) {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        code = generateSafe4DigitCode();
-        const fixedHostId = `pair_${code}_host`;
-        const { data, error } = await supabase
-          .from('couple_rooms')
-          .insert({
-            code,
-            status: 'waiting',
-            host_user_id: fixedHostId,
-            host_nickname: cleanNick,
-            host_pin: cleanPin,
-            host_last_active: new Date().toISOString(),
-          })
-          .select()
-          .single();
-
-        if (!error && data) {
-          createdRoom = data as CoupleRoom;
-          break;
-        }
-        if (error && error.code !== '23505') {
-          throw new Error('创建房间失败: ' + error.message);
-        }
-      }
-      if (!createdRoom) {
-        throw new Error('生成可用房间码失败，请重试');
-      }
-    } else {
-      const fixedHostId = `pair_${code}_host`;
-      createdRoom = {
-        id: 'mock-room-' + code,
-        code,
-        status: 'waiting',
-        host_user_id: fixedHostId,
-        host_nickname: cleanNick,
-        host_pin: cleanPin,
-        guest_user_id: null,
-        guest_nickname: null,
-        host_last_active: new Date().toISOString(),
-        guest_last_active: null,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-    }
-
-    const switchingRoom = pairCodeRef.current !== code || channelPairCodeRef.current !== code;
-    pendingBroadcastsRef.current = [];
-    if (switchingRoom) {
-      recentEventsRef.current.clear();
-      channelSubscribedRef.current = false;
-      channelRef.current = null;
-      channelPairCodeRef.current = null;
-      hadChannelSubscribedRef.current = false;
-      hadChannelDisconnectRef.current = false;
-      retryAttemptsRef.current = 0;
-      prevPartnerOnlineRef.current = false;
-      if (retryReconnectTimerRef.current) {
-        clearTimeout(retryReconnectTimerRef.current);
-        retryReconnectTimerRef.current = null;
-      }
-      if (partnerSyncTimerRef.current) {
-        clearTimeout(partnerSyncTimerRef.current);
-        partnerSyncTimerRef.current = null;
-      }
-      setPartnerOnline(false);
-    }
-    pairCodeRef.current = code;
-    setRoom(createdRoom);
-    cacheRoomLocally(createdRoom);
-    setPairCode(code);
-    setRole('host');
-    setPin(cleanPin);
-    setNickname(cleanNick);
-    localStorage.setItem(STORAGE_KEY_CODE, code);
-    localStorage.setItem(STORAGE_KEY_ROLE, 'host');
-    localStorage.setItem(STORAGE_KEY_PIN, cleanPin);
-    localStorage.setItem(STORAGE_KEY_NICKNAME, cleanNick);
-    return code;
-  };
-
-  const joinRoom = async (
-    code: string,
-    targetRole: PlayerRole,
-    userNick: string,
-    accessPin?: string
-  ): Promise<boolean> => {
-    const cleanCode = code.trim();
-    if (!/^\d{4}$/.test(cleanCode)) {
-      throw new Error('房间码必须为 4 位数字');
-    }
-
-    const cleanNick = userNick.trim() || (targetRole === 'host' ? 'Player 1' : 'Player 2');
-    const cleanPin = accessPin?.trim() || generateSafe4DigitCode();
-    const targetUserId = `pair_${cleanCode}_${targetRole}`;
-
-    let finalRoom: CoupleRoom;
-    if (isSupabaseConfigured) {
-      const { data: targetRoom, error: queryError } = await supabase
-        .from('couple_rooms')
-        .select('*')
-        .eq('code', cleanCode)
-        .maybeSingle();
-
-      if (queryError || !targetRoom) {
-        throw new Error('未找到该 4 位房间码，请确认房主已创建');
-      }
-
-      if (targetRole === 'host') {
-        if (targetRoom.host_pin && targetRoom.host_pin !== cleanPin) {
-          throw new Error('角色 A 的独立登录密钥不正确');
-        }
-        finalRoom = targetRoom as CoupleRoom;
-      } else {
-        if (targetRoom.guest_user_id) {
-          if (targetRoom.guest_pin && targetRoom.guest_pin !== cleanPin) {
-            throw new Error('角色 B 的独立登录密钥不正确');
-          }
-          finalRoom = targetRoom as CoupleRoom;
-        } else {
-          const { data: updated, error: updateError } = await supabase
-            .from('couple_rooms')
-            .update({
-              guest_user_id: targetUserId,
-              guest_nickname: cleanNick,
-              guest_pin: cleanPin,
-              status: 'paired',
-              guest_last_active: new Date().toISOString(),
-            })
-            .eq('code', cleanCode)
-            .select()
-            .single();
-
-          if (updateError) {
-            throw new Error('加入房间失败: ' + updateError.message);
-          }
-          finalRoom = updated as CoupleRoom;
-        }
-      }
-    } else {
-      finalRoom = buildOptimisticRoom(cleanCode, targetRole, cleanNick, cleanPin);
-    }
-
-    const switchingRoom = pairCodeRef.current !== cleanCode || channelPairCodeRef.current !== cleanCode;
-    pendingBroadcastsRef.current = [];
-    if (switchingRoom) {
-      recentEventsRef.current.clear();
-      channelSubscribedRef.current = false;
-      channelRef.current = null;
-      channelPairCodeRef.current = null;
-      hadChannelSubscribedRef.current = false;
-      hadChannelDisconnectRef.current = false;
-      retryAttemptsRef.current = 0;
-      prevPartnerOnlineRef.current = false;
-      if (retryReconnectTimerRef.current) {
-        clearTimeout(retryReconnectTimerRef.current);
-        retryReconnectTimerRef.current = null;
-      }
-      if (partnerSyncTimerRef.current) {
-        clearTimeout(partnerSyncTimerRef.current);
-        partnerSyncTimerRef.current = null;
-      }
-      setPartnerOnline(false);
-    }
-    pairCodeRef.current = cleanCode;
-    setRoom(finalRoom);
-    cacheRoomLocally(finalRoom);
-    setPairCode(cleanCode);
-    setRole(targetRole);
-    setPin(cleanPin);
-    setNickname(cleanNick);
-    localStorage.setItem(STORAGE_KEY_CODE, cleanCode);
-    localStorage.setItem(STORAGE_KEY_ROLE, targetRole);
-    localStorage.setItem(STORAGE_KEY_PIN, cleanPin);
-    localStorage.setItem(STORAGE_KEY_NICKNAME, cleanNick);
-
-    pullRemoteRoomAIConfig(cleanCode).then((cfg) => {
-      if (cfg && typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: cfg }));
-      }
-    });
-
-    // 直接进入待发队列，在频道 SUBSCRIBED 后自动 flush，彻底避免固定延迟丢包
-    if (finalRoom.status === 'paired' && isSupabaseConfigured) {
-      sendBroadcast('ROOM:PARTNER_JOINED', { room: finalRoom });
-    }
-
-    return true;
-  };
+  }, [partnerOnline, pairCode, refreshSessionRoom]);
 
   const updateNickname = async (newNickname: string) => {
-    const clean = newNickname.trim() || '玩家';
+    const clean = newNickname.trim().slice(0, 32) || '玩家';
     setNickname(clean);
     nicknameRef.current = clean;
-    localStorage.setItem(STORAGE_KEY_NICKNAME, clean);
+    try {
+      localStorage.setItem(STORAGE_KEY_NICKNAME, clean);
+    } catch (_) {}
 
+    setAccount((prev) => (prev ? { ...prev, nickname: clean } : prev));
     setRoom((prev) => {
       if (!prev) return prev;
       const field = isHost ? 'host_nickname' : 'guest_nickname';
@@ -961,30 +1237,43 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       } catch (_) {}
     }
 
-    if (isSupabaseConfigured && pairCode) {
-      const field = (roleRef.current || role) === 'host' ? 'host_nickname' : 'guest_nickname';
-      const { error } = await supabase
-        .from('couple_rooms')
-        .update({ [field]: clean })
-        .eq('code', pairCode);
-      if (error) console.warn('更新昵称持久化失败:', error.message);
+    if (!isSupabaseConfigured) {
+      if (accountRef.current) {
+        const nextAcc = { ...accountRef.current, nickname: clean };
+        localStorage.setItem(STORAGE_KEY_MOCK_ACCOUNT, JSON.stringify(nextAcc));
+      }
+      if (roomRef.current) {
+        const field = isHost ? 'host_nickname' : 'guest_nickname';
+        const nextRoom = { ...roomRef.current, [field]: clean };
+        localStorage.setItem(STORAGE_KEY_MOCK_ROOM, JSON.stringify(nextRoom));
+      }
+      return;
+    }
+
+    const { data, error } = await supabase.rpc('update_my_nickname', {
+      p_nickname: clean,
+    });
+    if (error || (data && !(data as SessionRpcResult).ok)) {
+      console.warn('更新昵称持久化失败:', error?.message || (data as SessionRpcResult)?.error);
     }
   };
 
   const refreshRoom = async () => {
-    if (pairCode) {
-      await fetchRoom(pairCode);
-    }
+    await refreshSessionRoom();
   };
 
   return (
     <PairAuthContext.Provider
       value={{
+        account,
+        isAuthenticated,
+        isPartnerAccountBound,
+        activeMatchCode,
+        serverClockOffsetMs,
         pairCode,
         userId,
         role,
         nickname,
-        pin,
         room,
         isHost,
         isPaired,
@@ -993,11 +1282,16 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         partnerNickname,
         connectionStatus,
         reconnectTick,
-        createRoom,
-        joinRoom,
+        signUpWithAccount,
+        signInWithAccount,
+        signOutAccount,
+        generateMatchCode,
+        joinByMatchCode,
+        claimLegacyRoom,
         unbind,
         updateNickname,
         refreshRoom,
+        refreshSessionRoom,
         reconnectNow,
         sendBroadcast,
         onBroadcast,

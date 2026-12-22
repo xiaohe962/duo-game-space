@@ -42,6 +42,16 @@ export const effectiveSupabaseUrl =
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,24}$/;
+
+export function normalizeUsername(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+export function usernameToAuthEmail(username: string): string {
+  return `${normalizeUsername(username)}@duospace.app`;
+}
+
 export function isValidUuid(str: string | null | undefined): boolean {
   if (!str) return false;
   return UUID_REGEX.test(str);
@@ -164,7 +174,9 @@ export const supabase: SupabaseClient = createClient(
   supabaseAnonKey || 'placeholder-anon-key',
   {
     auth: {
-      persistSession: false,
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: false,
     },
     ...(customFetch ? { global: { fetch: customFetch } } : {}),
     realtime: {

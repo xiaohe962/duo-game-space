@@ -5,16 +5,31 @@
 export type RoomStatus = 'waiting' | 'paired' | 'closed';
 export type PlayerRole = 'host' | 'guest';
 
+export interface UserProfile {
+  id: string;
+  username: string;
+  nickname: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ActiveMatchCode {
+  code: string;
+  expires_at: string;
+}
+
 export interface CoupleRoom {
   id: string;
-  code: string; // 4位房间码
+  code: string; // 内部 4 位房间标识
   status: RoomStatus;
   host_user_id: string;
   host_nickname: string;
-  host_pin?: string; // 角色 A 跨设备凭据
+  host_account_id?: string | null;
+  host_pin?: string; // 仅旧房间一次性认领兼容字段
   guest_user_id: string | null;
   guest_nickname: string | null;
-  guest_pin?: string; // 角色 B 跨设备凭据
+  guest_account_id?: string | null;
+  guest_pin?: string; // 仅旧房间一次性认领兼容字段
   host_last_active: string;
   guest_last_active: string | null;
   created_at: string;

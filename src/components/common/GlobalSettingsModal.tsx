@@ -13,6 +13,8 @@ import {
   Settings,
   RefreshCw,
   Loader2,
+  User,
+  LogOut,
 } from 'lucide-react';
 import {
   getAIConfig,
@@ -31,7 +33,7 @@ interface Props {
 }
 
 export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: Props) {
-  const { pairCode, nickname, partnerNickname, isPaired, sendBroadcast } = usePairAuth();
+  const { account, pairCode, nickname, partnerNickname, sendBroadcast, updateNickname, signOutAccount } = usePairAuth();
 
   const [provider, setProvider] = useState<AIProvider>('openai');
   const [apiKey, setApiKey] = useState('');
@@ -40,6 +42,9 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
   const [updatedBy, setUpdatedBy] = useState<string | undefined>(undefined);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [loadingRemote, setLoadingRemote] = useState(false);
+  const [editNick, setEditNick] = useState(nickname);
+  const [nickSaved, setNickSaved] = useState(false);
+  const [savingNick, setSavingNick] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -59,6 +64,8 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
         setUpdatedBy(undefined);
       }
       setSavedSuccess(false);
+      setEditNick(nickname);
+      setNickSaved(false);
 
       // 2. 若已配对，主动从云端拉取一次最新共享配置
       if (pairCode) {
@@ -78,7 +85,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
           });
       }
     }
-  }, [isOpen, pairCode]);
+  }, [isOpen, pairCode, nickname]);
 
   if (!isOpen) return null;
 
@@ -119,6 +126,19 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
     }, 600);
   };
 
+  const handleSaveNickname = async () => {
+    const clean = editNick.trim();
+    if (!clean) return;
+    setSavingNick(true);
+    try {
+      await updateNickname(clean);
+      setNickSaved(true);
+      setTimeout(() => setNickSaved(false), 1800);
+    } finally {
+      setSavingNick(false);
+    }
+  };
+
   const handleClear = async () => {
     if (window.confirm('确定要清除本房间共享的 API Key 吗？清除后双方均需重新配置。')) {
       await clearRoomAIConfig(pairCode || undefined, sendBroadcast);
@@ -141,7 +161,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
             <div>
               <h3 className="text-sm font-bold text-[#2C3345]">全局设置与房间共享 AI</h3>
               <p className="text-[11px] text-[#64708F]">
-                {pairCode ? `房间号: ${pairCode} · 支持双端实时共享` : '配置大模型 API Key 算力'}
+                {account ? `账号: @${account.username} · 跨设备自动同步` : (pairCode ? '双端实时共享设置' : '配置大模型 API Key 算力')}
               </p>
             </div>
           </div>
@@ -155,7 +175,50 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
         </div>
 
         {/* 内容表单 */}
-        <form onSubmit={handleSave} className="p-5 space-y-4">
+        <div className="max-h-[78vh] overflow-y-auto">
+          <div className="px-5 pt-4 pb-3 border-b border-[#BDC6E3]/50 bg-[#F7FAFE] space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#2C3345]">
+                <User className="w-3.5 h-3.5 text-[#545E79]" />
+                <span>当前账号</span>
+                {account?.username && (
+                  <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded-md bg-[#EEF3FD] text-[#545E79] border border-[#BDC6E3]/70">
+                    @{account.username}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  onClose();
+                  await signOutAccount();
+                }}
+                className="text-[11px] text-rose-600 hover:text-rose-700 font-medium flex items-center gap-1"
+              >
+                <LogOut className="w-3 h-3" />
+                退出本机
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={editNick}
+                onChange={(e) => setEditNick(e.target.value)}
+                maxLength={24}
+                placeholder="修改显示昵称"
+                className="flex-1 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-xs bg-white text-[#2C3345] focus:outline-none focus:ring-1 focus:ring-[#545E79]"
+              />
+              <button
+                type="button"
+                onClick={handleSaveNickname}
+                disabled={savingNick || !editNick.trim() || editNick.trim() === nickname}
+                className="px-3 py-1.5 rounded-lg bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-[11px] font-semibold transition-colors shrink-0"
+              >
+                {nickSaved ? '已保存' : savingNick ? '保存中' : '改昵称'}
+              </button>
+            </div>
+          </div>
+          <form onSubmit={handleSave} className="p-5 space-y-4">
           {/* 房间双端共享状态横幅 */}
           {pairCode ? (
             <div className="bg-[#EEF3FD] border border-[#BDC6E3] rounded-xl p-3 text-xs space-y-1">
@@ -318,7 +381,8 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
               </button>
             </div>
           </div>
-        </form>
+          </form>
+        </div>
       </div>
     </div>
   );
