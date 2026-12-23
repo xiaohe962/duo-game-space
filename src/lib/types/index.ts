@@ -25,11 +25,9 @@ export interface CoupleRoom {
   host_user_id: string;
   host_nickname: string;
   host_account_id?: string | null;
-  host_pin?: string; // 仅旧房间一次性认领兼容字段
   guest_user_id: string | null;
   guest_nickname: string | null;
   guest_account_id?: string | null;
-  guest_pin?: string; // 仅旧房间一次性认领兼容字段
   host_last_active: string;
   guest_last_active: string | null;
   created_at: string;

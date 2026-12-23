@@ -4,7 +4,6 @@ import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { usePairAuth } from '@/context/PairAuthContext';
-import { PlayerRole } from '@/lib/types';
 import {
   Gamepad2,
   ArrowRight,
@@ -20,11 +19,8 @@ import {
   LogOut,
   Link2,
   Unlink,
-  ChevronDown,
-  ChevronUp,
   Eye,
   EyeOff,
-  History,
 } from 'lucide-react';
 
 function formatCountdown(seconds: number): string {
@@ -41,6 +37,7 @@ export default function HomePage() {
     isAuthenticated,
     isPaired,
     isLoading,
+    sessionError,
     pairCode,
     room,
     nickname,
@@ -52,7 +49,7 @@ export default function HomePage() {
     leaveRoom,
     generateMatchCode,
     joinByMatchCode,
-    claimLegacyRoom,
+    refreshSessionRoom,
   } = usePairAuth();
 
   const [authTab, setAuthTab] = useState<'login' | 'register'>('login');
@@ -66,11 +63,6 @@ export default function HomePage() {
   const [inputMatchCode, setInputMatchCode] = useState('');
   const [copiedMatch, setCopiedMatch] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
-
-  const [showLegacy, setShowLegacy] = useState(false);
-  const [legacyCode, setLegacyCode] = useState('');
-  const [legacyPin, setLegacyPin] = useState('');
-  const [legacyRole, setLegacyRole] = useState<PlayerRole>('guest');
 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -97,6 +89,21 @@ export default function HomePage() {
   }, [activeMatchCode, nowMs, serverClockOffsetMs]);
 
   const hasActiveMatch = Boolean(activeMatchCode && remainingSec > 0);
+
+  // 仅在等待对方输入 2 分钟匹配码期间轻量对账（防止切回原房间时 RLS 拦截 Realtime 事件导致延迟跳转）
+  useEffect(() => {
+    if (!isAuthenticated || isPaired || !hasActiveMatch) return;
+    const timer = setInterval(() => {
+      void refreshSessionRoom();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [isAuthenticated, isPaired, hasActiveMatch, refreshSessionRoom]);
+
+  const displayNickname =
+    account?.nickname ||
+    (nickname && nickname !== '玩家' ? nickname : '') ||
+    account?.username ||
+    '未命名玩家';
 
   if (isLoading || (isAuthenticated && isPaired)) {
     return (
@@ -186,21 +193,6 @@ export default function HomePage() {
     }
   };
 
-  const handleClaimLegacy = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setNotice(null);
-    setSubmitting(true);
-    try {
-      await claimLegacyRoom(legacyCode, legacyPin, legacyRole);
-      router.push('/lobby');
-    } catch (err: any) {
-      setError(err?.message || '认领旧房间失败，请核对房间号与原 PIN');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   const handleLeaveRoom = async () => {
     setError(null);
     setNotice(null);
@@ -251,6 +243,21 @@ export default function HomePage() {
                 {submitting ? '正在退出房间...' : '立即退出当前房间'}
               </button>
             )}
+          </div>
+        )}
+        {isAuthenticated && sessionError && (
+          <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 leading-relaxed space-y-2">
+            <div>{sessionError}</div>
+            <button
+              type="button"
+              onClick={() => {
+                void refreshSessionRoom();
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold"
+            >
+              <RefreshCw className="w-3 h-3" />
+              重试同步会话
+            </button>
           </div>
         )}
         {notice && (
@@ -419,8 +426,10 @@ export default function HomePage() {
           <div className="space-y-5">
             <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-[#EEF3FD] border border-[#BDC6E3]/70">
               <div className="min-w-0">
-                <p className="text-xs font-bold text-[#2C3345] truncate">{nickname}</p>
-                <p className="text-[11px] font-mono text-[#64708F] truncate">@{account?.username || 'account'}</p>
+                <p className="text-xs font-bold text-[#2C3345] truncate">{displayNickname}</p>
+                {account?.username && (
+                  <p className="text-[11px] font-mono text-[#64708F] truncate">@{account.username}</p>
+                )}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 {pairCode && (
@@ -577,79 +586,6 @@ export default function HomePage() {
               </form>
             )}
 
-            <div className="pt-3 border-t border-[#CAD4EE]/60">
-              <button
-                type="button"
-                onClick={() => setShowLegacy((v) => !v)}
-                className="w-full flex items-center justify-between text-[11px] font-medium text-[#64708F] hover:text-[#2C3345] py-1"
-              >
-                <span className="flex items-center gap-1.5">
-                  <History className="w-3.5 h-3.5" />
-                  绑定已有旧房间（保留历史聊天与资产）
-                </span>
-                {showLegacy ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-              </button>
-
-              {showLegacy && (
-                <form onSubmit={handleClaimLegacy} className="mt-3 space-y-3 p-3.5 rounded-xl bg-[#F7FAFE] border border-[#BDC6E3]/80">
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="block text-[10px] font-medium text-[#2C3345] mb-1">原 4 位房间码</label>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        maxLength={4}
-                        placeholder="0000"
-                        value={legacyCode}
-                        onChange={(e) => setLegacyCode(e.target.value.replace(/\D/g, ''))}
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-[#BDC6E3] text-xs font-mono bg-white text-[#2C3345]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-medium text-[#2C3345] mb-1">原 PIN 密钥</label>
-                      <input
-                        type="text"
-                        placeholder="原 PIN"
-                        value={legacyPin}
-                        onChange={(e) => setLegacyPin(e.target.value)}
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-[#BDC6E3] text-xs font-mono bg-white text-[#2C3345]"
-                      />
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setLegacyRole('guest')}
-                      className={`py-1.5 rounded-lg border text-[11px] font-medium ${
-                        legacyRole === 'guest'
-                          ? 'border-[#545E79] bg-[#EEF3FD] text-[#2C3345] font-bold'
-                          : 'border-[#BDC6E3] bg-white text-[#64708F]'
-                      }`}
-                    >
-                      原队员（角色 B）
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setLegacyRole('host')}
-                      className={`py-1.5 rounded-lg border text-[11px] font-medium ${
-                        legacyRole === 'host'
-                          ? 'border-[#545E79] bg-[#EEF3FD] text-[#2C3345] font-bold'
-                          : 'border-[#BDC6E3] bg-white text-[#64708F]'
-                      }`}
-                    >
-                      原房主（角色 A）
-                    </button>
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={submitting || legacyCode.length !== 4 || !legacyPin.trim()}
-                    className="w-full py-2 rounded-lg bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-[11px] font-semibold"
-                  >
-                    {submitting ? '正在校验认领...' : '一次性绑定到当前账号'}
-                  </button>
-                </form>
-              )}
-            </div>
           </div>
         )}
       </div>
