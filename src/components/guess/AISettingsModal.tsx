@@ -14,7 +14,13 @@ import {
   getAIConfig,
   saveAIConfig,
   clearAIConfig,
+  listGeminiModels,
+  sanitizeApiKey,
+  normalizeGeminiModel,
+  DEFAULT_OPENAI_BASE_URL,
+  DEFAULT_OPENAI_MODEL,
   AIProvider,
+  GeminiModelInfo,
 } from '@/lib/ai/guessAI';
 
 interface Props {
@@ -29,6 +35,9 @@ export default function AISettingsModal({ isOpen, onClose, onConfigSaved }: Prop
   const [baseUrl, setBaseUrl] = useState('');
   const [model, setModel] = useState('');
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [geminiModels, setGeminiModels] = useState<GeminiModelInfo[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -45,6 +54,9 @@ export default function AISettingsModal({ isOpen, onClose, onConfigSaved }: Prop
         setModel('deepseek-chat');
       }
       setSavedSuccess(false);
+      setGeminiModels([]);
+      setModelsError(null);
+      setLoadingModels(false);
     }
   }, [isOpen]);
 
@@ -52,27 +64,64 @@ export default function AISettingsModal({ isOpen, onClose, onConfigSaved }: Prop
 
   const handleProviderChange = (p: AIProvider) => {
     setProvider(p);
+    setGeminiModels([]);
+    setModelsError(null);
     if (p === 'openai') {
-      if (!baseUrl || baseUrl.includes('google')) setBaseUrl('https://api.deepseek.com');
-      if (!model || model.includes('gemini')) setModel('deepseek-chat');
+      if (!baseUrl || baseUrl.includes('google')) setBaseUrl(DEFAULT_OPENAI_BASE_URL);
+      if (!model || model.includes('gemini')) setModel(DEFAULT_OPENAI_MODEL);
     } else if (p === 'gemini') {
       setBaseUrl('');
-      setModel('gemini-2.5-flash');
+      setModel('');
+    }
+  };
+
+  const handleFetchGeminiModels = async () => {
+    const cleanKey = sanitizeApiKey(apiKey);
+    if (!cleanKey) {
+      setModelsError('请先填入 Gemini API Key');
+      return;
+    }
+    setLoadingModels(true);
+    setModelsError(null);
+    try {
+      const list = await listGeminiModels({
+        apiKey: cleanKey,
+        baseUrl: baseUrl.trim() || undefined,
+      });
+      setGeminiModels(list);
+      if (list.length === 0) {
+        setModelsError('未找到可用的文本生成模型');
+        return;
+      }
+      const curNorm = normalizeGeminiModel(model);
+      if (curNorm && !list.some((m) => m.id === curNorm)) {
+        setModel(list[0].id);
+      }
+    } catch (err: any) {
+      setGeminiModels([]);
+      setModelsError(err?.message || '获取模型列表失败');
+    } finally {
+      setLoadingModels(false);
     }
   };
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!apiKey.trim()) {
+    const cleanKey = sanitizeApiKey(apiKey);
+    if (!cleanKey) {
       alert('请输入有效的 API Key');
       return;
     }
+    const cleanModel =
+      provider === 'gemini'
+        ? normalizeGeminiModel(model) || undefined
+        : model.trim() || undefined;
 
     saveAIConfig({
       provider,
-      apiKey: apiKey.trim(),
+      apiKey: cleanKey,
       baseUrl: baseUrl.trim() || undefined,
-      model: model.trim() || undefined,
+      model: cleanModel,
     });
 
     setSavedSuccess(true);
@@ -199,16 +248,45 @@ export default function AISettingsModal({ isOpen, onClose, onConfigSaved }: Prop
               />
             </div>
             <div>
-              <label className="block text-[11px] font-medium text-[#64708F] mb-1">
-                模型名称 (可选)
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="text-[11px] font-medium text-[#64708F]">
+                  模型名称 (可选)
+                </label>
+                {provider === 'gemini' && (
+                  <button
+                    type="button"
+                    onClick={handleFetchGeminiModels}
+                    disabled={loadingModels}
+                    className="text-[11px] text-[#545E79] hover:underline disabled:opacity-50"
+                  >
+                    {loadingModels ? '获取中...' : '获取可用模型'}
+                  </button>
+                )}
+              </div>
               <input
                 type="text"
-                placeholder={provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'}
+                placeholder={provider === 'openai' ? DEFAULT_OPENAI_MODEL : '留空自动匹配可用模型'}
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
                 className="w-full px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-xs focus:outline-none focus:ring-1 focus:ring-[#545E79] bg-[#F7FAFE] font-mono text-[#2C3345]"
               />
+              {provider === 'gemini' && geminiModels.length > 0 && (
+                <select
+                  value={geminiModels.some((m) => m.id === normalizeGeminiModel(model)) ? normalizeGeminiModel(model) : ''}
+                  onChange={(e) => setModel(e.target.value)}
+                  className="mt-1.5 w-full px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-xs bg-white text-[#2C3345] font-mono focus:outline-none focus:ring-1 focus:ring-[#545E79]"
+                >
+                  <option value="">自动匹配（推荐）</option>
+                  {geminiModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {provider === 'gemini' && modelsError && (
+                <p className="mt-1 text-[11px] text-rose-600 break-words">{modelsError}</p>
+              )}
             </div>
           </div>
 

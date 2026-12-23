@@ -259,7 +259,6 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
                       ? 'scale-125 ring-2 ring-slate-900 shadow-sm border-white'
                       : 'border-slate-200 hover:scale-110'
                   }`}
-                  title={c}
                 />
               ))}
 
@@ -269,7 +268,7 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
                   type="button"
                   onClick={() => setShowCustomPicker(!showCustomPicker)}
                   style={{ backgroundColor: customColor }}
-                  title="第12格：自定义HSV色彩"
+                  title="自选色"
                   className={`relative w-5 h-5 rounded-md border transition-transform flex items-center justify-center ${
                     color === customColor && !isEraser
                       ? 'scale-125 ring-2 ring-blue-500 shadow-sm border-white'
@@ -307,7 +306,6 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
                 type="button"
                 onClick={handleUndo}
                 className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs flex items-center gap-1 transition-all active:scale-95"
-                title="撤销上一笔"
               >
                 <RotateCcw className="w-3 h-3" />
                 <span>撤销</span>
@@ -316,7 +314,6 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
                 type="button"
                 onClick={handleClear}
                 className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-red-50 hover:text-red-600 text-slate-600 text-xs flex items-center gap-1 transition-all"
-                title="清空画板"
               >
                 <Trash2 className="w-3 h-3" />
                 <span>清空</span>
@@ -328,7 +325,6 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
               {/* 实时预览圆点 */}
               <div
                 className="w-5 h-5 rounded-md bg-white border border-slate-200 flex items-center justify-center shrink-0"
-                title={`当前笔刷大小: ${size}px`}
               >
                 <div
                   style={{
@@ -350,7 +346,6 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
                   value={size}
                   onChange={(e) => setSize(Number(e.target.value))}
                   className="w-14 sm:w-20 accent-[#545E79] h-1.5 bg-[#EEF3FD] rounded-lg cursor-pointer"
-                  title={`调整笔刷粗细: ${size}px`}
                 />
                 <span className="text-[10px] font-mono font-bold text-slate-700 w-6 text-right">
                   {size}px

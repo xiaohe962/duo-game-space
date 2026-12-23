@@ -930,7 +930,7 @@ export default function GuessPage() {
     return (
       <div className="min-h-[70vh] flex flex-col items-center justify-center space-y-3">
         <div className="w-8 h-8 rounded-full border-2 border-[#545E79] border-t-transparent animate-spin" />
-        <p className="text-xs text-[#64708F] font-mono">加载对局中...</p>
+        <p className="text-xs text-[#64708F] font-mono">加载中...</p>
       </div>
     );
   }
@@ -960,7 +960,6 @@ export default function GuessPage() {
             type="button"
             onClick={() => setShowAISettings(true)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#BDC6E3] hover:border-[#545E79] bg-[#EEF3FD] hover:bg-white text-[#545E79] text-xs font-semibold transition-all active:scale-95 shadow-2xs"
-            title="配置 Gemini 或 DeepSeek API Key"
           >
             <Settings className="w-3.5 h-3.5" />
             <span>AI: {aiModelName}</span>
@@ -972,7 +971,6 @@ export default function GuessPage() {
               type="button"
               onClick={handleSurrender}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-rose-200 hover:border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold transition-all active:scale-95 shadow-2xs"
-              title="放弃本局并揭晓秘密词语"
             >
               <Flag className="w-3.5 h-3.5" />
               <span>放弃本局</span>
@@ -1054,7 +1052,6 @@ export default function GuessPage() {
                   onClick={handleGenerateAIWords}
                   disabled={aiWordsLoading}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-xs font-medium transition-all shadow-2xs active:scale-95"
-                  title="使用 AI 实时生成 4 个富有创意的新词条"
                 >
                   {aiWordsLoading ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1069,7 +1066,7 @@ export default function GuessPage() {
               <div className="pt-4 border-t border-[#CAD4EE]/40 flex flex-col sm:flex-row gap-2.5">
                 <input
                   type="text"
-                  placeholder="或者输入自定义词语..."
+                  placeholder="自定义词语..."
                   value={customWord}
                   onChange={(e) => setCustomWord(e.target.value)}
                   className="flex-1 min-w-0 px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345]"
@@ -1150,7 +1147,7 @@ export default function GuessPage() {
                 {/* 问答列表 */}
                 {questions.length === 0 ? (
                   <div className="py-16 text-center text-[#64708F] text-xs">
-                    暂无提问，在下方提交问题开始二分推理
+                    暂无提问
                   </div>
                 ) : (
                   <div className="space-y-2.5 max-h-[360px] overflow-y-auto pr-1 no-scrollbar">
@@ -1258,7 +1255,7 @@ export default function GuessPage() {
                                 onClick={() => handleFactCheck(q)}
                                 disabled={fc?.loading}
                                 className="px-2.5 py-1 rounded-lg border border-[#BDC6E3] hover:border-[#545E79] bg-white text-[#545E79] text-[11px] font-medium flex items-center gap-1 transition-all active:scale-95"
-                                title="核查秘密词语关于该问题的事实依据"
+                                title="核查事实"
                               >
                                 {fc?.loading ? (
                                   <Loader2 className="w-3 h-3 animate-spin text-[#545E79]" />
@@ -1364,7 +1361,7 @@ export default function GuessPage() {
                     {aiRecommendations && aiRecommendations.length > 0 && (
                       <div className="space-y-1.5 pt-1 border-t border-[#CAD4EE]/40 animate-fade-in">
                         <span className="text-[10px] text-[#64708F] block font-mono">
-                          点击推荐问题可直接填入提问框：
+                          推荐问题：
                         </span>
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
                           {aiRecommendations.map((rec, i) => (
@@ -1433,7 +1430,7 @@ export default function GuessPage() {
                     <input
                       type="text"
                       disabled={submitting}
-                      placeholder="向 TA 提问（是非问答）..."
+                      placeholder="输入是非问题..."
                       value={questionInput}
                       onChange={(e) => setQuestionInput(e.target.value)}
                       className="flex-1 min-w-0 px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345] disabled:bg-slate-100"
@@ -1477,7 +1474,7 @@ export default function GuessPage() {
                 <form onSubmit={handleMakeGuess} className="space-y-3">
                   <input
                     type="text"
-                    placeholder="输入猜想词语..."
+                    placeholder="输入猜词..."
                     value={guessInput}
                     onChange={(e) => setGuessInput(e.target.value)}
                     className="w-full min-w-0 px-3 py-2 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm font-bold text-center bg-[#F7FAFE] text-[#2C3345]"
@@ -1495,7 +1492,6 @@ export default function GuessPage() {
                     type="button"
                     onClick={handleSurrender}
                     className="w-full py-2 rounded-xl border border-rose-200 hover:border-rose-300 text-rose-600 hover:bg-rose-50 text-xs font-semibold flex items-center justify-center gap-1 transition-all active:scale-95"
-                    title="放弃本局并揭晓秘密词语"
                   >
                     <Flag className="w-3.5 h-3.5" />
                     <span>放弃本局</span>
@@ -1504,7 +1500,7 @@ export default function GuessPage() {
               ) : (
                 <div className="p-3.5 rounded-xl bg-[#F7FAFE] border border-[#BDC6E3]/60 text-xs text-[#545E79] leading-relaxed">
                   <div className="font-semibold text-[#2C3345] mb-1">秘密词语：{session.secret_word}</div>
-                  <div className="text-[11px] text-[#64708F]">等待 {partnerNickname} 竞猜中</div>
+                  <div className="text-[11px] text-[#64708F]">{partnerNickname} 竞猜中...</div>
                 </div>
               )}
 

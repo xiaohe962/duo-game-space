@@ -48,6 +48,52 @@ export interface AIFactCheckResult {
 }
 
 const STORAGE_KEY = 'duo_guess_ai_config';
+export const DEFAULT_OPENAI_BASE_URL = 'https://api.deepseek.com';
+export const DEFAULT_OPENAI_MODEL = 'deepseek-chat';
+
+export function sanitizeApiKey(raw?: string): string {
+  if (!raw) return '';
+  return raw.replace(/[\s\u200B-\u200D\uFEFF]/g, '').replace(/^['"]+|['"]+$/g, '');
+}
+
+export function normalizeGeminiModel(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'auto') return '';
+  return trimmed.replace(/^models\//i, '').replace(/:generateContent$/i, '').trim();
+}
+
+export function normalizeGeminiBaseUrl(raw?: string): { origin: string; apiVersion: 'v1beta' | 'v1' } {
+  let base = (raw || '').trim().replace(/\/+$/, '');
+  if (!base) {
+    return { origin: 'https://generativelanguage.googleapis.com', apiVersion: 'v1beta' };
+  }
+  base = base.replace(/\/models$/i, '').replace(/\/openai$/i, '').replace(/\/models$/i, '');
+  if (/\/v1beta$/i.test(base)) {
+    return { origin: base.replace(/\/v1beta$/i, ''), apiVersion: 'v1beta' };
+  }
+  if (/\/v1$/i.test(base)) {
+    return { origin: base.replace(/\/v1$/i, ''), apiVersion: 'v1' };
+  }
+  return { origin: base, apiVersion: 'v1beta' };
+}
+
+function normalizeLoadedConfig(parsed: Partial<AIConfig>): AIConfig | null {
+  const key = sanitizeApiKey(parsed.apiKey);
+  if (!key) return null;
+  const provider: AIProvider =
+    parsed.provider || (key.startsWith('sk-') ? 'openai' : 'gemini');
+  const model =
+    provider === 'openai'
+      ? parsed.model?.trim() || DEFAULT_OPENAI_MODEL
+      : normalizeGeminiModel(parsed.model);
+  return {
+    provider,
+    apiKey: key,
+    baseUrl: parsed.baseUrl?.trim() || undefined,
+    model,
+    updatedBy: parsed.updatedBy,
+  };
+}
 
 /**
  * 获取当前房间或个人的 AI 配置
@@ -64,19 +110,8 @@ export function getAIConfig(pairCode?: string): AIConfig {
         const roomStored = localStorage.getItem(`duo_room_ai_config_${effectiveCode}`);
         if (roomStored) {
           const parsed = JSON.parse(roomStored) as Partial<AIConfig>;
-          if (parsed.apiKey && parsed.apiKey.trim()) {
-            const provider: AIProvider =
-              parsed.provider || (parsed.apiKey.startsWith('sk-') ? 'openai' : 'gemini');
-            return {
-              provider,
-              apiKey: parsed.apiKey.trim(),
-              baseUrl: parsed.baseUrl?.trim(),
-              model:
-                parsed.model?.trim() ||
-                (provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'),
-              updatedBy: parsed.updatedBy,
-            };
-          }
+          const norm = normalizeLoadedConfig(parsed);
+          if (norm) return norm;
         }
       } catch (_) {}
     }
@@ -86,25 +121,15 @@ export function getAIConfig(pairCode?: string): AIConfig {
       const stored = localStorage.getItem(STORAGE_KEY);
       if (stored) {
         const parsed = JSON.parse(stored) as Partial<AIConfig>;
-        if (parsed.apiKey && parsed.apiKey.trim()) {
-          const provider: AIProvider =
-            parsed.provider || (parsed.apiKey.startsWith('sk-') ? 'openai' : 'gemini');
-          return {
-            provider,
-            apiKey: parsed.apiKey.trim(),
-            baseUrl: parsed.baseUrl?.trim(),
-            model:
-              parsed.model?.trim() ||
-              (provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'),
-          };
-        }
+        const norm = normalizeLoadedConfig(parsed);
+        if (norm) return { ...norm, updatedBy: undefined };
       }
     } catch (_) {}
   }
 
   // 3. 回退环境变量
-  const geminiEnv = process.env.NEXT_PUBLIC_GEMINI_API_KEY?.trim();
-  const openaiEnv = (process.env.NEXT_PUBLIC_OPENAI_API_KEY || process.env.NEXT_PUBLIC_DEEPSEEK_API_KEY)?.trim();
+  const geminiEnv = sanitizeApiKey(process.env.NEXT_PUBLIC_GEMINI_API_KEY);
+  const openaiEnv = sanitizeApiKey(process.env.NEXT_PUBLIC_OPENAI_API_KEY || process.env.NEXT_PUBLIC_DEEPSEEK_API_KEY);
 
   if (openaiEnv) {
     const baseUrl = process.env.NEXT_PUBLIC_OPENAI_BASE_URL?.trim() || 'https://api.deepseek.com';
@@ -122,7 +147,7 @@ export function getAIConfig(pairCode?: string): AIConfig {
       provider: 'gemini',
       apiKey: geminiEnv,
       baseUrl: process.env.NEXT_PUBLIC_GEMINI_BASE_URL?.trim(),
-      model: process.env.NEXT_PUBLIC_GEMINI_MODEL?.trim() || 'gemini-2.5-flash',
+      model: normalizeGeminiModel(process.env.NEXT_PUBLIC_GEMINI_MODEL),
     };
   }
 
@@ -145,11 +170,12 @@ export function saveAIConfig(config: {
   if (typeof window === 'undefined') return;
   const cleaned: AIConfig = {
     provider: config.provider,
-    apiKey: config.apiKey.trim(),
+    apiKey: sanitizeApiKey(config.apiKey),
     baseUrl: config.baseUrl?.trim() || undefined,
-    model: config.model?.trim() || (config.provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'),
+    model: config.provider === 'openai' ? (config.model?.trim() || DEFAULT_OPENAI_MODEL) : normalizeGeminiModel(config.model),
   };
   localStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned));
+  clearGeminiModelCaches();
 }
 
 /**
@@ -174,9 +200,9 @@ export async function saveRoomSharedAIConfig(params: {
 
   const cleaned: AIConfig = {
     provider: config.provider,
-    apiKey: config.apiKey.trim(),
+    apiKey: sanitizeApiKey(config.apiKey),
     baseUrl: config.baseUrl?.trim() || undefined,
-    model: config.model?.trim() || (config.provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'),
+    model: config.provider === 'openai' ? (config.model?.trim() || DEFAULT_OPENAI_MODEL) : normalizeGeminiModel(config.model),
     updatedBy: authorNickname || '房内玩家',
   };
 
@@ -186,6 +212,7 @@ export async function saveRoomSharedAIConfig(params: {
     // 同时更新个人默认配置
     localStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned));
   }
+  clearGeminiModelCaches();
 
   // 远端持久化与实时广播（复用全局单频道，不再额外创建 room_* 连接）
   if (isSupabaseConfigured) {
@@ -233,18 +260,8 @@ export async function pullRemoteRoomAIConfig(pairCode: string): Promise<AIConfig
 
     if (data?.status_text) {
       const parsed = JSON.parse(data.status_text);
-      if (parsed.apiKey && parsed.apiKey.trim()) {
-        const provider: AIProvider =
-          parsed.provider || (parsed.apiKey.startsWith('sk-') ? 'openai' : 'gemini');
-        const cfg: AIConfig = {
-          provider,
-          apiKey: parsed.apiKey.trim(),
-          baseUrl: parsed.baseUrl?.trim(),
-          model:
-            parsed.model?.trim() ||
-            (provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'),
-          updatedBy: parsed.updatedBy,
-        };
+      const cfg = normalizeLoadedConfig(parsed);
+      if (cfg) {
         if (typeof window !== 'undefined') {
           localStorage.setItem(`duo_room_ai_config_${pairCode}`, JSON.stringify(cfg));
         }
@@ -265,6 +282,7 @@ export async function clearRoomAIConfig(
   broadcastFn?: (event: string, payload?: any) => void
 ): Promise<void> {
   if (typeof window !== 'undefined') {
+    clearGeminiModelCaches();
     localStorage.removeItem(STORAGE_KEY);
     if (pairCode) {
       localStorage.removeItem(`duo_room_ai_config_${pairCode}`);
@@ -318,15 +336,185 @@ export function getAIModelDisplayName(pairCode?: string): string {
 
 function cleanJsonOutput(raw: string): string {
   let cleaned = raw.trim();
-  if (cleaned.startsWith('```json')) {
-    cleaned = cleaned.slice(7);
-  } else if (cleaned.startsWith('```')) {
-    cleaned = cleaned.slice(3);
+  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    cleaned = fenceMatch[1].trim();
+  } else {
+    if (cleaned.startsWith('```json')) cleaned = cleaned.slice(7);
+    else if (cleaned.startsWith('```')) cleaned = cleaned.slice(3);
+    if (cleaned.endsWith('```')) cleaned = cleaned.slice(0, -3);
+    cleaned = cleaned.trim();
   }
-  if (cleaned.endsWith('```')) {
-    cleaned = cleaned.slice(0, -3);
+  try {
+    JSON.parse(cleaned);
+    return cleaned;
+  } catch {
+    const a = cleaned.indexOf('{');
+    const b = cleaned.lastIndexOf('}');
+    if (a !== -1 && b > a) return cleaned.slice(a, b + 1).trim();
+    return cleaned;
   }
-  return cleaned.trim();
+}
+
+export interface GeminiModelInfo {
+  id: string;
+  displayName: string;
+}
+
+const EXCLUDED_GEMINI_MODEL_RE =
+  /(embedding|embed|aqa|imagen|veo|lyria|tts|audio|whisper|speech|realtime|live|native-audio|robotics|computer-use|deep-research|learnlm|nano-banana|-image|image-gen|image-preview|tuning)/i;
+
+const resolvedGeminiModelCache = new Map<string, string>();
+const fallbackGeminiModelCache = new Map<string, string>();
+const discoveredGeminiModelsCache = new Map<string, string[]>();
+
+export function clearGeminiModelCaches(): void {
+  resolvedGeminiModelCache.clear();
+  fallbackGeminiModelCache.clear();
+  discoveredGeminiModelsCache.clear();
+}
+
+function getGeminiCacheKey(origin: string, apiVersion: string, apiKey: string): string {
+  let hash = 0;
+  for (let i = 0; i < apiKey.length; i++) {
+    hash = ((hash << 5) - hash + apiKey.charCodeAt(i)) | 0;
+  }
+  return `${origin}|${apiVersion}|${apiKey.length}:${hash}`;
+}
+
+function scoreGeminiModel(id: string): number {
+  const lower = id.toLowerCase();
+  let score = lower.startsWith('gemini-') ? 1000 : 0;
+  if (lower.includes('flash') && !lower.includes('flash-lite') && !lower.includes('flash-8b')) score += 300;
+  else if (lower.includes('flash-lite') || lower.includes('flash-8b')) score += 240;
+  else if (lower.includes('pro')) score += 180;
+  else score += 100;
+  const ver = lower.match(/^gemini-(\d+(?:\.\d+)?)/);
+  if (ver) score += parseFloat(ver[1]) * 10;
+  else if (lower === 'gemini-flash-latest') score += 35;
+  else if (lower === 'gemini-flash-lite-latest') score += 25;
+  if (lower.includes('exp')) score += 10;
+  else if (lower.includes('preview')) score += 30;
+  else if (lower.includes('alpha') || lower.includes('beta')) score += 15;
+  else score += 70;
+  if (lower.includes('thinking')) score -= 50;
+  if (/-\d{2}-\d{2}$/.test(lower) || /-\d{4}$/.test(lower)) score -= 5;
+  return score;
+}
+
+interface ParsedGeminiError {
+  status: number;
+  rawMessage: string;
+  errorStatus: string;
+  isModelUnavailable: boolean;
+  isResponseMimeUnsupported: boolean;
+  isConfigArgUnsupported: boolean;
+  isRegionBlocked: boolean;
+  isInvalidApiKey: boolean;
+  isQuotaExceeded: boolean;
+  isZeroQuotaModel: boolean;
+  suggestedModel: string | null;
+}
+
+function parseGeminiError(status: number, rawText: string, attemptedModel?: string): ParsedGeminiError {
+  let rawMessage = rawText.trim();
+  let errorStatus = '';
+  try {
+    const parsed = JSON.parse(rawText);
+    if (parsed?.error?.message) rawMessage = String(parsed.error.message).trim();
+    if (parsed?.error?.status) errorStatus = String(parsed.error.status).trim();
+  } catch {}
+  if (rawMessage.length > 480) rawMessage = rawMessage.slice(0, 480) + '...';
+  const lower = rawMessage.toLowerCase();
+  const isModelUnavailable =
+    status === 404 ||
+    /no longer available|not found|not supported for generatecontent|model .* not supported|invalid model|unexpected model name|deprecated|retired/i.test(rawMessage);
+  const isResponseMimeUnsupported =
+    status === 400 &&
+    /responsemimetype|response_mime_type|json mode|json output|unknown name.*response|structured output/i.test(rawMessage);
+  const isConfigArgUnsupported =
+    status === 400 &&
+    /generationconfig|generation_config|temperature|unknown name/i.test(rawMessage);
+  const isRegionBlocked = /user location is not supported|location is not supported/i.test(lower);
+  const isInvalidApiKey =
+    /api.?key.*(not valid|invalid|expired|missing|not found)|api_key_invalid/i.test(rawMessage) ||
+    errorStatus === 'API_KEY_INVALID';
+  const isQuotaExceeded = status === 429 || errorStatus === 'RESOURCE_EXHAUSTED' || /quota|rate limit/i.test(lower);
+  const isZeroQuotaModel = isQuotaExceeded && /limit:\s*0\b/i.test(rawMessage);
+  let suggestedModel: string | null = null;
+  const m = rawMessage.match(/use\s+(?:models\/)?(gemini-[a-z0-9._-]+)/i);
+  if (m && m[1]) {
+    const cand = normalizeGeminiModel(m[1]).replace(/[.,;:]+$/, '');
+    if (cand && cand !== attemptedModel) suggestedModel = cand;
+  }
+  return {
+    status, rawMessage, errorStatus, isModelUnavailable, isResponseMimeUnsupported,
+    isConfigArgUnsupported, isRegionBlocked, isInvalidApiKey, isQuotaExceeded,
+    isZeroQuotaModel, suggestedModel,
+  };
+}
+
+function formatGeminiErrorMessage(err: ParsedGeminiError, model?: string): string {
+  const detail = err.rawMessage || `HTTP ${err.status}`;
+  if (err.isRegionBlocked) {
+    return `当前网络地区不支持 Gemini API (${err.status})，请切换节点或改用 DeepSeek。详情: ${detail}`;
+  }
+  if (err.isInvalidApiKey) {
+    return `Gemini API Key 无效 (${err.status}): ${detail}`;
+  }
+  if (err.isQuotaExceeded) {
+    return `Gemini 配额或速率受限 (${err.status})${model ? ` [${model}]` : ''}: ${detail}`;
+  }
+  if (err.isModelUnavailable) {
+    return `Gemini 模型不可用 (${err.status})${model ? ` [${model}]` : ''}: ${detail}`;
+  }
+  return `Gemini 请求失败 (${err.status})${model ? ` [${model}]` : ''}: ${detail}`;
+}
+
+export async function listGeminiModels(params: { apiKey: string; baseUrl?: string }): Promise<GeminiModelInfo[]> {
+  const apiKey = sanitizeApiKey(params.apiKey);
+  if (!apiKey) throw new Error('请先填入 Gemini API Key');
+  const { origin, apiVersion } = normalizeGeminiBaseUrl(params.baseUrl);
+  const all: GeminiModelInfo[] = [];
+  const seen = new Set<string>();
+  let pageToken = '';
+  for (let page = 0; page < 5; page++) {
+    const qs = new URLSearchParams({ key: apiKey, pageSize: '100' });
+    if (pageToken) qs.set('pageToken', pageToken);
+    const res = await fetch(`${origin}/${apiVersion}/models?${qs.toString()}`);
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(formatGeminiErrorMessage(parseGeminiError(res.status, errText)));
+    }
+    const data = await res.json();
+    const items = Array.isArray(data?.models) ? data.models : [];
+    for (const item of items) {
+      const id = normalizeGeminiModel(item?.name);
+      if (!id || seen.has(id)) continue;
+      if (
+        Array.isArray(item?.supportedGenerationMethods) &&
+        !item.supportedGenerationMethods.includes('generateContent')
+      ) continue;
+      if (EXCLUDED_GEMINI_MODEL_RE.test(id)) continue;
+      seen.add(id);
+      all.push({ id, displayName: String(item?.displayName || id).trim() });
+    }
+    pageToken = typeof data?.nextPageToken === 'string' ? data.nextPageToken : '';
+    if (!pageToken) break;
+  }
+  all.sort((a, b) => scoreGeminiModel(b.id) - scoreGeminiModel(a.id) || a.id.localeCompare(b.id));
+  return all;
+}
+
+function extractGeminiText(data: any): string {
+  const parts = data?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  const nonThought = parts
+    .filter((p: any) => p && !p.thought && typeof p.text === 'string' && p.text.trim())
+    .map((p: any) => p.text as string);
+  if (nonThought.length > 0) return nonThought.join('\n').trim();
+  const fallback = parts.find((p: any) => p && typeof p.text === 'string' && p.text.trim());
+  return fallback ? String(fallback.text).trim() : '';
 }
 
 /**
@@ -377,38 +565,166 @@ async function callLLM(systemPrompt: string, userPrompt: string, temperature = 0
 
   // 2. Google Gemini REST 接口
   if (config.provider === 'gemini') {
-    const model = config.model || 'gemini-2.5-flash';
-    const baseUrl = config.baseUrl?.replace(/\/+$/, '') || 'https://generativelanguage.googleapis.com';
-    const endpoint = `${baseUrl}/v1beta/models/${model}:generateContent?key=${config.apiKey}`;
+    const apiKey = sanitizeApiKey(config.apiKey);
+    const { origin, apiVersion } = normalizeGeminiBaseUrl(config.baseUrl);
+    const configuredModel = normalizeGeminiModel(config.model);
+    const cacheKey = getGeminiCacheKey(origin, apiVersion, apiKey);
+    const promptText = `${systemPrompt}\n\n${userPrompt}`;
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const invokeGenerate = async (
+      modelId: string,
+      opts: { useJsonMime: boolean; useGenerationConfig: boolean }
+    ): Promise<{ ok: true; text: string } | { ok: false; err: ParsedGeminiError }> => {
+      const body: Record<string, any> = {
         contents: [
           {
-            parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }],
+            parts: [
+              {
+                text: opts.useJsonMime
+                  ? promptText
+                  : `${promptText}\n\n请只返回严格合法的 JSON 对象，不要附加任何解释或 Markdown 代码块。`,
+              },
+            ],
           },
         ],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature,
-        },
-      }),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      if (res.status === 400 || res.status === 403) {
-        throw new Error(`Gemini 权限或密钥无效 (${res.status})，建议使用 DeepSeek 或重新生成 Gemini Key`);
+      };
+      if (opts.useGenerationConfig) {
+        const genConfig: Record<string, any> = { temperature };
+        if (opts.useJsonMime) genConfig.responseMimeType = 'application/json';
+        body.generationConfig = genConfig;
       }
-      throw new Error(`Gemini 请求失败 (${res.status}): ${errText.slice(0, 150)}`);
+      const endpoint = `${origin}/${apiVersion}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return { ok: false, err: parseGeminiError(res.status, errText, modelId) };
+      }
+      const data = await res.json();
+      const text = extractGeminiText(data);
+      if (!text) {
+        const blockReason = data?.promptFeedback?.blockReason;
+        const finishReason = data?.candidates?.[0]?.finishReason;
+        const detail = [blockReason && `block=${blockReason}`, finishReason && `finish=${finishReason}`]
+          .filter(Boolean)
+          .join(', ');
+        throw new Error(`Gemini (${modelId}) 未返回有效文本${detail ? ` (${detail})` : ''}`);
+      }
+      return { ok: true, text: cleanJsonOutput(text) };
+    };
+
+    const invokeWithConfigFallback = async (
+      modelId: string
+    ): Promise<{ ok: true; text: string } | { ok: false; err: ParsedGeminiError }> => {
+      let res = await invokeGenerate(modelId, { useJsonMime: true, useGenerationConfig: true });
+      if (!res.ok && res.err.isResponseMimeUnsupported) {
+        res = await invokeGenerate(modelId, { useJsonMime: false, useGenerationConfig: true });
+      }
+      if (!res.ok && res.err.isConfigArgUnsupported) {
+        res = await invokeGenerate(modelId, { useJsonMime: false, useGenerationConfig: false });
+      }
+      return res;
+    };
+
+    const loadDiscoveredIds = async (): Promise<string[]> => {
+      const cached = discoveredGeminiModelsCache.get(cacheKey);
+      if (cached && cached.length > 0) return cached;
+      const models = await listGeminiModels({ apiKey, baseUrl: config.baseUrl });
+      const ids = models.map((m) => m.id);
+      if (ids.length > 0) discoveredGeminiModelsCache.set(cacheKey, ids);
+      return ids;
+    };
+
+    const tried = new Set<string>();
+    const queue: string[] = [];
+    const enqueue = (id?: string | null) => {
+      const norm = normalizeGeminiModel(id || '');
+      if (norm && !tried.has(norm) && !queue.includes(norm)) queue.push(norm);
+    };
+
+    if (configuredModel) {
+      const cachedFallback = fallbackGeminiModelCache.get(`${cacheKey}|${configuredModel}`);
+      if (cachedFallback) enqueue(cachedFallback);
+      enqueue(configuredModel);
+    } else {
+      const cachedResolved = resolvedGeminiModelCache.get(cacheKey);
+      if (cachedResolved) enqueue(cachedResolved);
+      try {
+        const ids = await loadDiscoveredIds();
+        for (const id of ids) enqueue(id);
+      } catch (err: any) {
+        if (queue.length === 0) throw err;
+      }
+      if (queue.length === 0) {
+        throw new Error('当前 Gemini API Key 下未找到支持 generateContent 的可用文本模型，请在设置中手动填写模型名称或改用 DeepSeek。');
+      }
     }
 
-    const data = await res.json();
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) throw new Error('Gemini 未返回有效数据');
-    return cleanJsonOutput(text);
+    let discoveredAttempted = !configuredModel;
+    let lastErr: ParsedGeminiError | null = null;
+    let lastModel = '';
+    const maxAttempts = 6;
+
+    while (queue.length > 0 && tried.size < maxAttempts) {
+      const candidate = queue.shift()!;
+      if (tried.has(candidate)) continue;
+      tried.add(candidate);
+      lastModel = candidate;
+
+      const outcome = await invokeWithConfigFallback(candidate);
+      if (outcome.ok) {
+        if (!configuredModel) {
+          resolvedGeminiModelCache.set(cacheKey, candidate);
+        } else if (candidate !== configuredModel) {
+          fallbackGeminiModelCache.set(`${cacheKey}|${configuredModel}`, candidate);
+        }
+        return outcome.text;
+      }
+
+      lastErr = outcome.err;
+      if (outcome.err.isRegionBlocked || outcome.err.isInvalidApiKey) {
+        throw new Error(formatGeminiErrorMessage(outcome.err, candidate));
+      }
+
+      const shouldFallback = outcome.err.isModelUnavailable || outcome.err.isZeroQuotaModel;
+      if (!shouldFallback) {
+        throw new Error(formatGeminiErrorMessage(outcome.err, candidate));
+      }
+
+      if (candidate === resolvedGeminiModelCache.get(cacheKey)) {
+        resolvedGeminiModelCache.delete(cacheKey);
+      }
+      if (configuredModel && candidate === fallbackGeminiModelCache.get(`${cacheKey}|${configuredModel}`)) {
+        fallbackGeminiModelCache.delete(`${cacheKey}|${configuredModel}`);
+      }
+
+      if (outcome.err.suggestedModel) {
+        const sNorm = normalizeGeminiModel(outcome.err.suggestedModel);
+        if (sNorm && !tried.has(sNorm)) {
+          const idx = queue.indexOf(sNorm);
+          if (idx !== -1) queue.splice(idx, 1);
+          queue.unshift(sNorm);
+        }
+      }
+
+      if (!discoveredAttempted) {
+        discoveredAttempted = true;
+        try {
+          const ids = await loadDiscoveredIds();
+          for (const id of ids) enqueue(id);
+        } catch {
+          // 忽略模型发现异常，继续尝试队列或抛出原始错误
+        }
+      }
+    }
+
+    if (lastErr) {
+      throw new Error(formatGeminiErrorMessage(lastErr, lastModel));
+    }
+    throw new Error('未找到可用的 Gemini 模型，请在设置中点击获取可用模型或改用 DeepSeek。');
   }
 
   throw new Error('未支持的大模型服务商');

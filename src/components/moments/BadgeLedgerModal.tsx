@@ -335,7 +335,7 @@ export default function BadgeLedgerModal({
           <button
             onClick={onClose}
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-[#EEF3FD] transition-colors"
-            aria-label="关闭资产账本"
+            aria-label="关闭"
           >
             <X className="w-4 h-4" />
           </button>
@@ -711,11 +711,11 @@ export default function BadgeLedgerModal({
               {/* 理由说明 (非必填) */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  4. 理由（选填）
+                  4. 理由
                 </label>
                 <input
                   type="text"
-                  placeholder="例如：游戏获胜、完成约定..."
+                  placeholder="选填..."
                   value={reason}
                   onChange={(e) => setReason(e.target.value)}
                   maxLength={50}
@@ -731,7 +731,7 @@ export default function BadgeLedgerModal({
                 <Send className="w-3.5 h-3.5" />
                 <span>
                   {submitting
-                    ? '正在入账...'
+                    ? '提交中...'
                     : `确认${direction > 0 ? '发放' : '扣除'} ${formatAssetCount(safePositiveAmount, selectedAsset, false)} ${activeCfg.name}`}
                 </span>
               </button>

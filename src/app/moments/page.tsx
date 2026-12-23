@@ -332,7 +332,7 @@ export default function MomentsPage() {
           pair_code: pairCode,
           author_id: partnerUserId || 'partner_user',
           author_nickname: partnerNickname || 'TA',
-          content: '欢迎来到我们的专属聊天与动态空间！这里支持文字、截图直传、即兴涂鸦与资产互动（喵喵币、喵喵卡、小红花）。',
+          content: '支持文字、图片、涂鸦与资产互动。',
           mood: '✨',
           post_type: 'normal',
           created_at: new Date().toISOString(),
@@ -1148,7 +1148,7 @@ export default function MomentsPage() {
     return (
       <div className="min-h-dvh flex flex-col items-center justify-center gap-3">
         <div className="w-8 h-8 rounded-full border-2 border-slate-300 border-t-blue-600 animate-spin" />
-        <p className="text-xs text-slate-500 font-mono">LOADING MOMENTS...</p>
+        <p className="text-xs text-slate-500 font-mono">加载中...</p>
       </div>
     );
   }
@@ -1320,7 +1320,7 @@ export default function MomentsPage() {
                               ? 'bg-[#3D465C]/80 border-[#D8E2FD] text-[#D8E2FD] hover:bg-[#3D465C]'
                               : 'bg-[#EEF3FD] border-[#545E79] text-[#2C3345] hover:bg-[#D8E2FD]/50'
                           }`}
-                          title="点击快速跳转至原消息位置"
+                          title="定位原消息"
                         >
                           <div className="flex-1 min-w-0">
                             <span className="font-bold mr-1 block text-[11px] opacity-80">
@@ -1409,7 +1409,7 @@ export default function MomentsPage() {
                         type="button"
                         onClick={() => openAssetLedger({ tab: 'adjust', postId: post.id })}
                         className="p-1 text-slate-400 hover:text-amber-500 transition-colors"
-                        title="给此动态发放资产"
+                        title="发放资产"
                       >
                         <Award className="w-3.5 h-3.5" />
                       </button>
@@ -1583,7 +1583,7 @@ export default function MomentsPage() {
               className={`p-1.5 rounded-lg hover:bg-[#EEF3FD] flex items-center gap-1 text-xs transition-colors ${
                 showQuickStatus ? 'bg-[#EEF3FD] text-[#545E79] font-bold border border-[#BDC6E3]' : 'text-[#545E79]'
               }`}
-              title="快速状态打卡"
+              title="状态打卡"
             >
               <Sparkles className="w-4 h-4 text-[#545E79]" />
               <span className="hidden sm:inline text-[11px]">打卡</span>

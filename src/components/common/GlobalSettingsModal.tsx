@@ -23,8 +23,14 @@ import {
   saveRoomSharedAIConfig,
   clearRoomAIConfig,
   pullRemoteRoomAIConfig,
+  listGeminiModels,
+  sanitizeApiKey,
+  normalizeGeminiModel,
+  DEFAULT_OPENAI_BASE_URL,
+  DEFAULT_OPENAI_MODEL,
   AIProvider,
   AIConfig,
+  GeminiModelInfo,
 } from '@/lib/ai/guessAI';
 import { usePairAuth } from '@/context/PairAuthContext';
 
@@ -50,6 +56,9 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
   const [savingNick, setSavingNick] = useState(false);
   const [leavingRoom, setLeavingRoom] = useState(false);
   const [leaveError, setLeaveError] = useState<string | null>(null);
+  const [geminiModels, setGeminiModels] = useState<GeminiModelInfo[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -69,6 +78,9 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
         setUpdatedBy(undefined);
       }
       setSavedSuccess(false);
+      setGeminiModels([]);
+      setModelsError(null);
+      setLoadingModels(false);
       setEditNick(nickname);
       setNickSaved(false);
 
@@ -96,29 +108,66 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
 
   const handleProviderChange = (p: AIProvider) => {
     setProvider(p);
+    setGeminiModels([]);
+    setModelsError(null);
     if (p === 'openai') {
-      if (!baseUrl || baseUrl.includes('google')) setBaseUrl('https://api.deepseek.com');
-      if (!model || model.includes('gemini')) setModel('deepseek-chat');
+      if (!baseUrl || baseUrl.includes('google')) setBaseUrl(DEFAULT_OPENAI_BASE_URL);
+      if (!model || model.includes('gemini')) setModel(DEFAULT_OPENAI_MODEL);
     } else if (p === 'gemini') {
       setBaseUrl('');
-      setModel('gemini-2.5-flash');
+      setModel('');
+    }
+  };
+
+  const handleFetchGeminiModels = async () => {
+    const cleanKey = sanitizeApiKey(apiKey);
+    if (!cleanKey) {
+      setModelsError('请先填入 Gemini API Key');
+      return;
+    }
+    setLoadingModels(true);
+    setModelsError(null);
+    try {
+      const list = await listGeminiModels({
+        apiKey: cleanKey,
+        baseUrl: baseUrl.trim() || undefined,
+      });
+      setGeminiModels(list);
+      if (list.length === 0) {
+        setModelsError('未找到可用的文本生成模型');
+        return;
+      }
+      const curNorm = normalizeGeminiModel(model);
+      if (curNorm && !list.some((m) => m.id === curNorm)) {
+        setModel(list[0].id);
+      }
+    } catch (err: any) {
+      setGeminiModels([]);
+      setModelsError(err?.message || '获取模型列表失败');
+    } finally {
+      setLoadingModels(false);
     }
   };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!apiKey.trim()) {
+    const cleanKey = sanitizeApiKey(apiKey);
+    if (!cleanKey) {
       alert('请输入有效的 API Key');
       return;
     }
+    const cleanModel =
+      provider === 'gemini'
+        ? normalizeGeminiModel(model) || undefined
+        : model.trim() || undefined;
 
     await saveRoomSharedAIConfig({
       pairCode: pairCode || '',
       config: {
         provider,
-        apiKey: apiKey.trim(),
+        apiKey: cleanKey,
         baseUrl: baseUrl.trim() || undefined,
-        model: model.trim() || undefined,
+        model: cleanModel,
       },
       authorNickname: nickname || '玩家',
       broadcastFn: sendBroadcast,
@@ -145,7 +194,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
   };
 
   const handleClear = async () => {
-    if (window.confirm('确定要清除本房间共享的 API Key 吗？清除后双方均需重新配置。')) {
+    if (window.confirm('清除共享 API Key？双方需重新配置。')) {
       await clearRoomAIConfig(pairCode || undefined, sendBroadcast);
       setApiKey('');
       setUpdatedBy(undefined);
@@ -196,7 +245,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                     type="button"
                     disabled={leavingRoom}
                     onClick={async () => {
-                      if (typeof window !== 'undefined' && !window.confirm('确认退出当前房间？退出后将解除房间绑定（保留历史记录），并可重新生成或输入匹配码加入新房间。')) {
+                      if (typeof window !== 'undefined' && !window.confirm('退出当前房间？将解除绑定，保留登录态与历史。')) {
                         return;
                       }
                       setLeavingRoom(true);
@@ -241,7 +290,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 value={editNick}
                 onChange={(e) => setEditNick(e.target.value)}
                 maxLength={24}
-                placeholder="修改显示昵称"
+                placeholder="昵称"
                 className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-base sm:text-sm bg-white text-[#2C3345] focus:outline-none focus:ring-1 focus:ring-[#545E79]"
               />
               <button
@@ -265,11 +314,11 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 </div>
                 {loadingRemote && <Loader2 className="w-3 h-3 animate-spin text-[#545E79]" />}
               </div>
-              <p className="text-[11px] text-[#64708F]">任一方保存后，与 {partnerNickname} 共享。</p>
+              <p className="text-[11px] text-[#64708F]">保存后与 {partnerNickname} 共享</p>
               {updatedBy && (
                 <div className="pt-1 text-[11px] font-medium text-emerald-700 flex items-center gap-1">
                   <Check className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>当前密钥由 @{updatedBy} 配置共享</span>
+                  <span>由 @{updatedBy} 配置</span>
                 </div>
               )}
             </div>
@@ -339,7 +388,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
             </div>
             <input
               type="password"
-              placeholder={provider === 'openai' ? 'sk-xxxxxxxxxxxxxxxx' : 'AIzaSyxxxxxxxxxxxx'}
+              placeholder={provider === 'openai' ? 'sk-...' : 'AIza...'}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
               className="w-full min-w-0 px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] font-mono text-[#2C3345]"
@@ -351,33 +400,67 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
           <div className="pt-2 border-t border-[#CAD4EE]/40 space-y-3">
             <div>
               <label className="block text-[11px] font-medium text-[#64708F] mb-1">
-                API Base URL (可选)
+                Base URL（可选）
               </label>
               <input
                 type="text"
-                placeholder={provider === 'openai' ? 'https://api.deepseek.com' : '默认官方端点'}
+                placeholder={provider === 'openai' ? 'https://api.deepseek.com' : '默认端点'}
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
                 className="w-full min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-1 focus:ring-[#545E79] bg-[#F7FAFE] font-mono text-[#2C3345]"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-medium text-[#64708F] mb-1">
-                模型名称 (可选)
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="text-[11px] font-medium text-[#64708F]">
+                  模型（可选）
+                </label>
+                {provider === 'gemini' && (
+                  <button
+                    type="button"
+                    onClick={handleFetchGeminiModels}
+                    disabled={loadingModels}
+                    className="text-[11px] text-[#545E79] hover:underline disabled:opacity-50 flex items-center gap-1"
+                  >
+                    {loadingModels ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3 h-3" />
+                    )}
+                    获取可用模型
+                  </button>
+                )}
+              </div>
               <input
                 type="text"
-                placeholder={provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'}
+                placeholder={provider === 'openai' ? DEFAULT_OPENAI_MODEL : '留空自动匹配可用模型'}
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
                 className="w-full min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-1 focus:ring-[#545E79] bg-[#F7FAFE] font-mono text-[#2C3345]"
               />
+              {provider === 'gemini' && geminiModels.length > 0 && (
+                <select
+                  value={geminiModels.some((m) => m.id === normalizeGeminiModel(model)) ? normalizeGeminiModel(model) : ''}
+                  onChange={(e) => setModel(e.target.value)}
+                  className="mt-1.5 w-full min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-xs bg-white text-[#2C3345] font-mono focus:outline-none focus:ring-1 focus:ring-[#545E79]"
+                >
+                  <option value="">自动匹配（推荐）</option>
+                  {geminiModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {provider === 'gemini' && modelsError && (
+                <p className="mt-1 text-[11px] text-rose-600 break-words">{modelsError}</p>
+              )}
             </div>
           </div>
 
           <div className="flex items-center gap-1.5 text-[11px] text-[#64708F] bg-[#EEF3FD]/60 p-2.5 rounded-xl border border-[#BDC6E3]/40">
             <ShieldCheck className="w-4 h-4 text-[#545E79] shrink-0" />
-            <span>仅在房间双方设备间同步。</span>
+            <span>仅在双端同步</span>
           </div>
 
           {/* 操作按钮 */}

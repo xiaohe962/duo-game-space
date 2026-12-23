@@ -40,11 +40,15 @@ function encodeCompactStroke(s: DrawStrokePayload): CompactStrokeTuple | null {
   return base;
 }
 
+const SYNC_RETRY_DELAYS_MS = [0, 600, 1500, 3000];
+const SNAPSHOT_INTERVAL_MS = 1200;
+const getStrokeDedupeKey = (s: DrawStrokePayload): string => `${s.strokeId || ''}:${s.from?.x ?? ''},${s.from?.y ?? ''}:${s.to?.x ?? ''},${s.to?.y ?? ''}`;
+
 function decodeCompactStroke(t: CompactStrokeTuple): DrawStrokePayload {
   const from = { x: t[3], y: t[4] };
   const to = { x: t[5], y: t[6] };
   const control =
-    t[7] !== undefined && t[8] !== undefined ? { x: t[7], y: t[8] } : from;
+    t[7] !== undefined && t[8] !== undefined ? { x: t[7], y: t[8] } : undefined;
   return {
     type: 'draw',
     strokeId: t[0] || undefined,
@@ -142,7 +146,15 @@ export default function DrawPage() {
   const strokeBufferRef = useRef<DrawStrokePayload[]>([]);
   const flushTimerRef = useRef<any>(null);
   const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const snapshotLastSavedAtRef = useRef<number>(0);
+  const snapshotDirtyRef = useRef<boolean>(false);
   const syncStagingRef = useRef<DrawStrokePayload[]>([]);
+  const syncStagingRequestIdRef = useRef<string | null>(null);
+  const syncStagingEpochRef = useRef<number>(0);
+  const syncEpochRef = useRef<number>(0);
+  const syncAwaitingRef = useRef<boolean>(false);
+  const syncActiveRequestIdRef = useRef<string | null>(null);
+  const syncRetryTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const syncRedrawTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dbSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -163,6 +175,54 @@ export default function DrawPage() {
       (session.painter_id.includes('host') && isHost) ||
       (session.painter_id.includes('guest') && !isHost)
     : isHost;
+  const isPainterRef = useRef<boolean>(isPainter);
+  isPainterRef.current = isPainter;
+
+  const clearSyncRetryTimers = useCallback(() => {
+    if (syncRetryTimersRef.current.length > 0) {
+      syncRetryTimersRef.current.forEach((t) => clearTimeout(t));
+      syncRetryTimersRef.current = [];
+    }
+    syncAwaitingRef.current = false;
+    syncActiveRequestIdRef.current = null;
+  }, []);
+
+  const resetSyncState = useCallback(() => {
+    syncEpochRef.current += 1;
+    syncStagingRef.current = [];
+    syncStagingRequestIdRef.current = null;
+    syncRequestedRoundRef.current = null;
+    if (syncRedrawTimerRef.current) {
+      clearTimeout(syncRedrawTimerRef.current);
+      syncRedrawTimerRef.current = null;
+    }
+    clearSyncRetryTimers();
+  }, [clearSyncRetryTimers]);
+
+  const requestSyncWithRetry = useCallback(() => {
+    const cur = sessionRef.current;
+    if (!pairCode || !cur || cur.status !== 'drawing' || isPainterRef.current) return;
+    clearSyncRetryTimers();
+    const reqEpoch = syncEpochRef.current;
+    const targetRound = cur.round_number;
+    const requestId = `sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    syncAwaitingRef.current = true;
+    syncActiveRequestIdRef.current = requestId;
+    syncRequestedRoundRef.current = targetRound;
+    syncRetryTimersRef.current = SYNC_RETRY_DELAYS_MS.map((delay) =>
+      setTimeout(() => {
+        if (!syncAwaitingRef.current || syncActiveRequestIdRef.current !== requestId) return;
+        if (syncEpochRef.current !== reqEpoch) return;
+        const latest = sessionRef.current;
+        if (!latest || latest.status !== 'drawing' || latest.round_number !== targetRound) return;
+        if (isPainterRef.current) {
+          clearSyncRetryTimers();
+          return;
+        }
+        sendBroadcast('DRAW:SYNC_REQ', { requestId, requesterId: userId, roundNumber: targetRound });
+      }, delay)
+    );
+  }, [pairCode, userId, sendBroadcast, clearSyncRetryTimers]);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [canvasDimensions, setCanvasDimensions] = useState<{ width: number; height: number }>({
@@ -370,23 +430,27 @@ export default function DrawPage() {
     initOrFetchSession();
   }, [initOrFetchSession, reconnectTick]);
 
-  // 途中切屏/刷新恢复：若进入作画状态而本地画布笔迹为空，自动向房间发起 DRAW:SYNC_REQ
+  // 猜题方进入作画或重连时发起退避同步拉取
   useEffect(() => {
-    if (!pairCode || !session || session.status !== 'drawing') return;
-    if (strokeHistoryRef.current.length > 0) return;
-    if (syncRequestedRoundRef.current === session.round_number && reconnectTick === 0) return;
+    if (!pairCode || !session || session.status !== 'drawing' || isPainter) {
+      clearSyncRetryTimers();
+      return;
+    }
+    requestSyncWithRetry();
+    return () => clearSyncRetryTimers();
+  }, [pairCode, session?.id, session?.status, session?.round_number, isPainter, reconnectTick, requestSyncWithRetry, clearSyncRetryTimers]);
 
-    syncRequestedRoundRef.current = session.round_number;
-    const timer = setTimeout(() => {
-      if (strokeHistoryRef.current.length === 0) {
-        sendBroadcast('DRAW:SYNC_REQ', {
-          requesterId: userId,
-          roundNumber: session.round_number,
-        });
+  // 切回前台主动补拉画布
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && sessionRef.current?.status === 'drawing' && !isPainterRef.current) {
+        requestSyncWithRetry();
       }
-    }, 350);
-    return () => clearTimeout(timer);
-  }, [pairCode, session, userId, reconnectTick, sendBroadcast]);
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [requestSyncWithRetry]);
 
   // 胜利彩蛋轻量粒子动画（移动端专属调优：控制粒子数与生存周期，杜绝手机端 GPU 复合图层过载与闪烁）
   const triggerVictoryConfetti = useCallback(() => {
@@ -476,23 +540,23 @@ export default function DrawPage() {
       if (!payload) return;
       if (payload.session) {
         const curSession = sessionRef.current;
-        if (payload.session.status === 'settled' && snapshotTimerRef.current) {
-          clearTimeout(snapshotTimerRef.current);
-          snapshotTimerRef.current = null;
+        if (payload.session.status === 'settled') {
+          if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
+          snapshotDirtyRef.current = false;
+          clearSyncRetryTimers();
         }
         if (
           payload.session.status === 'word_selection' ||
           payload.clearCanvas ||
           (curSession && payload.session.round_number !== curSession.round_number)
         ) {
+          if (flushTimerRef.current) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
+          if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
+          snapshotDirtyRef.current = false;
+          snapshotLastSavedAtRef.current = 0;
           strokeHistoryRef.current = [];
           strokeBufferRef.current = [];
-          syncStagingRef.current = [];
-          syncRequestedRoundRef.current = null;
-          if (syncRedrawTimerRef.current) {
-            clearTimeout(syncRedrawTimerRef.current);
-            syncRedrawTimerRef.current = null;
-          }
+          resetSyncState();
           const canvas = canvasRef.current;
           if (canvas) {
             const ctx = canvas.getContext('2d');
@@ -510,96 +574,86 @@ export default function DrawPage() {
       }
     });
 
-    // 响应队友画布同步请求：将本地已有笔迹压缩分片回传（片间增加 50ms 节流避免击穿限流）
+    // 仅画师响应 DRAW:SYNC_REQ 分片回传
     const unsubSyncReq = onBroadcast('DRAW:SYNC_REQ', async (payload: any) => {
-      const curSession = sessionRef.current;
-      if (!curSession || curSession.status !== 'drawing') return;
-      if (payload?.roundNumber && payload.roundNumber !== curSession.round_number) return;
-      if (strokeHistoryRef.current.length === 0) return;
-
+      if (!isPainterRef.current) return;
+      const cur = sessionRef.current;
+      if (!cur || cur.status !== 'drawing') return;
+      if (payload?.roundNumber && payload.roundNumber !== cur.round_number) return;
+      const reqEpoch = syncEpochRef.current;
+      const targetRound = cur.round_number;
+      const requestId = typeof payload?.requestId === 'string' ? payload.requestId : undefined;
       const compactAll: CompactStrokeTuple[] = [];
       strokeHistoryRef.current.forEach((s) => {
-        const tuple = encodeCompactStroke(s);
-        if (tuple) compactAll.push(tuple);
+        const t = encodeCompactStroke(s);
+        if (t) compactAll.push(t);
       });
-      if (compactAll.length === 0) return;
-
+      if (compactAll.length === 0) {
+        sendBroadcast('DRAW:SYNC_RES', { requestId, roundNumber: targetRound, chunkIndex: 0, totalChunks: 1, items: [] });
+        return;
+      }
       const CHUNK_SIZE = 80;
       const totalChunks = Math.ceil(compactAll.length / CHUNK_SIZE);
       for (let i = 0; i < totalChunks; i++) {
-        const chunk = compactAll.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-        sendBroadcast('DRAW:SYNC_RES', {
-          roundNumber: curSession.round_number,
-          chunkIndex: i,
-          totalChunks,
-          items: chunk,
-        });
-        if (i < totalChunks - 1) {
-          await new Promise((r) => setTimeout(r, 50));
-        }
+        if (!isPainterRef.current || syncEpochRef.current !== reqEpoch || sessionRef.current?.status !== 'drawing' || sessionRef.current?.round_number !== targetRound) return;
+        sendBroadcast('DRAW:SYNC_RES', { requestId, roundNumber: targetRound, chunkIndex: i, totalChunks, items: compactAll.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE) });
+        if (i < totalChunks - 1) await new Promise((r) => setTimeout(r, 50));
       }
     });
 
-    // 接收分片恢复画布数据：基于 strokeId + 线段坐标去重合并，仅在尾片或 600ms 兜底后统一 redrawAll()
-    const flushSyncRedraw = () => {
-      if (syncRedrawTimerRef.current) {
-        clearTimeout(syncRedrawTimerRef.current);
-        syncRedrawTimerRef.current = null;
-      }
-      if (syncStagingRef.current.length === 0) return;
-      const seenKeys = new Set<string>();
+    const flushSyncRedraw = (expectedEpoch: number) => {
+      if (syncRedrawTimerRef.current) { clearTimeout(syncRedrawTimerRef.current); syncRedrawTimerRef.current = null; }
+      if (expectedEpoch !== syncEpochRef.current || syncStagingRef.current.length === 0) return;
+      const seen = new Set<string>();
       const merged: DrawStrokePayload[] = [];
       const pushUnique = (s: DrawStrokePayload) => {
-        const key = `${s.strokeId || ''}:${s.from?.x ?? ''},${s.from?.y ?? ''}:${s.to?.x ?? ''},${s.to?.y ?? ''}`;
-        if (seenKeys.has(key)) return;
-        seenKeys.add(key);
+        const k = getStrokeDedupeKey(s);
+        if (seen.has(k)) return;
+        seen.add(k);
         merged.push(s);
       };
       syncStagingRef.current.forEach(pushUnique);
       strokeHistoryRef.current.forEach(pushUnique);
       syncStagingRef.current = [];
+      syncStagingRequestIdRef.current = null;
       strokeHistoryRef.current = merged;
       redrawAll();
     };
 
     const unsubSyncRes = onBroadcast('DRAW:SYNC_RES', (payload: any) => {
-      const curSession = sessionRef.current;
-      if (!curSession || curSession.status !== 'drawing') return;
-      if (payload?.roundNumber && payload.roundNumber !== curSession.round_number) return;
+      const cur = sessionRef.current;
+      if (!cur || cur.status !== 'drawing') return;
+      if (payload?.roundNumber && payload.roundNumber !== cur.round_number) return;
       if (!Array.isArray(payload?.items)) return;
-
-      if (payload.chunkIndex === 0) {
+      const reqId: string | null = typeof payload.requestId === 'string' ? payload.requestId : null;
+      if (syncActiveRequestIdRef.current && reqId && reqId !== syncActiveRequestIdRef.current) return;
+      if (syncAwaitingRef.current) clearSyncRetryTimers();
+      if (payload.items.length === 0) return;
+      const curEpoch = syncEpochRef.current;
+      if ((payload.chunkIndex === 0 && (!reqId || reqId !== syncStagingRequestIdRef.current)) || syncStagingEpochRef.current !== curEpoch) {
         syncStagingRef.current = [];
+        syncStagingRequestIdRef.current = reqId;
+        syncStagingEpochRef.current = curEpoch;
       }
-
-      const existingKeys = new Set<string>([
-        ...strokeHistoryRef.current.map(
-          (s) => `${s.strokeId || ''}:${s.from?.x ?? ''},${s.from?.y ?? ''}:${s.to?.x ?? ''},${s.to?.y ?? ''}`
-        ),
-        ...syncStagingRef.current.map(
-          (s) => `${s.strokeId || ''}:${s.from?.x ?? ''},${s.from?.y ?? ''}:${s.to?.x ?? ''},${s.to?.y ?? ''}`
-        ),
+      const existing = new Set<string>([
+        ...strokeHistoryRef.current.map(getStrokeDedupeKey),
+        ...syncStagingRef.current.map(getStrokeDedupeKey),
       ]);
-
       const decoded = (payload.items as CompactStrokeTuple[])
         .filter((t) => {
-          const key = `${t[0] || ''}:${t[3]},${t[4]}:${t[5]},${t[6]}`;
-          if (existingKeys.has(key)) return false;
-          existingKeys.add(key);
+          const k = `${t[0] || ''}:${t[3]},${t[4]}:${t[5]},${t[6]}`;
+          if (existing.has(k)) return false;
+          existing.add(k);
           return true;
         })
         .map(decodeCompactStroke);
-
-      if (decoded.length > 0) {
-        syncStagingRef.current = [...syncStagingRef.current, ...decoded];
-      }
-
+      if (decoded.length > 0) syncStagingRef.current = [...syncStagingRef.current, ...decoded];
       const totalChunks = typeof payload.totalChunks === 'number' ? payload.totalChunks : 1;
       if (payload.chunkIndex >= totalChunks - 1) {
-        flushSyncRedraw();
+        flushSyncRedraw(curEpoch);
       } else {
         if (syncRedrawTimerRef.current) clearTimeout(syncRedrawTimerRef.current);
-        syncRedrawTimerRef.current = setTimeout(flushSyncRedraw, 600);
+        syncRedrawTimerRef.current = setTimeout(() => flushSyncRedraw(curEpoch), 600);
       }
     });
 
@@ -646,6 +700,7 @@ export default function DrawPage() {
       if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
       if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
       if (syncRedrawTimerRef.current) clearTimeout(syncRedrawTimerRef.current);
+      clearSyncRetryTimers();
       if (dbSyncTimerRef.current) {
         clearTimeout(dbSyncTimerRef.current);
         dbSyncTimerRef.current = null;
@@ -656,7 +711,7 @@ export default function DrawPage() {
       unsubSyncRes();
       unsubDb();
     };
-  }, [pairCode, onBroadcast, sendBroadcast, triggerVictoryConfetti, initOrFetchSession]);
+  }, [pairCode, onBroadcast, sendBroadcast, triggerVictoryConfetti, initOrFetchSession, clearSyncRetryTimers, resetSyncState]);
 
   // 笔迹微批次聚合发射：将 35ms 内的高频笔迹压缩为紧凑元组数组 c_batch，体积减小约 65%~70%
   const flushStrokes = useCallback(() => {
@@ -706,28 +761,40 @@ export default function DrawPage() {
     [flushStrokes, pairCode]
   );
 
-  // 3 秒防抖持久化当前画布快照至数据库，保障双端同时刷新后可恢复画布
-  const scheduleSnapshotSave = useCallback(() => {
-    if (!isSupabaseConfigured || !pairCode) return;
-    if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
-    snapshotTimerRef.current = setTimeout(async () => {
-      const curSession = sessionRef.current;
-      if (!curSession || curSession.status !== 'drawing' || !isValidUuid(curSession.id)) return;
-      const compactAll: CompactStrokeTuple[] = [];
-      strokeHistoryRef.current.forEach((s) => {
-        const tuple = encodeCompactStroke(s);
-        if (tuple) compactAll.push(tuple);
-      });
-      try {
-        await supabase
-          .from('draw_sessions')
-          .update({ strokes_snapshot: compactAll })
-          .eq('id', curSession.id);
-      } catch (err) {
-        console.warn('保存画布快照异常（请确认已执行 migration_v6）:', err);
-      }
-    }, 3000);
+  const persistSnapshotNow = useCallback(async () => {
+    if (!isSupabaseConfigured || !pairCode || !isPainterRef.current) return;
+    const cur = sessionRef.current;
+    if (!cur || cur.status !== 'drawing' || !isValidUuid(cur.id)) return;
+    snapshotLastSavedAtRef.current = Date.now();
+    snapshotDirtyRef.current = false;
+    const compactAll: CompactStrokeTuple[] = [];
+    strokeHistoryRef.current.forEach((s) => {
+      const t = encodeCompactStroke(s);
+      if (t) compactAll.push(t);
+    });
+    try {
+      await supabase.from('draw_sessions').update({ strokes_snapshot: compactAll }).eq('id', cur.id);
+    } catch (err) {
+      console.warn('保存画布快照异常:', err);
+    }
   }, [pairCode]);
+
+  // 1.2s 节流 + 防抖持久化快照（连续作画至少每 1.2s 落库一次）
+  const scheduleSnapshotSave = useCallback(() => {
+    if (!isSupabaseConfigured || !pairCode || !isPainterRef.current) return;
+    snapshotDirtyRef.current = true;
+    const elapsed = Date.now() - snapshotLastSavedAtRef.current;
+    if (elapsed >= SNAPSHOT_INTERVAL_MS) {
+      if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
+      void persistSnapshotNow();
+      return;
+    }
+    if (snapshotTimerRef.current) return;
+    snapshotTimerRef.current = setTimeout(() => {
+      snapshotTimerRef.current = null;
+      if (snapshotDirtyRef.current) void persistSnapshotNow();
+    }, Math.max(50, SNAPSHOT_INTERVAL_MS - elapsed));
+  }, [pairCode, persistSnapshotNow]);
 
   const broadcastImmediate = useCallback(
     (stroke: DrawStrokePayload) => {
@@ -767,23 +834,31 @@ export default function DrawPage() {
     const toX = (v: number) => (v / 10000) * rect.width;
     const toY = (v: number) => (v / 10000) * rect.height;
 
+    const x1 = toX(stroke.from.x), y1 = toY(stroke.from.y);
+    const x2 = toX(stroke.to.x), y2 = toY(stroke.to.y);
+    const color = stroke.color || '#0f172a';
+    const lw = Math.max(1, stroke.size || 4);
+    const nearZero = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1) < 0.25;
+    const curved = stroke.control
+      ? (toX(stroke.control.x) - x1) ** 2 + (toY(stroke.control.y) - y1) ** 2 >= 0.25
+      : false;
+    if (nearZero && !curved) {
+      ctx.beginPath();
+      ctx.fillStyle = color;
+      ctx.arc(x1, y1, Math.max(0.75, lw / 2), 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
     ctx.beginPath();
-    ctx.strokeStyle = stroke.color || '#0f172a';
-    ctx.lineWidth = stroke.size || 4;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-
+    ctx.moveTo(x1, y1);
     if (stroke.control) {
-      ctx.moveTo(toX(stroke.from.x), toY(stroke.from.y));
-      ctx.quadraticCurveTo(
-        toX(stroke.control.x),
-        toY(stroke.control.y),
-        toX(stroke.to.x),
-        toY(stroke.to.y)
-      );
+      ctx.quadraticCurveTo(toX(stroke.control.x), toY(stroke.control.y), x2, y2);
     } else {
-      ctx.moveTo(toX(stroke.from.x), toY(stroke.from.y));
-      ctx.lineTo(toX(stroke.to.x), toY(stroke.to.y));
+      ctx.lineTo(x2, y2);
     }
     ctx.stroke();
   };
@@ -824,6 +899,7 @@ export default function DrawPage() {
         } else if (s.type === 'clear') {
           ctx.clearRect(0, 0, rect.width, rect.height);
           strokeHistoryRef.current = [];
+          resetSyncState();
         } else if (s.type === 'undo') {
           if (s.strokeId) {
             strokeHistoryRef.current = strokeHistoryRef.current.filter(
@@ -847,6 +923,7 @@ export default function DrawPage() {
     if (stdStroke.type === 'clear') {
       ctx.clearRect(0, 0, rect.width, rect.height);
       strokeHistoryRef.current = [];
+      resetSyncState();
       return;
     }
 
@@ -919,7 +996,7 @@ export default function DrawPage() {
     // 过滤无意义微小位移（平方小于 8px 时忽略，大幅削减高刷触控产生的冗余包，降低传输延迟）
     const dx = ((currentPoint.x - lastPointRef.current.x) / 10000) * rect.width;
     const dy = ((currentPoint.y - lastPointRef.current.y) / 10000) * rect.height;
-    if (dx * dx + dy * dy < 8) return;
+    if (dx * dx + dy * dy < 2) return;
 
     const currentColor = isEraser ? '#ffffff' : brushColor;
     const currentSize = isEraser ? brushSize * 2 : brushSize;
@@ -942,6 +1019,7 @@ export default function DrawPage() {
 
     drawSegmentOnCtx(ctx, rect, strokePayload);
     queueStroke(strokePayload);
+    scheduleSnapshotSave();
 
     lastPointRef.current = midPoint;
   };
@@ -961,7 +1039,7 @@ export default function DrawPage() {
           ctx.arc(
             (lastPointRef.current.x / 10000) * rect.width,
             (lastPointRef.current.y / 10000) * rect.height,
-            currentSize / 2,
+            Math.max(0.75, currentSize / 2),
             0,
             Math.PI * 2
           );
@@ -980,7 +1058,7 @@ export default function DrawPage() {
       }
     }
 
-    // 抬笔时立即清空缓冲并瞬时发射剩余点位，同时触发 3 秒防抖快照持久化
+    // 抬笔立即发射剩余点位并触发快照保存
     if (flushTimerRef.current) {
       clearTimeout(flushTimerRef.current);
       flushTimerRef.current = null;
@@ -1006,7 +1084,13 @@ export default function DrawPage() {
     const ctx = canvas.getContext('2d');
     const rect = canvas.getBoundingClientRect();
     if (ctx) ctx.clearRect(0, 0, rect.width, rect.height);
+    if (flushTimerRef.current) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
+    if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
+    snapshotDirtyRef.current = false;
+    snapshotLastSavedAtRef.current = 0;
     strokeHistoryRef.current = [];
+    strokeBufferRef.current = [];
+    resetSyncState();
     broadcastImmediate({ type: 'clear' });
     scheduleSnapshotSave();
     setShowClearConfirm(false);
@@ -1072,10 +1156,9 @@ export default function DrawPage() {
   const handleTimeUp = async () => {
     const cur = sessionRef.current || session;
     if (!cur || cur.status === 'settled') return;
-    if (snapshotTimerRef.current) {
-      clearTimeout(snapshotTimerRef.current);
-      snapshotTimerRef.current = null;
-    }
+    if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
+    snapshotDirtyRef.current = false;
+    clearSyncRetryTimers();
     const endedAt = new Date().toISOString();
     const nextSession: DrawSession = {
       ...cur,
@@ -1118,8 +1201,13 @@ export default function DrawPage() {
       ended_at: null,
     };
 
+    if (flushTimerRef.current) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
+    if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
+    snapshotDirtyRef.current = false;
+    snapshotLastSavedAtRef.current = 0;
     strokeHistoryRef.current = [];
     strokeBufferRef.current = [];
+    resetSyncState();
     const canvas = canvasRef.current;
     if (canvas) {
       const ctx = canvas.getContext('2d');
@@ -1162,6 +1250,7 @@ export default function DrawPage() {
       category: '',
       hint: '',
     };
+    resetSyncState();
     setSession(nextSession);
     setCandidateWords(getRandomWords(4));
     soundEffects.playDing();
@@ -1200,8 +1289,13 @@ export default function DrawPage() {
       },
     };
 
+    if (flushTimerRef.current) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
+    if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
+    snapshotDirtyRef.current = false;
+    snapshotLastSavedAtRef.current = 0;
     strokeHistoryRef.current = [];
     strokeBufferRef.current = [];
+    resetSyncState();
     const canvas = canvasRef.current;
     if (canvas) {
       const ctx = canvas.getContext('2d');
@@ -1218,7 +1312,7 @@ export default function DrawPage() {
       session_id: session.id,
       sender_id: 'system',
       sender_nickname: '系统',
-      message: `${nickname} 已选定题目，120 秒竞猜开始！`,
+      message: '竞猜开始（120s）',
       is_system: true,
       is_correct: false,
       created_at: new Date().toISOString(),
@@ -1278,11 +1372,9 @@ export default function DrawPage() {
     let nextSession = { ...session };
 
     if (isCorrect) {
-      // 取消尚未触发的 3 秒防抖快照定时器
-      if (snapshotTimerRef.current) {
-        clearTimeout(snapshotTimerRef.current);
-        snapshotTimerRef.current = null;
-      }
+      if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
+      snapshotDirtyRef.current = false;
+      clearSyncRetryTimers();
       // 1. 立即失焦手机端软键盘，杜绝键盘收起动画与 fixed 结算浮层冲突引起卡顿与视口跳动
       if (typeof document !== 'undefined') {
         (document.activeElement as HTMLElement)?.blur();
@@ -1305,7 +1397,7 @@ export default function DrawPage() {
         session_id: session.id,
         sender_id: 'system',
         sender_nickname: '系统',
-        message: `🎯 ${nickname} 正确猜中了答案【${session.word}】！+10 分！`,
+        message: `${nickname} 猜中「${session.word}」+10`,
         is_system: true,
         is_correct: true,
         created_at: new Date().toISOString(),
@@ -1381,8 +1473,13 @@ export default function DrawPage() {
       ended_at: null,
     };
 
+    if (flushTimerRef.current) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
+    if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
+    snapshotDirtyRef.current = false;
+    snapshotLastSavedAtRef.current = 0;
     strokeHistoryRef.current = [];
     strokeBufferRef.current = [];
+    resetSyncState();
     const canvas = canvasRef.current;
     if (canvas) {
       const ctx = canvas.getContext('2d');
@@ -1416,21 +1513,21 @@ export default function DrawPage() {
   };
 
   const getGuesserWordMask = () => {
-    if (!session?.word) return '等待画师选词...';
+    if (!session?.word) return '选词中...';
     const len = session.word.length;
     if (remainingTime > 60) {
       // 刚开始的时候只告诉字数
-      return `${Array(len).fill('_').join(' ')} (${len} 个字)`;
+      return `${Array(len).fill('_').join(' ')} (${len}字)`;
     }
     // 60秒后再告诉类别，仅此而已
-    return `分类:【${session.category || '日常'}】· ${Array(len).fill('_').join(' ')} (${len} 字)`;
+    return `${session.category || '日常'} · ${Array(len).fill('_').join(' ')} (${len}字)`;
   };
 
   if (isLoading || !pairCode) {
     return (
       <div className="min-h-dvh flex flex-col items-center justify-center gap-3">
         <div className="w-8 h-8 rounded-full border-2 border-slate-300 border-t-blue-600 animate-spin" />
-        <p className="text-xs text-slate-500 font-mono">LOADING ROOM...</p>
+        <p className="text-xs text-slate-500 font-mono">加载中...</p>
       </div>
     );
   }
@@ -1464,7 +1561,6 @@ export default function DrawPage() {
             type="button"
             onClick={() => setShowAISettings(true)}
             className="px-2 sm:px-2.5 py-1 rounded-lg bg-[#EEF3FD] hover:bg-[#D8E2FD] text-[#545E79] hover:text-[#2C3345] text-xs font-semibold flex items-center gap-1 transition-all active:scale-95 border border-[#BDC6E3]/60 shadow-2xs"
-            title="配置 Gemini 或 DeepSeek API Key"
           >
             <Settings className="w-3.5 h-3.5" />
             <span className="text-[11px] sm:text-xs">AI: {aiModelName}</span>
@@ -1475,7 +1571,6 @@ export default function DrawPage() {
             type="button"
             onClick={handleRestartGame}
             className="px-2 sm:px-2.5 py-1 rounded-lg bg-[#EEF3FD] hover:bg-[#D8E2FD] text-[#545E79] hover:text-[#2C3345] text-xs font-semibold flex items-center gap-1 transition-all active:scale-95 border border-[#BDC6E3]/60"
-            title="重置对局并重新开始"
           >
             <RotateCcw className="w-3.5 h-3.5 text-[#545E79]" />
             <span className="text-[11px] sm:text-xs">重新开始</span>
@@ -1497,7 +1592,6 @@ export default function DrawPage() {
             type="button"
             onClick={() => router.push('/lobby')}
             className="px-2 py-0.5 rounded-lg text-[#64708F] hover:text-[#2C3345] hover:bg-[#EEF3FD] transition-colors text-xs touch-manipulation select-none cursor-pointer"
-            title="返回大厅"
           >
             退出
           </button>
@@ -1507,7 +1601,7 @@ export default function DrawPage() {
         <div className="order-3 sm:order-2 w-full sm:w-auto px-2.5 sm:px-3 py-1 sm:py-0.5 rounded-lg bg-[#EEF3FD] border border-[#BDC6E3] flex items-center justify-center sm:justify-start gap-1.5 shadow-inner">
           <span className="text-[10px] text-[#64708F] font-mono font-medium">题目:</span>
           <span className="text-xs font-bold text-[#2C3345] font-mono tracking-wider truncate">
-            {isPainter ? session?.word || '挑选题目中...' : getGuesserWordMask()}
+            {isPainter ? session?.word || '选词中...' : getGuesserWordMask()}
           </span>
         </div>
       </div>
@@ -1533,7 +1627,7 @@ export default function DrawPage() {
                       {word.name}
                     </span>
                     <span className="text-[11px] text-[#64708F] mt-1 block">
-                      分类：{word.theme}
+                      {word.theme}
                     </span>
                   </button>
                 ))}
@@ -1555,7 +1649,6 @@ export default function DrawPage() {
                   onClick={handleGenerateAIWords}
                   disabled={aiWordsLoading}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-xs font-medium transition-all shadow-2xs active:scale-95"
-                  title="使用 AI 实时生成 4 个富有画面感的新词条"
                 >
                   {aiWordsLoading ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1628,9 +1721,6 @@ export default function DrawPage() {
                   onPointerMove={handlePointerMove}
                   onPointerUp={handlePointerUp}
                   onPointerCancel={handlePointerUp}
-                  onMouseDown={handlePointerDown as any}
-                  onMouseMove={handlePointerMove as any}
-                  onMouseUp={handlePointerUp as any}
                   className={`touch-drawing w-full h-full block bg-white cursor-crosshair ${
                     !isPainter || session?.status === 'settled' ? 'pointer-events-none' : ''
                   }`}
@@ -1664,7 +1754,6 @@ export default function DrawPage() {
                           ? 'scale-125 ring-2 ring-[#545E79] border-white shadow-sm'
                           : 'border-slate-300 hover:scale-110'
                       }`}
-                      title={c}
                     />
                   ))}
 
@@ -1674,7 +1763,7 @@ export default function DrawPage() {
                       type="button"
                       onClick={() => setShowCustomPicker(!showCustomPicker)}
                       style={{ backgroundColor: customColor }}
-                      title="第12格：自定义HSV色彩"
+                      title="自选色"
                       className={`relative w-5 h-5 rounded-md border transition-all flex items-center justify-center ${
                         brushColor === customColor && !isEraser
                           ? 'scale-125 ring-2 ring-[#545E79] border-white shadow-md'
@@ -1713,7 +1802,6 @@ export default function DrawPage() {
                     type="button"
                     onClick={handleUndo}
                     className="px-2 py-1 rounded-lg bg-[#EEF3FD] hover:bg-[#D8E2FD] text-[#545E79] text-xs flex items-center gap-1 font-medium transition-all active:scale-95 border border-[#BDC6E3]/60"
-                    title="撤销上一笔（按完整笔划）"
                   >
                     <Undo2 className="w-3.5 h-3.5" />
                     <span>撤销</span>
@@ -1722,7 +1810,6 @@ export default function DrawPage() {
                     type="button"
                     onClick={() => setShowClearConfirm(true)}
                     className="px-2 py-1 rounded-lg bg-[#EEF3FD] hover:bg-red-50 hover:text-red-600 text-[#545E79] text-xs flex items-center gap-1 font-medium transition-all border border-[#BDC6E3]/60"
-                    title="一键清空画板"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>清屏</span>
@@ -1734,7 +1821,6 @@ export default function DrawPage() {
                   {/* 实时尺寸预览圆点 */}
                   <div
                     className="w-5 h-5 rounded-md bg-white border border-[#BDC6E3] flex items-center justify-center shrink-0"
-                    title={`当前笔刷粗细: ${brushSize}px`}
                   >
                     <div
                       style={{
@@ -1756,7 +1842,6 @@ export default function DrawPage() {
                       value={brushSize}
                       onChange={(e) => setBrushSize(Number(e.target.value))}
                       className="w-14 sm:w-20 accent-[#545E79] h-1.5 bg-[#CAD4EE] rounded-lg cursor-pointer"
-                      title={`自由调整粗细: ${brushSize}px`}
                     />
                     <span className="text-[10px] font-mono font-bold text-[#2C3345] w-6 text-right">
                       {brushSize}px
@@ -1784,11 +1869,10 @@ export default function DrawPage() {
           {/* 下半部：聊天与竞猜互动区（置于画板下方横向满宽，高度紧凑，保障画板最大可视区） */}
           <div className="bg-white rounded-xl p-2 sm:p-2.5 border border-[#BDC6E3] shadow-xs flex flex-col justify-between shrink-0 h-[130px] sm:h-[145px] md:h-[160px] overflow-hidden">
             <div className="flex items-center justify-between pb-1 border-b border-[#CAD4EE]/50 shrink-0">
-              <h3 className="text-xs font-bold text-[#2C3345] flex items-center gap-1 font-mono uppercase">
+              <h3 className="text-xs font-bold text-[#2C3345] flex items-center gap-1 font-mono">
                 <MessageSquare className="w-3.5 h-3.5 text-[#545E79]" />
-                Live Chat & Guess
+                竞猜
               </h3>
-              <span className="text-[10px] text-[#64708F] font-mono">REALTIME</span>
             </div>
 
             {/* 消息滚动流（自动吸底） */}
@@ -1798,7 +1882,7 @@ export default function DrawPage() {
             >
               {messages.length === 0 ? (
                 <div className="py-8 text-center text-[#64708F] text-xs font-mono">
-                  输入文字直接发起竞猜
+                  暂无消息
                 </div>
               ) : (
                 messages.map((m) => {
@@ -1842,7 +1926,7 @@ export default function DrawPage() {
             <form onSubmit={handleSendMessage} className="pt-1.5 border-t border-[#CAD4EE]/50 flex gap-1.5 shrink-0">
               <input
                 type="text"
-                placeholder={isPainter ? '发送消息交流...' : '输入答案竞猜...'}
+                placeholder={isPainter ? '发消息...' : '输入答案...'}
                 value={inputGuess}
                 onChange={(e) => setInputGuess(e.target.value)}
                 className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345]"
@@ -1870,7 +1954,7 @@ export default function DrawPage() {
 
             <div>
               <h2 className="text-base font-bold text-[#2C3345]">
-                {session.winner_id ? '🎯 竞猜成功！' : '本轮时间到'}
+                {session.winner_id ? '猜中了' : '时间到'}
               </h2>
               <p className="text-xs text-[#64708F] mt-1 font-mono">
                 正确答案: <strong className="text-sm font-bold text-[#2C3345]">{session.word}</strong>
@@ -1902,8 +1986,8 @@ export default function DrawPage() {
       {showClearConfirm && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#1D2230]/75 animate-fade-in">
           <div className="bg-white rounded-2xl p-5 max-w-xs w-full shadow-2xl border border-slate-200 text-center">
-            <h3 className="text-sm font-bold text-slate-900 mb-1.5">确认清空画板？</h3>
-            <p className="text-xs text-slate-500 mb-4">清空后笔迹将被重置，对方画板也将同步抹除。</p>
+            <h3 className="text-sm font-bold text-slate-900 mb-1.5">清空画板？</h3>
+            <p className="text-xs text-slate-500 mb-4">双方画板将同步清空。</p>
             <div className="flex gap-2">
               <button
                 onClick={() => setShowClearConfirm(false)}

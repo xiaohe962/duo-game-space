@@ -118,7 +118,7 @@ export default function LobbyPage() {
     return (
       <div className="min-h-dvh flex flex-col items-center justify-center gap-3">
         <div className="w-8 h-8 rounded-full border-2 border-slate-300 border-t-blue-600 animate-spin" />
-        <p className="text-xs text-slate-500 font-mono">CONNECTING ROOM...</p>
+        <p className="text-xs text-slate-500 font-mono">连接中...</p>
       </div>
     );
   }
@@ -186,7 +186,7 @@ export default function LobbyPage() {
                 type="button"
                 onClick={reconnectNow}
                 className="ml-0.5 inline-flex items-center hover:text-white"
-                title="点击重试实时连接"
+                title="重试"
               >
                 <RefreshCw className="w-2.5 h-2.5" />
               </button>
@@ -202,8 +202,8 @@ export default function LobbyPage() {
             <Link2 className="w-4 h-4 text-[#545E79] shrink-0" />
             <span>
               {room?.status === 'closed'
-                ? '上一房间已结束，可前往配对页重新匹配。'
-                : '尚未完成双人配对。'}
+                ? '上一房间已结束。'
+                : '未配对。'}
             </span>
           </div>
           <Link
@@ -219,7 +219,7 @@ export default function LobbyPage() {
         <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
           <span>
-            未检测到 Supabase 环境变量，当前处于本地演示模式，跨设备无法联机同步。请在 <code className="font-mono">.env.local</code> 或部署平台补充配置后重新构建。
+            本地演示模式，跨设备无法联机。
           </span>
         </div>
       )}
@@ -262,7 +262,7 @@ export default function LobbyPage() {
                     e.stopPropagation();
                     setActiveInfoKey(mod.id);
                   }}
-                  title={`查看 ${mod.title} 详细玩法与简介`}
+                  title="玩法说明"
                   className="w-7 h-7 rounded-full bg-[#EEF3FD] hover:bg-[#D8E2FD] text-[#545E79] hover:text-[#2C3345] flex items-center justify-center border border-[#BDC6E3] transition-colors shrink-0 ml-1 active:scale-95"
                 >
                   <Info className="w-3.5 h-3.5" />

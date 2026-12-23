@@ -10,7 +10,7 @@ import {
   normalizeUsername,
   usernameToAuthEmail,
 } from '@/lib/supabase/client';
-import { pullRemoteRoomAIConfig, AIConfig } from '@/lib/ai/guessAI';
+import { pullRemoteRoomAIConfig, clearGeminiModelCaches, AIConfig } from '@/lib/ai/guessAI';
 
 type BroadcastHandler = (payload: any) => void;
 
@@ -1131,12 +1131,14 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         if (typeof window !== 'undefined' && cfg?.apiKey) {
           localStorage.setItem(`duo_room_ai_config_${pairCode}`, JSON.stringify(cfg));
           localStorage.setItem('duo_guess_ai_config', JSON.stringify(cfg));
+          clearGeminiModelCaches();
           window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: cfg }));
         }
       } else if (eventName === 'ROOM:AI_CONFIG_CLEAR') {
         if (typeof window !== 'undefined') {
           localStorage.removeItem(`duo_room_ai_config_${pairCode}`);
           localStorage.removeItem('duo_guess_ai_config');
+          clearGeminiModelCaches();
           window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: null }));
         }
       } else if (eventName === 'ROOM:PARTNER_LEFT') {
@@ -1221,6 +1223,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           const row = change?.new;
           if (row?.user_id === `room_ai_config_${pairCode}`) {
             pullRemoteRoomAIConfig(pairCode).then((cfg) => {
+              clearGeminiModelCaches();
               if (typeof window !== 'undefined') {
                 window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: cfg }));
               }

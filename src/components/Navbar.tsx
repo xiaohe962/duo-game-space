@@ -22,11 +22,11 @@ const GlobalSettingsModal = dynamic(() => import('@/components/common/GlobalSett
 });
 
 const CONNECTION_META = {
-  connected: { dot: 'bg-emerald-400', label: '已连接', title: '实时通道已连接' },
-  connecting: { dot: 'bg-amber-400 animate-pulse', label: '连接中', title: '正在建立实时联机通道' },
-  reconnecting: { dot: 'bg-amber-400 animate-pulse', label: '重连中', title: '实时通道断开，正在自动重连' },
-  error: { dot: 'bg-rose-400', label: '重试', title: '实时通道异常，点击立即重连' },
-  unconfigured: { dot: 'bg-slate-400', label: '本地模式', title: '未配置 Supabase 环境变量，当前仅本地演示' },
+  connected: { dot: 'bg-emerald-400', label: '已连接', title: '已连接' },
+  connecting: { dot: 'bg-amber-400 animate-pulse', label: '连接中', title: '连接中' },
+  reconnecting: { dot: 'bg-amber-400 animate-pulse', label: '重连中', title: '重连中' },
+  error: { dot: 'bg-rose-400', label: '重试', title: '连接异常，点击重试' },
+  unconfigured: { dot: 'bg-slate-400', label: '本地模式', title: '本地演示模式' },
 } as const;
 
 export function Navbar() {
@@ -112,7 +112,7 @@ export function Navbar() {
                 type="button"
                 onClick={() => router.push('/lobby')}
                 className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#3D465C] hover:bg-[#545E79] active:bg-[#2C3345] text-[#D8E2FD] text-xs font-semibold transition-colors touch-manipulation select-none cursor-pointer border border-[#545E79] shrink-0"
-                title="返回主页大厅"
+                title="返回主页"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 <span><span className="hidden sm:inline">返回</span>主页</span>
@@ -137,7 +137,7 @@ export function Navbar() {
             <button
               type="button"
               onClick={() => setShowGlobalSettings(true)}
-              title={account ? `@${account.username}（${nickname}）· 设置` : '设置'}
+              title="设置"
               className="flex items-center gap-1 px-2 py-1 rounded-md bg-[#3D465C] hover:bg-[#545E79] text-slate-100 text-[11px] font-mono border border-[#545E79] transition-colors max-w-[128px] sm:max-w-[172px]"
             >
               <AtSign className="w-3 h-3 text-[#BDC6E3] shrink-0" />
@@ -176,7 +176,7 @@ export function Navbar() {
             <button
               type="button"
               onClick={() => { setModalError(null); setShowSignOutModal(true); }}
-              title="退出房间 / 退出账号"
+              title="退出"
               className="p-1 rounded-md hover:bg-[#3D465C] text-slate-300 hover:text-red-400 transition-colors ml-0.5"
             >
               <LogOut className="w-3.5 h-3.5" />

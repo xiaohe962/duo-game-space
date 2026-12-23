@@ -109,7 +109,7 @@ export default function HomePage() {
     return (
       <div className="min-h-dvh flex flex-col items-center justify-center gap-3">
         <div className="w-8 h-8 rounded-full border-2 border-slate-300 border-t-blue-600 animate-spin" />
-        <p className="text-xs text-slate-500 font-mono">LOADING SESSION...</p>
+        <p className="text-xs text-slate-500 font-mono">加载中...</p>
       </div>
     );
   }
@@ -155,7 +155,7 @@ export default function HomePage() {
     try {
       await generateMatchCode();
       setCopiedMatch(false);
-      setNotice('已生成 2 分钟有效的临时匹配码，发送给对方即可连接');
+      setNotice('匹配码已生成');
     } catch (err: any) {
       setError(err?.message || '生成匹配码失败，请重试');
     } finally {
@@ -306,7 +306,7 @@ export default function HomePage() {
             {authTab === 'login' ? (
               <form onSubmit={handleLogin} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">唯一账号</label>
+                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">账号</label>
                   <input
                     type="text"
                     autoComplete="username"
@@ -319,12 +319,12 @@ export default function HomePage() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">登录密码</label>
+                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">密码</label>
                   <div className="relative">
                     <input
                       type={showPwd ? 'text' : 'password'}
                       autoComplete="current-password"
-                      placeholder="登录密码"
+                      placeholder="密码"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       className="w-full min-w-0 pl-3.5 pr-10 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345]"
@@ -352,7 +352,7 @@ export default function HomePage() {
             ) : (
               <form onSubmit={handleRegister} className="space-y-3.5">
                 <div>
-                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">设置唯一账号</label>
+                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">账号</label>
                   <input
                     type="text"
                     autoComplete="username"
@@ -366,7 +366,7 @@ export default function HomePage() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">显示昵称（支持中文）</label>
+                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">昵称</label>
                   <input
                     type="text"
                     placeholder="支持中文"
@@ -378,7 +378,7 @@ export default function HomePage() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">设置密码（至少 6 位）</label>
+                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">密码</label>
                   <div className="relative">
                     <input
                       type={showPwd ? 'text' : 'password'}
@@ -438,7 +438,6 @@ export default function HomePage() {
                     onClick={handleLeaveRoom}
                     disabled={submitting}
                     className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-60 text-[11px] font-medium text-amber-800"
-                    title="解除当前房间绑定并保留登录状态"
                   >
                     <Unlink className="w-3 h-3" />
                     退出房间
@@ -448,7 +447,6 @@ export default function HomePage() {
                   type="button"
                   onClick={handleSignOut}
                   className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#BDC6E3] bg-white hover:bg-slate-50 text-[11px] font-medium text-[#545E79]"
-                  title="仅退出本设备账号登录"
                 >
                   <LogOut className="w-3 h-3" />
                   退出账号
@@ -503,7 +501,7 @@ export default function HomePage() {
               <div className="space-y-4">
                 {hasActiveMatch && activeMatchCode ? (
                   <div className="p-4 rounded-xl bg-[#F7FAFE] border border-[#BDC6E3] text-center space-y-3">
-                    <p className="text-[11px] font-medium text-[#64708F]">发给对方（单次有效）</p>
+                    <p className="text-[11px] font-medium text-[#64708F]">单次有效</p>
                     <div className="text-2xl sm:text-3xl font-black font-mono tracking-[0.2em] sm:tracking-[0.28em] text-[#2C3345] select-all pl-[0.2em] sm:pl-[0.28em]">
                       {activeMatchCode.code}
                     </div>
@@ -525,18 +523,16 @@ export default function HomePage() {
                         onClick={handleGenerateMatch}
                         disabled={submitting}
                         className="px-3 py-2 rounded-xl border border-[#BDC6E3] bg-white hover:bg-[#EEF3FD] text-[#2C3345] text-xs font-semibold flex items-center justify-center gap-1"
-                        title="作废当前码并重新生成"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${submitting ? 'animate-spin' : ''}`} />
                         换新码
                       </button>
                     </div>
-                    <p className="text-[10px] text-[#64708F]">对方连接后自动进入大厅</p>
                   </div>
                 ) : (
                   <div className="space-y-3">
                     <p className="text-xs text-[#64708F] leading-relaxed">
-                      生成 <span className="font-bold text-[#2C3345]">2 分钟有效</span> 的 6 位一次性匹配码。
+                      6 位一次性匹配码，2 分钟有效。
                     </p>
                     <button
                       type="button"
@@ -562,7 +558,7 @@ export default function HomePage() {
             ) : (
               <form onSubmit={handleJoinMatch} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">对方生成的 6 位临时匹配码</label>
+                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">6 位匹配码</label>
                   <input
                     type="text"
                     inputMode="numeric"
@@ -599,12 +595,12 @@ export default function HomePage() {
         <div className="p-3 rounded-xl bg-white border border-[#BDC6E3] shadow-xs">
           <Palette className="w-4 h-4 mx-auto text-[#64708F] mb-1" />
           <p className="text-xs font-bold text-[#2C3345]">你画我猜</p>
-          <p className="text-[10px] text-[#64708F] mt-0.5">平板触控画板</p>
+          <p className="text-[10px] text-[#64708F] mt-0.5">实时画板</p>
         </div>
         <div className="p-3 rounded-xl bg-white border border-[#BDC6E3] shadow-xs">
           <Activity className="w-4 h-4 mx-auto text-[#545E79] mb-1" />
           <p className="text-xs font-bold text-[#2C3345]">动态空间</p>
-          <p className="text-[10px] text-[#64708F] mt-0.5">资产账本互动</p>
+          <p className="text-[10px] text-[#64708F] mt-0.5">日常与账本</p>
         </div>
       </div>
     </div>
