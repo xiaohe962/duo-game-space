@@ -10,9 +10,11 @@ interface ReactionCapsulesProps {
   currentUserId: string;
   onToggleReaction: (postId: string, emoji: string) => void;
   alignRight?: boolean;
+  compact?: boolean;
+  showTrigger?: boolean;
 }
 
-const PRESET_EMOJIS = ['❤️', '🌸', '👏', '🥺', '⚡', '🎉'];
+export const PRESET_EMOJIS = ['❤️', '🌸', '👏', '🥺', '⚡', '🎉'];
 
 export default function ReactionCapsules({
   postId,
@@ -20,6 +22,8 @@ export default function ReactionCapsules({
   currentUserId,
   onToggleReaction,
   alignRight = false,
+  compact = false,
+  showTrigger = true,
 }: ReactionCapsulesProps) {
   const [showPicker, setShowPicker] = useState(false);
 
@@ -47,28 +51,32 @@ export default function ReactionCapsules({
     setShowPicker(false);
   };
 
+  if (!showTrigger && emojiList.length === 0) return null;
+
   return (
-    <div className="flex items-center gap-1.5 flex-wrap pt-2 relative">
+    <div className={`flex items-center flex-wrap relative ${compact ? 'gap-1 pt-0.5' : 'gap-1.5 pt-2'}`}>
       {/* 已有表态胶囊 */}
       {emojiList.map(([emoji, data]) => (
         <button
           key={emoji}
           type="button"
           onClick={() => onToggleReaction(postId, emoji)}
-          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs transition-all border ${
+          className={`inline-flex items-center gap-1 rounded-full transition-all border ${
+            compact ? 'px-1.5 py-0.5 text-[11px] leading-none' : 'px-2.5 py-1 text-xs'
+          } ${
             data.hasReacted
-              ? 'bg-blue-50/80 border-blue-400 text-blue-700 font-bold scale-105 shadow-sm'
-              : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+              ? 'bg-blue-50/80 border-blue-400 text-blue-700 font-bold shadow-2xs'
+              : 'bg-white/90 border-[#BDC6E3]/80 text-[#545E79] hover:bg-white'
           }`}
           title={data.names.join(', ')}
         >
           <span>{emoji}</span>
-          <span className="font-mono text-[11px]">{data.count}</span>
+          <span className={`font-mono ${compact ? 'text-[10px]' : 'text-[11px]'}`}>{data.count}</span>
         </button>
       ))}
 
       {/* 展开 Emoji 选择面板按钮 */}
-      <div className="relative">
+      {showTrigger && <div className="relative">
         <button
           type="button"
           onClick={() => setShowPicker(!showPicker)}
@@ -97,7 +105,7 @@ export default function ReactionCapsules({
             })}
           </div>
         )}
-      </div>
+      </div>}
     </div>
   );
 }

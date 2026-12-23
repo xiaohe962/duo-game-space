@@ -41,6 +41,7 @@ import {
   ChevronDown,
   ChevronUp,
   Loader2,
+  Undo2,
 } from 'lucide-react';
 const GlobalSettingsModal = dynamic(() => import('@/components/common/GlobalSettingsModal'), {
   ssr: false,
@@ -93,7 +94,9 @@ export default function GuessPage() {
   const [showAISettings, setShowAISettings] = useState(false);
   const [aiModelName, setAiModelName] = useState<string>('未配置');
   const [showAIAssistant, setShowAIAssistant] = useState(true);
-  const [aiLoading, setAILoading] = useState(false);
+  const [aiAction, setAiAction] = useState<'recommend' | 'hint' | 'offtrack' | null>(null);
+  const aiLoading = aiAction !== null;
+  const questionInputRef = useRef<HTMLInputElement | null>(null);
   const [aiWordsLoading, setAiWordsLoading] = useState(false);
   const [aiRecommendations, setAiRecommendations] = useState<
     Array<{ question: string; rationale: string }> | null
@@ -278,6 +281,7 @@ export default function GuessPage() {
       rev?: number;
       session?: GuessSession | null;
       question?: GuessQuestion;
+      deletedQuestionId?: string;
       record?: GuessRecord;
       reset?: boolean;
       sound?: 'ding' | 'victory';
@@ -297,18 +301,26 @@ export default function GuessPage() {
         setQuestions([]);
         setRecords([]);
       }
+      if (payload.deletedQuestionId) {
+        const delId = payload.deletedQuestionId;
+        setQuestions((prev) => prev.filter((q) => q.id !== delId));
+        setFactChecks((prev) => {
+          if (!(delId in prev)) return prev;
+          const next = { ...prev };
+          delete next[delId];
+          return next;
+        });
+      }
       if (payload.question) {
         const incomingQ = payload.question;
         setQuestions((prev) => {
-          const idx = prev.findIndex(
-            (q) => q.id === incomingQ.id || q.question_number === incomingQ.question_number
-          );
+          const idx = prev.findIndex((q) => q.id === incomingQ.id);
           if (idx >= 0) {
             const next = [...prev];
             next[idx] = incomingQ;
             return next;
           }
-          return [...prev, incomingQ];
+          return [...prev, incomingQ].sort((a, b) => a.question_number - b.question_number);
         });
       }
       if (payload.record) {
@@ -334,7 +346,7 @@ export default function GuessPage() {
 
       if (table === 'guess_questions' && row?.id && curSession?.id === row.session_id) {
         setQuestions((prev) => {
-          const idx = prev.findIndex((q) => q.id === row.id || q.question_number === row.question_number);
+          const idx = prev.findIndex((q) => q.id === row.id);
           if (idx >= 0) {
             const next = [...prev];
             next[idx] = { ...next[idx], ...row };
@@ -392,6 +404,7 @@ export default function GuessPage() {
   const broadcastDelta = (delta: {
     session?: GuessSession | null;
     question?: GuessQuestion;
+    deletedQuestionId?: string;
     record?: GuessRecord;
     reset?: boolean;
     sound?: 'ding' | 'victory';
@@ -446,11 +459,15 @@ export default function GuessPage() {
     if (!qText || !session) return;
     setSubmitting(true);
 
+    const nextNumber =
+      questions.length > 0
+        ? Math.max(...questions.map((item) => item.question_number || 0)) + 1
+        : 1;
     const newQ: GuessQuestion = {
       id: createUuid(),
       session_id: session.id,
       pair_code: pairCode || '',
-      question_number: questions.length + 1,
+      question_number: nextNumber,
       text: qText,
       answer: null,
       answered_at: null,
@@ -482,6 +499,48 @@ export default function GuessPage() {
         .update({ questions_count: nextQuestions.length })
         .eq('id', session.id);
       if (sErr) console.warn('更新提问计数失败:', sErr.message);
+    }
+  };
+
+  const fillQuestionInput = useCallback((text: string) => {
+    setQuestionInput(text);
+    requestAnimationFrame(() => {
+      const el = questionInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(text.length, text.length);
+      }
+    });
+  }, []);
+
+  const handleRecallQuestion = async (q: GuessQuestion) => {
+    if (!session || q.answer) return;
+    const nextQuestions = questions.filter((item) => item.id !== q.id);
+    const nextSession = { ...session, questions_count: nextQuestions.length };
+
+    setQuestions(nextQuestions);
+    setSession(nextSession);
+    setFactChecks((prev) => {
+      if (!(q.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[q.id];
+      return next;
+    });
+    fillQuestionInput(q.text);
+
+    soundEffects.playPop();
+    broadcastDelta({ session: nextSession, deletedQuestionId: q.id });
+
+    if (isSupabaseConfigured && isValidUuid(q.id)) {
+      const { error: delErr } = await supabase.from('guess_questions').delete().eq('id', q.id);
+      if (delErr) console.warn('撤回提问失败:', delErr.message);
+      if (isValidUuid(session.id)) {
+        const { error: sErr } = await supabase
+          .from('guess_sessions')
+          .update({ questions_count: nextQuestions.length })
+          .eq('id', session.id);
+        if (sErr) console.warn('更新提问计数失败:', sErr.message);
+      }
     }
   };
 
@@ -660,7 +719,7 @@ export default function GuessPage() {
       setShowAISettings(true);
       return;
     }
-    setAILoading(true);
+    setAiAction('recommend');
     try {
       const res = await generateQuestionRecommendations({
         theme: session?.theme || '通用',
@@ -670,7 +729,7 @@ export default function GuessPage() {
     } catch (err: any) {
       alert(err.message || 'AI 推荐失败');
     } finally {
-      setAILoading(false);
+      setAiAction(null);
     }
   };
 
@@ -680,7 +739,7 @@ export default function GuessPage() {
       setShowAISettings(true);
       return;
     }
-    setAILoading(true);
+    setAiAction('hint');
     try {
       const res = await generateStageHint({
         theme: session?.theme || '通用',
@@ -690,13 +749,13 @@ export default function GuessPage() {
     } catch (err: any) {
       alert(err.message || 'AI 提示生成失败');
     } finally {
-      setAILoading(false);
+      setAiAction(null);
     }
   };
 
   // 猜词人：请求偏航评估
   const handleEvaluateOffTrack = async () => {
-    setAILoading(true);
+    setAiAction('offtrack');
     try {
       const res = await evaluateOffTrackWarning({
         theme: session?.theme || '通用',
@@ -706,7 +765,7 @@ export default function GuessPage() {
     } catch (err: any) {
       alert(err.message || '评估失败');
     } finally {
-      setAILoading(false);
+      setAiAction(null);
     }
   };
 
@@ -714,11 +773,15 @@ export default function GuessPage() {
   const handleProvideHint = async (hintText: string) => {
     const text = hintText.trim();
     if (!text || !session) return;
+    const nextNumber =
+      questions.length > 0
+        ? Math.max(...questions.map((item) => item.question_number || 0)) + 1
+        : 1;
     const hintQ: GuessQuestion = {
       id: createUuid(),
       session_id: session.id,
       pair_code: pairCode || '',
-      question_number: questions.length + 1,
+      question_number: nextNumber,
       text: `💡 线索提示：${text}`,
       answer: 'yes',
       answered_at: new Date().toISOString(),
@@ -1190,9 +1253,22 @@ export default function GuessPage() {
                               </span>
                             )}
                             {!q.answer && (
-                              <span className="px-2 py-0.5 rounded-md bg-[#EEF3FD] text-[#64708F] text-[10px] font-mono shrink-0 border border-[#BDC6E3]/60">
-                                WAITING
-                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {!isMaster && !q.text.startsWith('💡 线索提示') && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRecallQuestion(q)}
+                                    className="px-2 py-0.5 rounded-md bg-white hover:bg-rose-50 text-[#545E79] hover:text-rose-600 text-[10px] font-medium border border-[#BDC6E3] hover:border-rose-200 flex items-center gap-0.5 transition-colors active:scale-95"
+                                    title="撤回并填入输入框"
+                                  >
+                                    <Undo2 className="w-3 h-3" />
+                                    <span>撤回</span>
+                                  </button>
+                                )}
+                                <span className="px-2 py-0.5 rounded-md bg-[#EEF3FD] text-[#64708F] text-[10px] font-mono border border-[#BDC6E3]/60">
+                                  WAITING
+                                </span>
+                              </div>
                             )}
                           </div>
 
@@ -1333,8 +1409,12 @@ export default function GuessPage() {
                           disabled={aiLoading}
                           className="px-2.5 py-1 rounded-lg bg-white border border-[#BDC6E3] hover:border-[#545E79] text-[11px] font-medium text-[#545E79] flex items-center gap-1 shadow-2xs active:scale-95"
                         >
-                          <Lightbulb className="w-3 h-3 text-[#545E79]" />
-                          <span>推荐下一问</span>
+                          {aiAction === 'recommend' ? (
+                            <Loader2 className="w-3 h-3 animate-spin text-[#545E79]" />
+                          ) : (
+                            <Lightbulb className="w-3 h-3 text-[#545E79]" />
+                          )}
+                          <span>{aiAction === 'recommend' ? '思考中...' : '推荐下一问'}</span>
                         </button>
                         <button
                           type="button"
@@ -1342,8 +1422,12 @@ export default function GuessPage() {
                           disabled={aiLoading}
                           className="px-2.5 py-1 rounded-lg bg-white border border-[#BDC6E3] hover:border-[#545E79] text-[11px] font-medium text-[#545E79] flex items-center gap-1 shadow-2xs active:scale-95"
                         >
-                          <Compass className="w-3 h-3 text-[#545E79]" />
-                          <span>阶段提示</span>
+                          {aiAction === 'hint' ? (
+                            <Loader2 className="w-3 h-3 animate-spin text-[#545E79]" />
+                          ) : (
+                            <Compass className="w-3 h-3 text-[#545E79]" />
+                          )}
+                          <span>{aiAction === 'hint' ? '思考中...' : '阶段提示'}</span>
                         </button>
                         <button
                           type="button"
@@ -1351,8 +1435,12 @@ export default function GuessPage() {
                           disabled={aiLoading}
                           className="px-2.5 py-1 rounded-lg bg-white border border-[#BDC6E3] hover:border-[#545E79] text-[11px] font-medium text-[#545E79] flex items-center gap-1 shadow-2xs active:scale-95"
                         >
-                          <AlertTriangle className="w-3 h-3 text-[#545E79]" />
-                          <span>偏航评估</span>
+                          {aiAction === 'offtrack' ? (
+                            <Loader2 className="w-3 h-3 animate-spin text-[#545E79]" />
+                          ) : (
+                            <AlertTriangle className="w-3 h-3 text-[#545E79]" />
+                          )}
+                          <span>{aiAction === 'offtrack' ? '评估中...' : '偏航评估'}</span>
                         </button>
                       </div>
                     </div>
@@ -1368,7 +1456,7 @@ export default function GuessPage() {
                             <button
                               key={i}
                               type="button"
-                              onClick={() => setQuestionInput(rec.question)}
+                              onClick={() => fillQuestionInput(rec.question)}
                               className="p-2 rounded-lg bg-white border border-[#BDC6E3] hover:border-[#545E79] text-left transition-all group shadow-2xs"
                             >
                               <span className="text-[11px] font-semibold text-[#2C3345] group-hover:text-[#545E79] block">
@@ -1428,6 +1516,7 @@ export default function GuessPage() {
                     className="flex gap-2"
                   >
                     <input
+                      ref={questionInputRef}
                       type="text"
                       disabled={submitting}
                       placeholder="输入是非问题..."
@@ -1450,7 +1539,7 @@ export default function GuessPage() {
                       <button
                         key={idx}
                         type="button"
-                        onClick={() => handleAskQuestion(qq)}
+                        onClick={() => fillQuestionInput(qq)}
                         className="text-[11px] px-2.5 py-1 rounded-lg bg-[#EEF3FD] text-[#545E79] hover:bg-[#D8E2FD] border border-[#BDC6E3] transition-colors"
                       >
                         + {qq}

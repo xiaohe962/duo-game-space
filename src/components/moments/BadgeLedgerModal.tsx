@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { AssetType, BadgeBalance, BadgeLog, BadgeType, LegacyBadgeType } from '@/lib/types';
-import { X, Wallet, Plus, Minus, Sparkles, Send, AlertCircle } from 'lucide-react';
+import { X, Wallet, Plus, Sparkles, Send, AlertCircle } from 'lucide-react';
 import confetti from 'canvas-confetti';
 
 export type LedgerTab = 'balances' | 'logs' | 'adjust';
@@ -16,10 +16,9 @@ export interface AssetConfigItem {
   bg: string;
   border: string;
   activeChip: string;
-  defaultAmount: number;
-  minAmount: number;
+  stepAmount: number;
+  stepLabel: string;
   maxAmount: number;
-  quickAmounts: { label: string; value: number }[];
   scaleHint?: string;
   legacy?: false;
 }
@@ -46,17 +45,10 @@ export const ASSET_CONFIG: Record<AssetType, AssetConfigItem> = {
     bg: 'bg-amber-50',
     border: 'border-amber-200',
     activeChip: 'border-amber-600 bg-amber-600 text-white',
-    defaultAmount: 1000,
-    minAmount: 1,
+    stepAmount: 1000,
+    stepLabel: '1k',
     maxAmount: 1000000,
-    quickAmounts: [
-      { label: '1k', value: 1000 },
-      { label: '2k', value: 2000 },
-      { label: '5k', value: 5000 },
-      { label: '10k', value: 10000 },
-      { label: '50k', value: 50000 },
-    ],
-    scaleHint: '1 ~ 1,000,000',
+    scaleHint: '正加负减（±1,000,000）',
   },
   meow_card: {
     name: '喵喵卡',
@@ -67,17 +59,10 @@ export const ASSET_CONFIG: Record<AssetType, AssetConfigItem> = {
     bg: 'bg-indigo-50',
     border: 'border-indigo-200',
     activeChip: 'border-indigo-600 bg-indigo-600 text-white',
-    defaultAmount: 1,
-    minAmount: 1,
+    stepAmount: 1,
+    stepLabel: '1',
     maxAmount: 999,
-    quickAmounts: [
-      { label: '1', value: 1 },
-      { label: '2', value: 2 },
-      { label: '3', value: 3 },
-      { label: '5', value: 5 },
-      { label: '10', value: 10 },
-    ],
-    scaleHint: '1 ~ 999',
+    scaleHint: '正加负减（±999）',
   },
   flower: {
     name: '小红花',
@@ -88,17 +73,10 @@ export const ASSET_CONFIG: Record<AssetType, AssetConfigItem> = {
     bg: 'bg-rose-50',
     border: 'border-rose-200',
     activeChip: 'border-rose-600 bg-rose-600 text-white',
-    defaultAmount: 1,
-    minAmount: 1,
+    stepAmount: 1,
+    stepLabel: '1',
     maxAmount: 999,
-    quickAmounts: [
-      { label: '1', value: 1 },
-      { label: '2', value: 2 },
-      { label: '5', value: 5 },
-      { label: '10', value: 10 },
-      { label: '20', value: 20 },
-    ],
-    scaleHint: '1 ~ 999',
+    scaleHint: '正加负减（±999）',
   },
 };
 
@@ -238,8 +216,7 @@ export default function BadgeLedgerModal({
   const [tab, setTab] = useState<LedgerTab>('balances');
   const [selectedTarget, setSelectedTarget] = useState<'partner' | 'self'>('partner');
   const [selectedAsset, setSelectedAsset] = useState<AssetType>('meow_coin');
-  const [amount, setAmount] = useState<number | string>(ASSET_CONFIG.meow_coin.defaultAmount);
-  const [direction, setDirection] = useState<1 | -1>(1);
+  const [deltaInput, setDeltaInput] = useState<string>('0');
   const [reason, setReason] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -249,8 +226,7 @@ export default function BadgeLedgerModal({
     const initialAsset: AssetType = defaultAssetType ?? 'meow_coin';
     const initialTab: LedgerTab = defaultTab ?? (prefilledPostId ? 'adjust' : 'balances');
     setSelectedAsset(initialAsset);
-    setAmount(ASSET_CONFIG[initialAsset].defaultAmount);
-    setDirection(1);
+    setDeltaInput('0');
     setReason('');
     setSelectedTarget('partner');
     setTab(initialTab);
@@ -270,22 +246,50 @@ export default function BadgeLedgerModal({
 
   const targetUserId = selectedTarget === 'partner' ? partnerUserId : userId;
   const targetCurrentBalance = getBalanceCount(targetUserId, selectedAsset);
-  const parsedAmount = typeof amount === 'number' ? amount : parseInt(amount, 10);
-  const safePositiveAmount = Number.isFinite(parsedAmount)
-    ? Math.min(activeCfg.maxAmount, Math.max(activeCfg.minAmount, parsedAmount))
-    : activeCfg.defaultAmount;
-  const willClampToZero = direction < 0 && safePositiveAmount > targetCurrentBalance;
+  const rawParsed = deltaInput === '' || deltaInput === '-' || deltaInput === '+'
+    ? 0
+    : parseInt(deltaInput, 10);
+  const numericDelta = Number.isFinite(rawParsed)
+    ? Math.max(-activeCfg.maxAmount, Math.min(activeCfg.maxAmount, rawParsed))
+    : 0;
+  const willClampToZero = numericDelta < 0 && Math.abs(numericDelta) > targetCurrentBalance;
 
   const handleSelectAsset = (type: AssetType) => {
     setSelectedAsset(type);
-    setAmount(ASSET_CONFIG[type].defaultAmount);
+    setDeltaInput('0');
+  };
+
+  const handleStepDelta = (step: number) => {
+    const next = Math.max(-activeCfg.maxAmount, Math.min(activeCfg.maxAmount, numericDelta + step));
+    setDeltaInput(String(next));
+  };
+
+  const handleDeltaInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const cleaned = e.target.value.replace(/[^\d+-]/g, '');
+    if (cleaned === '' || cleaned === '-' || cleaned === '+') {
+      setDeltaInput(cleaned);
+      return;
+    }
+    const sign = cleaned.startsWith('-') ? '-' : '';
+    const digits = cleaned.replace(/[+-]/g, '');
+    if (!digits) {
+      setDeltaInput(sign);
+      return;
+    }
+    const parsed = parseInt(sign + digits, 10);
+    if (!Number.isFinite(parsed)) {
+      setDeltaInput('0');
+      return;
+    }
+    const clamped = Math.max(-activeCfg.maxAmount, Math.min(activeCfg.maxAmount, parsed));
+    setDeltaInput(String(clamped));
   };
 
   const handleAdjustSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const finalAmount = safePositiveAmount;
-    const finalDelta = direction * finalAmount;
-    const finalReason = reason.trim() || (direction > 0 ? '发放' : '扣除');
+    if (numericDelta === 0) return;
+    const finalDelta = numericDelta;
+    const finalReason = reason.trim() || (finalDelta > 0 ? '发放' : '扣除');
 
     setSubmitting(true);
     const receiverId = selectedTarget === 'partner' ? partnerUserId : userId;
@@ -307,8 +311,7 @@ export default function BadgeLedgerModal({
       }
 
       setReason('');
-      setAmount(activeCfg.defaultAmount);
-      setDirection(1);
+      setDeltaInput('0');
       setTab('logs');
     } catch (err) {
       console.error('更新资产失败:', err);
@@ -562,7 +565,7 @@ export default function BadgeLedgerModal({
                         : 'border-slate-200 text-slate-600 hover:bg-slate-50'
                     }`}
                   >
-                    {direction > 0 ? '发放给' : '扣除自'} {partnerNickname}
+                    {numericDelta < 0 ? '扣除自' : '发放给'} {partnerNickname}
                   </button>
                   <button
                     type="button"
@@ -573,7 +576,7 @@ export default function BadgeLedgerModal({
                         : 'border-slate-200 text-slate-600 hover:bg-slate-50'
                     }`}
                   >
-                    {direction > 0 ? '发放给自己' : '扣除自己'} ({nickname})
+                    {numericDelta < 0 ? '扣除自己' : '发放给自己'} ({nickname})
                   </button>
                 </div>
               </div>
@@ -619,82 +622,37 @@ export default function BadgeLedgerModal({
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="flex items-center gap-1.5 flex-1 min-w-[140px]">
-                    <button
-                      type="button"
-                      onClick={() => setDirection(1)}
-                      className={`flex-1 py-2 rounded-xl text-xs font-mono font-bold border transition-all flex items-center justify-center gap-1 ${
-                        direction === 1
-                          ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
-                          : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-white'
-                      }`}
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>增加</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDirection(-1)}
-                      className={`flex-1 py-2 rounded-xl text-xs font-mono font-bold border transition-all flex items-center justify-center gap-1 ${
-                        direction === -1
-                          ? 'bg-rose-600 border-rose-600 text-white shadow-xs'
-                          : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-white'
-                      }`}
-                    >
-                      <Minus className="w-3.5 h-3.5" />
-                      <span>扣除</span>
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0 bg-slate-50 px-2 py-1 rounded-xl border border-slate-200">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={amount}
-                      onChange={(e) => {
-                        const val = e.target.value.replace(/[^\d]/g, '');
-                        if (val === '') {
-                          setAmount('');
-                        } else {
-                          const parsed = parseInt(val, 10);
-                          if (!isNaN(parsed)) {
-                            setAmount(Math.min(activeCfg.maxAmount, Math.max(0, parsed)));
-                          }
-                        }
-                      }}
-                      onBlur={() => {
-                        const parsed = typeof amount === 'number' ? amount : parseInt(amount, 10);
-                        if (!Number.isFinite(parsed) || parsed < activeCfg.minAmount) {
-                          setAmount(activeCfg.defaultAmount);
-                        }
-                      }}
-                      aria-label="数量"
-                      className={`${selectedAsset === 'meow_coin' ? 'w-24 sm:w-20' : 'w-16 sm:w-14'} min-w-0 text-center font-mono font-bold text-base sm:text-sm bg-white border border-slate-200 rounded-md py-1 focus:outline-none focus:ring-1 focus:ring-slate-900`}
-                    />
-                  </div>
-                </div>
-
-                {/* 快捷数量芯片 */}
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-[10px] text-slate-400 shrink-0">快捷:</span>
-                  {activeCfg.quickAmounts.map((q) => {
-                    const selected = safePositiveAmount === q.value && amount !== '';
-                    return (
-                      <button
-                        key={q.value}
-                        type="button"
-                        onClick={() => setAmount(q.value)}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-semibold border transition-all ${
-                          selected
-                            ? activeCfg.activeChip
-                            : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-white hover:border-slate-300'
-                        }`}
-                      >
-                        {direction > 0 ? '+' : '-'}{q.label}
-                      </button>
-                    );
-                  })}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleStepDelta(-activeCfg.stepAmount)}
+                    className="px-3.5 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-mono font-bold transition-all active:scale-95 shrink-0"
+                  >
+                    -{activeCfg.stepLabel}
+                  </button>
+                  <input
+                    type="text"
+                    inputMode="text"
+                    value={deltaInput}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onChange={handleDeltaInputChange}
+                    placeholder="0"
+                    aria-label="变动数量（正数增加，负数扣除）"
+                    className={`flex-1 min-w-0 text-center font-mono font-bold text-base sm:text-sm bg-white border rounded-xl py-2 px-3 focus:outline-none focus:ring-2 transition-colors ${
+                      numericDelta > 0
+                        ? 'border-emerald-300 text-emerald-700 focus:ring-emerald-500'
+                        : numericDelta < 0
+                        ? 'border-rose-300 text-rose-700 focus:ring-rose-500'
+                        : 'border-slate-200 text-slate-700 focus:ring-slate-900'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleStepDelta(activeCfg.stepAmount)}
+                    className="px-3.5 py-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 text-xs font-mono font-bold transition-all active:scale-95 shrink-0"
+                  >
+                    +{activeCfg.stepLabel}
+                  </button>
                 </div>
 
                 {/* 扣除超出当前余额时的友好提示 */}
@@ -725,14 +683,18 @@ export default function BadgeLedgerModal({
 
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || numericDelta === 0}
                 className="w-full py-2.5 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-slate-300 text-white text-xs font-bold shadow-md transition-all flex items-center justify-center gap-1.5 active:scale-98"
               >
                 <Send className="w-3.5 h-3.5" />
                 <span>
                   {submitting
                     ? '提交中...'
-                    : `确认${direction > 0 ? '发放' : '扣除'} ${formatAssetCount(safePositiveAmount, selectedAsset, false)} ${activeCfg.name}`}
+                    : numericDelta === 0
+                    ? '请输入非零数量'
+                    : numericDelta > 0
+                    ? `确认发放 +${formatAssetCount(numericDelta, selectedAsset, false)} ${activeCfg.name}`
+                    : `确认扣除 -${formatAssetCount(Math.abs(numericDelta), selectedAsset, false)} ${activeCfg.name}`}
                 </span>
               </button>
             </form>

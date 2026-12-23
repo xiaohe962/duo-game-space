@@ -364,14 +364,105 @@ export interface GeminiModelInfo {
 const EXCLUDED_GEMINI_MODEL_RE =
   /(embedding|embed|aqa|imagen|veo|lyria|tts|audio|whisper|speech|realtime|live|native-audio|robotics|computer-use|deep-research|learnlm|nano-banana|-image|image-gen|image-preview|tuning)/i;
 
+interface GeminiModelCaps {
+  useJsonMime: boolean;
+  useGenerationConfig: boolean;
+  useThinkingZero: boolean;
+}
+
+const GEMINI_CACHE_STORAGE_KEY = 'duo_gemini_model_cache_v1';
+const LLM_TIMEOUT_MS = 15000;
+const MODEL_LIST_TIMEOUT_MS = 8000;
+
 const resolvedGeminiModelCache = new Map<string, string>();
 const fallbackGeminiModelCache = new Map<string, string>();
 const discoveredGeminiModelsCache = new Map<string, string[]>();
+const geminiModelCapsCache = new Map<string, GeminiModelCaps>();
+let geminiCacheHydrated = false;
+
+function hydrateGeminiCaches(): void {
+  if (geminiCacheHydrated || typeof window === 'undefined') return;
+  geminiCacheHydrated = true;
+  try {
+    const raw = localStorage.getItem(GEMINI_CACHE_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed?.resolved && typeof parsed.resolved === 'object') {
+      for (const [k, v] of Object.entries(parsed.resolved)) {
+        if (typeof v === 'string' && v) resolvedGeminiModelCache.set(k, v);
+      }
+    }
+    if (parsed?.fallback && typeof parsed.fallback === 'object') {
+      for (const [k, v] of Object.entries(parsed.fallback)) {
+        if (typeof v === 'string' && v) fallbackGeminiModelCache.set(k, v);
+      }
+    }
+    if (parsed?.caps && typeof parsed.caps === 'object') {
+      for (const [k, v] of Object.entries(parsed.caps)) {
+        const c = v as Partial<GeminiModelCaps>;
+        if (
+          typeof c?.useJsonMime === 'boolean' &&
+          typeof c?.useGenerationConfig === 'boolean' &&
+          typeof c?.useThinkingZero === 'boolean'
+        ) {
+          geminiModelCapsCache.set(k, {
+            useJsonMime: c.useJsonMime,
+            useGenerationConfig: c.useGenerationConfig,
+            useThinkingZero: c.useThinkingZero,
+          });
+        }
+      }
+    }
+  } catch {}
+}
+
+function persistGeminiCaches(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const payload = {
+      resolved: Object.fromEntries(resolvedGeminiModelCache.entries()),
+      fallback: Object.fromEntries(fallbackGeminiModelCache.entries()),
+      caps: Object.fromEntries(geminiModelCapsCache.entries()),
+    };
+    localStorage.setItem(GEMINI_CACHE_STORAGE_KEY, JSON.stringify(payload));
+  } catch {}
+}
 
 export function clearGeminiModelCaches(): void {
   resolvedGeminiModelCache.clear();
   fallbackGeminiModelCache.clear();
   discoveredGeminiModelsCache.clear();
+  geminiModelCapsCache.clear();
+  geminiCacheHydrated = true;
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.removeItem(GEMINI_CACHE_STORAGE_KEY);
+    } catch {}
+  }
+}
+
+function supportsZeroThinkingBudget(modelId: string): boolean {
+  const lower = modelId.toLowerCase();
+  if (lower.includes('thinking') || lower.includes('pro')) return false;
+  return /^gemini-(?:2\.5-flash|flash-latest|flash-lite-latest)/.test(lower);
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, init);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error(`AI 请求超时（${Math.round(timeoutMs / 1000)}s），请重试或切换更快的模型`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function getGeminiCacheKey(origin: string, apiVersion: string, apiKey: string): string {
@@ -386,7 +477,7 @@ function scoreGeminiModel(id: string): number {
   const lower = id.toLowerCase();
   let score = lower.startsWith('gemini-') ? 1000 : 0;
   if (lower.includes('flash') && !lower.includes('flash-lite') && !lower.includes('flash-8b')) score += 300;
-  else if (lower.includes('flash-lite') || lower.includes('flash-8b')) score += 240;
+  else if (lower.includes('flash-lite') || lower.includes('flash-8b')) score += 270;
   else if (lower.includes('pro')) score += 180;
   else score += 100;
   const ver = lower.match(/^gemini-(\d+(?:\.\d+)?)/);
@@ -409,6 +500,7 @@ interface ParsedGeminiError {
   isModelUnavailable: boolean;
   isResponseMimeUnsupported: boolean;
   isConfigArgUnsupported: boolean;
+  isThinkingConfigUnsupported: boolean;
   isRegionBlocked: boolean;
   isInvalidApiKey: boolean;
   isQuotaExceeded: boolean;
@@ -432,9 +524,13 @@ function parseGeminiError(status: number, rawText: string, attemptedModel?: stri
   const isResponseMimeUnsupported =
     status === 400 &&
     /responsemimetype|response_mime_type|json mode|json output|unknown name.*response|structured output/i.test(rawMessage);
+  const isThinkingConfigUnsupported =
+    status === 400 &&
+    /thinking|thinkingconfig|thinking_config|thinkingbudget|thinking_budget/i.test(rawMessage);
   const isConfigArgUnsupported =
     status === 400 &&
-    /generationconfig|generation_config|temperature|unknown name/i.test(rawMessage);
+    !isThinkingConfigUnsupported &&
+    /generationconfig|generation_config|temperature|maxoutputtokens|max_output_tokens|unknown name/i.test(rawMessage);
   const isRegionBlocked = /user location is not supported|location is not supported/i.test(lower);
   const isInvalidApiKey =
     /api.?key.*(not valid|invalid|expired|missing|not found)|api_key_invalid/i.test(rawMessage) ||
@@ -449,7 +545,7 @@ function parseGeminiError(status: number, rawText: string, attemptedModel?: stri
   }
   return {
     status, rawMessage, errorStatus, isModelUnavailable, isResponseMimeUnsupported,
-    isConfigArgUnsupported, isRegionBlocked, isInvalidApiKey, isQuotaExceeded,
+    isConfigArgUnsupported, isThinkingConfigUnsupported, isRegionBlocked, isInvalidApiKey, isQuotaExceeded,
     isZeroQuotaModel, suggestedModel,
   };
 }
@@ -481,7 +577,7 @@ export async function listGeminiModels(params: { apiKey: string; baseUrl?: strin
   for (let page = 0; page < 5; page++) {
     const qs = new URLSearchParams({ key: apiKey, pageSize: '100' });
     if (pageToken) qs.set('pageToken', pageToken);
-    const res = await fetch(`${origin}/${apiVersion}/models?${qs.toString()}`);
+    const res = await fetchWithTimeout(`${origin}/${apiVersion}/models?${qs.toString()}`, {}, MODEL_LIST_TIMEOUT_MS);
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       throw new Error(formatGeminiErrorMessage(parseGeminiError(res.status, errText)));
@@ -520,7 +616,14 @@ function extractGeminiText(data: any): string {
 /**
  * 统一大模型纯前端请求分发器
  */
-async function callLLM(systemPrompt: string, userPrompt: string, temperature = 0.7): Promise<string> {
+async function callLLM(
+  systemPrompt: string,
+  userPrompt: string,
+  temperature = 0.7,
+  options?: { maxTokens?: number; timeoutMs?: number }
+): Promise<string> {
+  const maxTokens = options?.maxTokens;
+  const timeoutMs = options?.timeoutMs ?? LLM_TIMEOUT_MS;
   const config = getAIConfig();
 
   if (!config.apiKey || config.provider === 'none') {
@@ -532,22 +635,29 @@ async function callLLM(systemPrompt: string, userPrompt: string, temperature = 0
     const baseUrl = (config.baseUrl || 'https://api.deepseek.com').replace(/\/+$/, '');
     const endpoint = `${baseUrl}/chat/completions`;
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.apiKey}`,
+    const bodyPayload: Record<string, any> = {
+      model: config.model || 'deepseek-chat',
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      temperature,
+      response_format: { type: 'json_object' },
+    };
+    if (maxTokens) bodyPayload.max_tokens = maxTokens;
+
+    const res = await fetchWithTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${config.apiKey}`,
+        },
+        body: JSON.stringify(bodyPayload),
       },
-      body: JSON.stringify({
-        model: config.model || 'deepseek-chat',
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-        temperature,
-        response_format: { type: 'json_object' },
-      }),
-    });
+      timeoutMs
+    );
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -565,6 +675,7 @@ async function callLLM(systemPrompt: string, userPrompt: string, temperature = 0
 
   // 2. Google Gemini REST 接口
   if (config.provider === 'gemini') {
+    hydrateGeminiCaches();
     const apiKey = sanitizeApiKey(config.apiKey);
     const { origin, apiVersion } = normalizeGeminiBaseUrl(config.baseUrl);
     const configuredModel = normalizeGeminiModel(config.model);
@@ -573,7 +684,7 @@ async function callLLM(systemPrompt: string, userPrompt: string, temperature = 0
 
     const invokeGenerate = async (
       modelId: string,
-      opts: { useJsonMime: boolean; useGenerationConfig: boolean }
+      opts: GeminiModelCaps
     ): Promise<{ ok: true; text: string } | { ok: false; err: ParsedGeminiError }> => {
       const body: Record<string, any> = {
         contents: [
@@ -591,14 +702,25 @@ async function callLLM(systemPrompt: string, userPrompt: string, temperature = 0
       if (opts.useGenerationConfig) {
         const genConfig: Record<string, any> = { temperature };
         if (opts.useJsonMime) genConfig.responseMimeType = 'application/json';
+        if (opts.useThinkingZero) {
+          genConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
+        if (maxTokens) {
+          // 兼容可能仍开启思考的模型，避免思考 token 占用导致 JSON 截断
+          genConfig.maxOutputTokens = opts.useThinkingZero ? maxTokens : Math.max(maxTokens * 3, 1024);
+        }
         body.generationConfig = genConfig;
       }
       const endpoint = `${origin}/${apiVersion}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        },
+        timeoutMs
+      );
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
         return { ok: false, err: parseGeminiError(res.status, errText, modelId) };
@@ -619,12 +741,36 @@ async function callLLM(systemPrompt: string, userPrompt: string, temperature = 0
     const invokeWithConfigFallback = async (
       modelId: string
     ): Promise<{ ok: true; text: string } | { ok: false; err: ParsedGeminiError }> => {
-      let res = await invokeGenerate(modelId, { useJsonMime: true, useGenerationConfig: true });
-      if (!res.ok && res.err.isResponseMimeUnsupported) {
-        res = await invokeGenerate(modelId, { useJsonMime: false, useGenerationConfig: true });
+      const capsKey = `${origin}|${apiVersion}|${modelId}`;
+      const cachedCaps = geminiModelCapsCache.get(capsKey);
+      let opts: GeminiModelCaps = cachedCaps
+        ? { ...cachedCaps }
+        : {
+            useJsonMime: true,
+            useGenerationConfig: true,
+            useThinkingZero: supportsZeroThinkingBudget(modelId),
+          };
+      let changed = false;
+
+      let res = await invokeGenerate(modelId, opts);
+      if (!res.ok && opts.useThinkingZero && res.err.isThinkingConfigUnsupported) {
+        opts = { ...opts, useThinkingZero: false };
+        changed = true;
+        res = await invokeGenerate(modelId, opts);
       }
-      if (!res.ok && res.err.isConfigArgUnsupported) {
-        res = await invokeGenerate(modelId, { useJsonMime: false, useGenerationConfig: false });
+      if (!res.ok && opts.useJsonMime && res.err.isResponseMimeUnsupported) {
+        opts = { ...opts, useJsonMime: false };
+        changed = true;
+        res = await invokeGenerate(modelId, opts);
+      }
+      if (!res.ok && opts.useGenerationConfig && res.err.isConfigArgUnsupported) {
+        opts = { useJsonMime: false, useGenerationConfig: false, useThinkingZero: false };
+        changed = true;
+        res = await invokeGenerate(modelId, opts);
+      }
+      if (res.ok && (changed || !cachedCaps)) {
+        geminiModelCapsCache.set(capsKey, opts);
+        persistGeminiCaches();
       }
       return res;
     };
@@ -651,19 +797,22 @@ async function callLLM(systemPrompt: string, userPrompt: string, temperature = 0
       enqueue(configuredModel);
     } else {
       const cachedResolved = resolvedGeminiModelCache.get(cacheKey);
-      if (cachedResolved) enqueue(cachedResolved);
-      try {
-        const ids = await loadDiscoveredIds();
-        for (const id of ids) enqueue(id);
-      } catch (err: any) {
-        if (queue.length === 0) throw err;
+      if (cachedResolved) {
+        enqueue(cachedResolved);
+      } else {
+        try {
+          const ids = await loadDiscoveredIds();
+          for (const id of ids) enqueue(id);
+        } catch (err: any) {
+          if (queue.length === 0) throw err;
+        }
       }
       if (queue.length === 0) {
         throw new Error('当前 Gemini API Key 下未找到支持 generateContent 的可用文本模型，请在设置中手动填写模型名称或改用 DeepSeek。');
       }
     }
 
-    let discoveredAttempted = !configuredModel;
+    let discoveredAttempted = !configuredModel && !resolvedGeminiModelCache.has(cacheKey);
     let lastErr: ParsedGeminiError | null = null;
     let lastModel = '';
     const maxAttempts = 6;
@@ -681,6 +830,7 @@ async function callLLM(systemPrompt: string, userPrompt: string, temperature = 0
         } else if (candidate !== configuredModel) {
           fallbackGeminiModelCache.set(`${cacheKey}|${configuredModel}`, candidate);
         }
+        persistGeminiCaches();
         return outcome.text;
       }
 
@@ -696,9 +846,11 @@ async function callLLM(systemPrompt: string, userPrompt: string, temperature = 0
 
       if (candidate === resolvedGeminiModelCache.get(cacheKey)) {
         resolvedGeminiModelCache.delete(cacheKey);
+        persistGeminiCaches();
       }
       if (configuredModel && candidate === fallbackGeminiModelCache.get(`${cacheKey}|${configuredModel}`)) {
         fallbackGeminiModelCache.delete(`${cacheKey}|${configuredModel}`);
+        persistGeminiCaches();
       }
 
       if (outcome.err.suggestedModel) {
@@ -767,7 +919,7 @@ ${qaHistory}
   ]
 }`;
 
-  const jsonStr = await callLLM(systemPrompt, userPrompt, 0.7);
+  const jsonStr = await callLLM(systemPrompt, userPrompt, 0.7, { maxTokens: 320 });
   const parsed = JSON.parse(jsonStr);
   const list = parsed.questions || [];
   return {
@@ -799,7 +951,7 @@ ${qaHistory}
   "hint": "目前的提问主要集中在物理外观，可以尝试询问它的功能用途或使用频次。"
 }`;
 
-  const jsonStr = await callLLM(systemPrompt, userPrompt, 0.7);
+  const jsonStr = await callLLM(systemPrompt, userPrompt, 0.7, { maxTokens: 180 });
   const parsed = JSON.parse(jsonStr);
   return {
     direction: String(parsed.direction || '特征探索'),
@@ -847,7 +999,8 @@ export async function evaluateOffTrackWarning(params: {
   theme: string;
   questions: Array<{ text: string; answer?: string | null }>;
 }): Promise<AIOffTrackResult> {
-  if (!isAIConfigured()) {
+  const answeredCount = params.questions.filter((q) => !!q.answer).length;
+  if (!isAIConfigured() || answeredCount < 2) {
     return heuristicOffTrack(params.questions);
   }
 
@@ -866,7 +1019,7 @@ ${qaHistory}
 }`;
 
   try {
-    const jsonStr = await callLLM(systemPrompt, userPrompt, 0.3);
+    const jsonStr = await callLLM(systemPrompt, userPrompt, 0.3, { maxTokens: 140 });
     const parsed = JSON.parse(jsonStr);
     const valid = ['effective', 'possible_off_track', 'insufficient_info'];
     const status = valid.includes(parsed.status) ? parsed.status : 'insufficient_info';
@@ -904,7 +1057,7 @@ export async function generateWordCandidates(params: {
   ]
 }`;
 
-  const jsonStr = await callLLM(systemPrompt, userPrompt, 0.85);
+  const jsonStr = await callLLM(systemPrompt, userPrompt, 0.85, { maxTokens: 380 });
   const parsed = JSON.parse(jsonStr);
   const list = parsed.words || parsed.candidates || [];
   return list.slice(0, count).map((item: any) => ({
@@ -937,7 +1090,7 @@ export async function verifyQuestionFact(params: {
   "explanation": "简要事实依据（30字以内）"
 }`;
 
-  const jsonStr = await callLLM(systemPrompt, userPrompt, 0.2);
+  const jsonStr = await callLLM(systemPrompt, userPrompt, 0.2, { maxTokens: 140 });
   const parsed = JSON.parse(jsonStr);
   const valid = ['yes', 'no', 'uncertain'];
   const suggestedAnswer = valid.includes(parsed.suggestedAnswer) ? parsed.suggestedAnswer : 'uncertain';
@@ -995,7 +1148,7 @@ export async function generateDrawWordCandidates(params: {
   ]
 }`;
 
-  const jsonStr = await callLLM(systemPrompt, userPrompt, 0.85);
+  const jsonStr = await callLLM(systemPrompt, userPrompt, 0.85, { maxTokens: 420 });
   const parsed = JSON.parse(jsonStr);
   const list = parsed.words || parsed.candidates || [];
 

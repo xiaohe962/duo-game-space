@@ -26,6 +26,7 @@ import {
   Palette,
   Sparkles,
   Smile,
+  SmilePlus,
   ChevronDown,
 } from 'lucide-react';
 import BadgeLedgerModal, {
@@ -36,7 +37,7 @@ import BadgeLedgerModal, {
   isSameUserInRoom,
 } from '@/components/moments/BadgeLedgerModal';
 import DoodleModal from '@/components/moments/DoodleModal';
-import ReactionCapsules from '@/components/moments/ReactionCapsules';
+import ReactionCapsules, { PRESET_EMOJIS } from '@/components/moments/ReactionCapsules';
 import QuickStatusBar from '@/components/moments/QuickStatusBar';
 
 // 解析支持单图、多图 JSON 数组或分隔符格式
@@ -210,6 +211,7 @@ export default function MomentsPage() {
   const [selectedMood, setSelectedMood] = useState<string | null>(null); // 允许空心情
   const [showMoodMenu, setShowMoodMenu] = useState(false);
   const [showQuickStatus, setShowQuickStatus] = useState(false);
+  const [emojiPickerPostId, setEmojiPickerPostId] = useState<string | null>(null);
   const [replyingTo, setReplyingTo] = useState<CouplePost | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -897,24 +899,12 @@ export default function MomentsPage() {
     }
   };
 
-  // 6. 快捷状态打卡
-  const handleSelectQuickStatus = async (icon: string, text: string) => {
+  // 6. 快捷状态打卡（0ms 乐观上屏 + 即时广播 + 后台并发持久化）
+  const handleSelectQuickStatus = (icon: string, text: string) => {
     if (!pairCode) return;
-    const statusPostContent = `打卡状态：${icon} ${text}`;
-
-    if (isSupabaseConfigured) {
-      try {
-        await supabase.from('user_status').upsert({
-          user_id: userId,
-          pair_code: pairCode,
-          status_icon: icon,
-          status_text: text,
-          updated_at: new Date().toISOString(),
-        });
-      } catch (_) {}
-    }
-
+    const nowIso = new Date().toISOString();
     const newId = createUuid();
+    const statusPostContent = `打卡状态：${icon} ${text}`;
 
     const newPost: CouplePost = {
       id: newId,
@@ -924,26 +914,43 @@ export default function MomentsPage() {
       content: statusPostContent,
       mood: icon,
       post_type: 'status',
-      created_at: new Date().toISOString(),
+      created_at: nowIso,
     };
 
-    const nextPosts = [...posts, newPost];
-    setPosts(nextPosts);
-    persistPostsCache(pairCode, nextPosts);
+    // A. 立即关闭抽屉、乐观更新列表与反馈，消除网络阻塞
+    setShowQuickStatus(false);
+    setPosts((prev) => {
+      const next = [...prev, newPost];
+      persistPostsCache(pairCode, next);
+      return next;
+    });
+    setTimeout(() => scrollToBottom(true), 40);
+    soundEffects.playDing();
+    try {
+      confetti({ particleCount: 24, spread: 50, origin: { y: 0.7 }, ticks: 100 });
+    } catch (_) {}
 
-    // 广播状态打卡与新消息
+    // B. 立即通过单频道广播状态与新动态
     sendBroadcast('MOMENTS:STATUS_UPDATE', {
       user_id: userId,
       pair_code: pairCode,
       status_icon: icon,
       status_text: text,
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     });
     sendBroadcast('MOMENTS:NEW_POST', newPost);
 
+    // C. 后台并发持久化至 Supabase，不阻塞 UI
     if (isSupabaseConfigured) {
-      try {
-        await supabase.from('couple_posts').insert({
+      Promise.allSettled([
+        supabase.from('user_status').upsert({
+          user_id: userId,
+          pair_code: pairCode,
+          status_icon: icon,
+          status_text: text,
+          updated_at: nowIso,
+        }),
+        supabase.from('couple_posts').insert({
           id: newId,
           pair_code: pairCode,
           author_id: userId,
@@ -951,13 +958,18 @@ export default function MomentsPage() {
           content: statusPostContent,
           mood: icon,
           post_type: 'status',
+        }),
+      ]).then((results) => {
+        results.forEach((r, idx) => {
+          const label = idx === 0 ? '更新状态异常:' : '写入打卡动态异常:';
+          if (r.status === 'rejected') {
+            console.warn(label, r.reason);
+          } else if ((r.value as any)?.error) {
+            console.warn(label, (r.value as any).error.message);
+          }
         });
-      } catch (_) {}
+      });
     }
-
-    soundEffects.playDing();
-    setShowQuickStatus(false);
-    confetti({ particleCount: 30, spread: 50, origin: { y: 0.7 } });
   };
 
   // 7. 徽章增减入账（乐观秒级更新 + 双端广播 + 数据库持久化）
@@ -1176,8 +1188,8 @@ export default function MomentsPage() {
     >
       <div className="w-full max-w-3xl mx-auto h-full min-h-0 min-w-0 px-2 sm:px-4 pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] flex flex-col overflow-hidden">
       {/* 顶部紧凑看板：三大资产（喵喵币 / 喵喵卡 / 小红花）与对方状态，小屏自动换行防溢出 */}
-      <div className="bg-[#2C3345] rounded-xl px-2.5 sm:px-3 py-2 text-white border border-[#3D465C] shadow-xs flex flex-wrap items-center justify-between gap-y-2 gap-x-2 shrink-0">
-        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+      <div className="bg-[#2C3345] rounded-xl px-2 sm:px-2.5 py-1.5 text-white border border-[#3D465C] shadow-xs flex items-center justify-between gap-1.5 shrink-0 overflow-x-auto no-scrollbar">
+        <div className="flex items-center gap-1 shrink-0">
           {ACTIVE_ASSET_TYPES.map((assetType) => {
             const cfg = ASSET_CONFIG[assetType];
             const myCnt = getAssetCountForUser(userId, assetType);
@@ -1210,7 +1222,7 @@ export default function MomentsPage() {
         </div>
 
         {/* 对方实时状态 */}
-        <div className="text-[11px] font-mono text-slate-300 flex items-center gap-1.5 bg-[#3D465C] px-2 py-0.5 rounded-lg border border-[#545E79] ml-auto sm:ml-0 max-w-full min-w-0">
+        <div className="text-[11px] font-mono text-slate-300 flex items-center gap-1 bg-[#3D465C] px-2 py-0.5 rounded-lg border border-[#545E79] shrink-0 max-w-[140px] sm:max-w-[200px] min-w-0">
           <span className="text-slate-400 truncate max-w-[84px]">{partnerNickname}:</span>
           {partnerStatus ? (
             <span className="text-[#D8E2FD] font-semibold flex items-center gap-1 min-w-0">
@@ -1226,7 +1238,10 @@ export default function MomentsPage() {
       {/* 中间核心：QQ 式对话布局消息流（左侧对方，右侧自己） */}
       <div
         ref={chatScrollRef}
-        className="flex-1 min-h-0 min-w-0 w-full overflow-y-auto overscroll-contain px-1 sm:px-2 py-2 space-y-3 no-scrollbar"
+        onClick={() => {
+          if (emojiPickerPostId) setEmojiPickerPostId(null);
+        }}
+        className="flex-1 min-h-0 min-w-0 w-full overflow-y-auto overscroll-contain px-1 sm:px-2 py-1.5 no-scrollbar"
       >
         {hasMorePosts && posts.length > 0 && (
           <div className="flex justify-center pt-1 pb-2">
@@ -1264,170 +1279,254 @@ export default function MomentsPage() {
               }
             }
 
+            const prevPost = idx > 0 ? posts[idx - 1] : null;
+            const isSameSenderAsPrev =
+              !!prevPost &&
+              !showTimeDivider &&
+              prevPost.post_type !== 'status' &&
+              prevPost.author_id === post.author_id;
+            const isStatusPost = post.post_type === 'status';
+            const statusLabel = post.content.startsWith('打卡状态：')
+              ? post.content.slice('打卡状态：'.length).trim()
+              : post.content;
+            const hasText = Boolean(post.content && (post.content !== '[图片]' || images.length === 0));
+            const isPickerOpen = emojiPickerPostId === post.id;
+
             return (
-              <div key={post.id} id={`post-${post.id}`} className="space-y-1 transition-all duration-300">
+              <div
+                key={post.id}
+                id={`post-${post.id}`}
+                className={`${idx === 0 ? '' : isStatusPost || isSameSenderAsPrev ? 'mt-1' : 'mt-2.5'} transition-all duration-300`}
+              >
                 {showTimeDivider && (
-                  <div className="text-center py-1">
-                    <span className="text-[10px] font-mono text-slate-400 bg-slate-100/90 px-2.5 py-0.5 rounded-full shadow-2xs">
+                  <div className="text-center py-0.5 mb-1">
+                    <span className="text-[10px] font-mono text-slate-400 bg-white/70 px-2 py-0.5 rounded-full">
                       {formatChatTime(post.created_at)}
                     </span>
                   </div>
                 )}
 
-                {/* 气泡外层 */}
-                <div
-                  className={`flex flex-col ${isMine ? 'items-end' : 'items-start'} max-w-full`}
-                >
-                  {/* 发送者昵称 */}
-                  <span className="text-[10px] text-slate-400 font-mono mb-0.5 px-1">
-                    {post.author_nickname}
-                  </span>
-
-                  {/* 聊天气泡主体 */}
-                  <div
-                    className={`relative p-3 rounded-2xl shadow-xs transition-all max-w-[88%] sm:max-w-[78%] ${
-                      isMine
-                        ? 'bg-[#545E79] text-white rounded-tr-xs'
-                        : 'bg-white border border-[#BDC6E3] text-[#2C3345] rounded-tl-xs'
-                    }`}
-                  >
-                    {/* 心情角标（仅当有 mood 时显示） */}
-                    {post.mood && (
-                      <div
-                        className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full mb-1.5 font-medium ${
-                          isMine ? 'bg-[#3D465C] text-[#D8E2FD]' : 'bg-[#EEF3FD] text-[#545E79]'
-                        }`}
-                      >
-                        <span>{post.mood}</span>
-                      </div>
+                {isStatusPost ? (
+                  <div className="flex justify-center group">
+                    <div className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full bg-white/85 border border-[#BDC6E3]/80 text-[11px] text-[#545E79] shadow-2xs max-w-[92%]">
+                      <span className="font-semibold text-[#2C3345] shrink-0">
+                        {isMine ? '我' : post.author_nickname}
+                      </span>
+                      <span className="text-[#64708F] shrink-0">打卡</span>
+                      <span className="truncate font-medium text-[#2C3345]">{statusLabel}</span>
+                      {isMine && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeletePost(post.id)}
+                          className="ml-0.5 text-slate-400 hover:text-rose-500 transition-colors shrink-0 sm:opacity-0 sm:group-hover:opacity-100"
+                          title="删除打卡"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className={`flex flex-col ${isMine ? 'items-end' : 'items-start'} max-w-full group`}>
+                    {/* 仅在对方连续消息组的第一条显示昵称 */}
+                    {!isMine && !isSameSenderAsPrev && (
+                      <span className="text-[10px] text-slate-400 font-mono mb-0.5 px-1 leading-tight">
+                        {post.author_nickname}
+                      </span>
                     )}
 
-                    {/* 引用回复摘要（带缩略图 + 点击自动跳转定位至原消息） */}
-                    {parentPost && (() => {
-                      const parentImages = parentPost.image_url ? parseImages(parentPost.image_url) : [];
-                      const displayContent = parentPost.content === '[图片]' && parentImages.length > 0
-                        ? (parentImages.length > 1 ? `[${parentImages.length}张图片/涂鸦]` : '[图片/手绘涂鸦]')
-                        : parentPost.content || '[图片/涂鸦]';
+                    {/* 气泡与侧边快捷操作同行排列，减少无效垂直占位 */}
+                    <div
+                      className={`flex items-end gap-1 max-w-full ${
+                        isMine ? 'flex-row-reverse' : 'flex-row'
+                      }`}
+                    >
+                      <div
+                        className={`relative px-3 py-1.5 rounded-2xl shadow-xs transition-all max-w-[82%] sm:max-w-[76%] ${
+                          isMine
+                            ? `bg-[#545E79] text-white ${isSameSenderAsPrev ? 'rounded-r-lg' : 'rounded-tr-xs'}`
+                            : `bg-white border border-[#BDC6E3] text-[#2C3345] ${isSameSenderAsPrev ? 'rounded-l-lg' : 'rounded-tl-xs'}`
+                        }`}
+                      >
+                        {/* 紧凑单行引用回复摘要 */}
+                        {parentPost && (() => {
+                          const parentImages = parentPost.image_url ? parseImages(parentPost.image_url) : [];
+                          const displayContent = parentPost.content === '[图片]' && parentImages.length > 0
+                            ? (parentImages.length > 1 ? `[${parentImages.length}张图片/涂鸦]` : '[图片/手绘涂鸦]')
+                            : parentPost.content || '[图片/涂鸦]';
 
-                      return (
-                        <div
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleJumpToPost(parentPost.id);
-                          }}
-                          className={`text-xs p-2 rounded-lg border-l-2 mb-2 flex items-center justify-between gap-2 cursor-pointer transition-all active:scale-[0.98] hover:opacity-90 ${
-                            isMine
-                              ? 'bg-[#3D465C]/80 border-[#D8E2FD] text-[#D8E2FD] hover:bg-[#3D465C]'
-                              : 'bg-[#EEF3FD] border-[#545E79] text-[#2C3345] hover:bg-[#D8E2FD]/50'
-                          }`}
-                          title="定位原消息"
-                        >
-                          <div className="flex-1 min-w-0">
-                            <span className="font-bold mr-1 block text-[11px] opacity-80">
-                              @{parentPost.author_nickname}:
+                          return (
+                            <div
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleJumpToPost(parentPost.id);
+                              }}
+                              className={`text-[11px] px-2 py-1 rounded-md border-l-2 mb-1 flex items-center justify-between gap-1.5 cursor-pointer transition-all hover:opacity-90 ${
+                                isMine
+                                  ? 'bg-[#3D465C]/80 border-[#D8E2FD] text-[#D8E2FD] hover:bg-[#3D465C]'
+                                  : 'bg-[#EEF3FD] border-[#545E79] text-[#2C3345] hover:bg-[#D8E2FD]/50'
+                              }`}
+                              title="定位原消息"
+                            >
+                              <span className="truncate flex-1 min-w-0">
+                                <span className="font-bold opacity-85 mr-1">@{parentPost.author_nickname}:</span>
+                                {displayContent}
+                              </span>
+                              {parentImages.length > 0 && (
+                                <img
+                                  src={parentImages[0]}
+                                  alt="引用缩略图"
+                                  className="w-5 h-5 rounded object-cover border border-black/10 shrink-0"
+                                />
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        {/* 文本内容（心情图标内联在句首，不再单独占一行） */}
+                        {hasText ? (
+                          <p className="text-[13px] sm:text-sm whitespace-pre-wrap break-words leading-snug">
+                            {post.mood && (
+                              <span className="mr-1 text-sm leading-none align-baseline" aria-label="心情">
+                                {post.mood}
+                              </span>
+                            )}
+                            {post.content}
+                          </p>
+                        ) : (
+                          post.mood && (
+                            <span
+                              className={`inline-block text-[11px] px-1.5 py-0.5 rounded-full mb-1 ${
+                                isMine ? 'bg-[#3D465C] text-[#D8E2FD]' : 'bg-[#EEF3FD] text-[#545E79]'
+                              }`}
+                            >
+                              {post.mood}
                             </span>
-                            <span className="line-clamp-2">{displayContent}</span>
+                          )
+                        )}
+
+                        {/* 图片与涂鸦多图矩阵 */}
+                        {images.length > 0 && (
+                          <div
+                            className={`${hasText ? 'mt-1.5' : ''} gap-1 ${
+                              images.length === 1
+                                ? 'flex'
+                                : images.length === 2
+                                ? 'grid grid-cols-2'
+                                : 'grid grid-cols-3'
+                            }`}
+                          >
+                            {images.map((imgUrl, imgIdx) => (
+                              <div
+                                key={imgIdx}
+                                onClick={() => setPreviewImage(imgUrl)}
+                                className="relative rounded-lg overflow-hidden cursor-zoom-in bg-black/5 hover:opacity-90 transition-opacity border border-black/5"
+                              >
+                                <img
+                                  src={imgUrl}
+                                  alt="media"
+                                  className={`object-cover ${
+                                    images.length === 1
+                                      ? 'max-h-48 max-w-full rounded-lg'
+                                      : 'w-full h-20 sm:h-24 rounded-lg'
+                                  }`}
+                                />
+                              </div>
+                            ))}
                           </div>
-                          {parentImages.length > 0 && (
-                            <img
-                              src={parentImages[0]}
-                              alt="引用缩略图"
-                              className="w-8 h-8 rounded-md object-cover border border-black/10 shadow-xs shrink-0"
-                            />
+                        )}
+                      </div>
+
+                      {/* 侧边紧凑操作条（表情、引用、发放/删除） */}
+                      <div
+                        className={`relative flex items-center gap-0.5 shrink-0 pb-0.5 transition-opacity ${
+                          isPickerOpen
+                            ? 'opacity-100'
+                            : 'opacity-55 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100'
+                        }`}
+                      >
+                        <div className="relative">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEmojiPickerPostId((prev) => (prev === post.id ? null : post.id));
+                            }}
+                            className="p-1 rounded-md text-slate-400 hover:text-[#545E79] hover:bg-white/80 transition-colors"
+                            title="添加表情表态"
+                          >
+                            <SmilePlus className="w-3.5 h-3.5" />
+                          </button>
+
+                          {isPickerOpen && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className={`absolute ${isMine ? 'right-0' : 'left-0'} bottom-full mb-1 z-30 flex items-center gap-0.5 bg-white border border-[#BDC6E3] rounded-full px-1.5 py-0.5 shadow-lg animate-fade-in max-w-[calc(100vw-2rem)]`}
+                            >
+                              {PRESET_EMOJIS.map((emoji) => (
+                                <button
+                                  type="button"
+                                  key={emoji}
+                                  onClick={() => {
+                                    handleToggleReaction(post.id, emoji);
+                                    setEmojiPickerPostId(null);
+                                  }}
+                                  className="w-6 h-6 rounded-full flex items-center justify-center text-sm hover:bg-[#EEF3FD] hover:scale-110 transition-transform"
+                                >
+                                  {emoji}
+                                </button>
+                              ))}
+                            </div>
                           )}
                         </div>
-                      );
-                    })()}
 
-                    {/* 文本内容（仅在有实际用户输入文字时渲染，自动隐藏仅发图时的占位字符） */}
-                    {post.content && (post.content !== '[图片]' || images.length === 0) && (
-                      <p className="text-xs sm:text-sm whitespace-pre-wrap break-words leading-relaxed">
-                        {post.content}
-                      </p>
-                    )}
+                        <button
+                          type="button"
+                          onClick={() => handleStartReply(post)}
+                          className="p-1 rounded-md text-slate-400 hover:text-[#545E79] hover:bg-white/80 transition-colors"
+                          title="引用回复"
+                        >
+                          <MessageSquareReply className="w-3.5 h-3.5" />
+                        </button>
 
-                    {/* 图片与涂鸦多图矩阵 */}
-                    {images.length > 0 && (
-                      <div
-                        className={`mt-2 gap-1.5 ${
-                          images.length === 1
-                            ? 'flex'
-                            : images.length === 2
-                            ? 'grid grid-cols-2'
-                            : 'grid grid-cols-3'
-                        }`}
-                      >
-                        {images.map((imgUrl, imgIdx) => (
-                          <div
-                            key={imgIdx}
-                            onClick={() => setPreviewImage(imgUrl)}
-                            className="relative rounded-xl overflow-hidden cursor-zoom-in bg-black/5 hover:opacity-90 transition-opacity border border-black/5"
+                        {!isMine && (
+                          <button
+                            type="button"
+                            onClick={() => openAssetLedger({ tab: 'adjust', postId: post.id })}
+                            className="p-1 rounded-md text-slate-400 hover:text-amber-500 hover:bg-white/80 transition-colors"
+                            title="发放资产"
                           >
-                            <img
-                              src={imgUrl}
-                              alt="media"
-                              className={`object-cover ${
-                                images.length === 1
-                                  ? 'max-h-56 max-w-full rounded-xl'
-                                  : 'w-full h-24 sm:h-28 rounded-xl'
-                              }`}
-                            />
-                          </div>
-                        ))}
+                            <Award className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+
+                        {isMine && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeletePost(post.id)}
+                            className="p-1 rounded-md text-slate-400 hover:text-rose-500 hover:bg-white/80 transition-colors"
+                            title="删除消息"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
-                    )}
+                    </div>
+
+                    {/* 仅在已有表态时在气泡下渲染紧凑胶囊 */}
+                    <div className={`px-1 ${isMine ? 'flex justify-end' : 'flex justify-start'}`}>
+                      <ReactionCapsules
+                        postId={post.id}
+                        reactions={reactions}
+                        currentUserId={userId}
+                        onToggleReaction={handleToggleReaction}
+                        alignRight={isMine}
+                        compact
+                        showTrigger={false}
+                      />
+                    </div>
                   </div>
-
-                  {/* 气泡下方：快捷表态胶囊与操作 */}
-                  <div
-                    className={`flex items-center gap-2 mt-1 px-1 flex-wrap ${
-                      isMine ? 'justify-end' : 'justify-start'
-                    }`}
-                  >
-                    {/* 表情表态 */}
-                    <ReactionCapsules
-                      postId={post.id}
-                      reactions={reactions}
-                      currentUserId={userId}
-                      onToggleReaction={handleToggleReaction}
-                      alignRight={isMine}
-                    />
-
-                    {/* 快捷操作：引用回复 */}
-                    <button
-                      type="button"
-                      onClick={() => handleStartReply(post)}
-                      className="p-1 text-slate-400 hover:text-[#545E79] transition-colors"
-                      title="引用回复"
-                    >
-                      <MessageSquareReply className="w-3.5 h-3.5" />
-                    </button>
-
-                    {/* 若是对方发送，支持针对此动态发放资产 */}
-                    {!isMine && (
-                      <button
-                        type="button"
-                        onClick={() => openAssetLedger({ tab: 'adjust', postId: post.id })}
-                        className="p-1 text-slate-400 hover:text-amber-500 transition-colors"
-                        title="发放资产"
-                      >
-                        <Award className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-
-                    {/* 若是自己发送，支持删除 */}
-                    {isMine && (
-                      <button
-                        type="button"
-                        onClick={() => handleDeletePost(post.id)}
-                        className="p-1 text-slate-400 hover:text-red-500 transition-colors"
-                        title="删除消息"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
+                )}
               </div>
             );
           })
@@ -1435,7 +1534,7 @@ export default function MomentsPage() {
       </div>
 
       {/* 底部固定输入区（锁高 flex 布局底部 shrink-0，彻底隔离列表滚动） */}
-      <div className="relative z-20 w-full min-w-0 max-w-full bg-white/95 backdrop-blur-md rounded-2xl border border-[#BDC6E3] shadow-md p-2 sm:p-2.5 space-y-1.5 shrink-0 mt-1">
+      <div className="relative z-20 w-full min-w-0 max-w-full bg-white/95 backdrop-blur-md rounded-2xl border border-[#BDC6E3] shadow-md px-2 py-1.5 space-y-1 shrink-0 mt-1">
         {/* 引用回复提示条（带图片/涂鸦缩略图） */}
         {replyingTo && (() => {
           const replyingImages = replyingTo.image_url ? parseImages(replyingTo.image_url) : [];
@@ -1519,7 +1618,7 @@ export default function MomentsPage() {
         {/* 快捷打卡展开抽屉 */}
         {showQuickStatus && (
           <div className="w-full min-w-0 max-w-full pt-1 pb-1.5 border-b border-[#CAD4EE]/40 animate-fade-in">
-            <QuickStatusBar onSelectStatus={handleSelectQuickStatus} disabled={submitting} />
+            <QuickStatusBar onSelectStatus={handleSelectQuickStatus} />
           </div>
         )}
 
@@ -1613,7 +1712,7 @@ export default function MomentsPage() {
               }
             }}
             placeholder="发送消息..."
-            className="flex-1 min-w-0 max-h-28 min-h-[40px] py-2 px-3 rounded-xl border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345] resize-none overflow-y-auto leading-relaxed"
+            className="flex-1 min-w-0 max-h-28 min-h-[36px] py-1.5 px-3 rounded-xl border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345] resize-none overflow-y-auto leading-snug"
           />
 
           <button
