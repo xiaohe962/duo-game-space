@@ -215,7 +215,7 @@ export default function HomePage() {
   };
 
   return (
-    <div className="min-h-dvh max-w-md mx-auto px-4 py-8 md:py-14 flex flex-col justify-center">
+    <div className="min-h-dvh w-full min-w-0 max-w-md mx-auto px-4 py-8 md:py-12 flex flex-col justify-center">
       <div className="text-center mb-6">
         <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-[#545E79] text-white shadow-xl shadow-[#545E79]/20 mb-3 border border-[#64708F]">
           <Gamepad2 className="w-6 h-6 text-[#D8E2FD]" />
@@ -223,8 +223,8 @@ export default function HomePage() {
         <h1 className="text-2xl font-black text-[#2C3345] tracking-tight">DUOSPACE</h1>
         <p className="mt-1 text-xs text-[#545E79] font-mono font-medium">
           {isAuthenticated
-            ? '双人配对连接 · 两分钟临时匹配码'
-            : '双人极简互动空间 · 账号密码跨设备同步'}
+            ? '2 分钟临时匹配码配对'
+            : '双人互动空间'}
         </p>
       </div>
 
@@ -314,7 +314,7 @@ export default function HomePage() {
                     value={username}
                     onChange={(e) => setUsername(e.target.value.trim())}
                     maxLength={24}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-xs bg-[#F7FAFE] text-[#2C3345] font-mono"
+                    className="w-full min-w-0 px-3.5 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345] font-mono"
                   />
                 </div>
 
@@ -324,10 +324,10 @@ export default function HomePage() {
                     <input
                       type={showPwd ? 'text' : 'password'}
                       autoComplete="current-password"
-                      placeholder="请输入登录密码"
+                      placeholder="登录密码"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      className="w-full pl-3.5 pr-10 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-xs bg-[#F7FAFE] text-[#2C3345]"
+                      className="w-full min-w-0 pl-3.5 pr-10 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345]"
                     />
                     <button
                       type="button"
@@ -345,7 +345,7 @@ export default function HomePage() {
                   disabled={submitting}
                   className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs shadow-md transition-all flex items-center justify-center gap-1.5 active:scale-95"
                 >
-                  {submitting ? '正在登录...' : '登录并同步空间'}
+                  {submitting ? '登录中...' : '登录'}
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               </form>
@@ -356,24 +356,24 @@ export default function HomePage() {
                   <input
                     type="text"
                     autoComplete="username"
-                    placeholder="例如：xiaoyi_01（不区分大小写）"
+                    placeholder="xiaoyi_01"
                     value={username}
                     onChange={(e) => setUsername(e.target.value.replace(/[^a-zA-Z0-9_]/g, ''))}
                     maxLength={24}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-xs bg-[#F7FAFE] text-[#2C3345] font-mono"
+                    className="w-full min-w-0 px-3.5 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345] font-mono"
                   />
-                  <p className="text-[10px] text-[#64708F] mt-1">3~24 位英文字母、数字或下划线，任意设备凭此账号登录。</p>
+                  <p className="text-[10px] text-[#64708F] mt-1">3~24 位字母、数字或下划线</p>
                 </div>
 
                 <div>
                   <label className="block text-xs font-medium text-[#2C3345] mb-1.5">显示昵称（支持中文）</label>
                   <input
                     type="text"
-                    placeholder="例如：小益"
+                    placeholder="支持中文"
                     value={regNickname}
                     onChange={(e) => setRegNickname(e.target.value)}
                     maxLength={24}
-                    className="w-full px-3.5 py-2 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-xs bg-[#F7FAFE] text-[#2C3345]"
+                    className="w-full min-w-0 px-3.5 py-2 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345]"
                   />
                 </div>
 
@@ -383,10 +383,10 @@ export default function HomePage() {
                     <input
                       type={showPwd ? 'text' : 'password'}
                       autoComplete="new-password"
-                      placeholder="请输入登录密码"
+                      placeholder="至少 6 位"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      className="w-full pl-3.5 pr-10 py-2 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-xs bg-[#F7FAFE] text-[#2C3345]"
+                      className="w-full min-w-0 pl-3.5 pr-10 py-2 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345]"
                     />
                     <button
                       type="button"
@@ -404,10 +404,10 @@ export default function HomePage() {
                   <input
                     type={showPwd ? 'text' : 'password'}
                     autoComplete="new-password"
-                    placeholder="请再次输入密码"
+                    placeholder="再次输入密码"
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
-                    className="w-full px-3.5 py-2 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-xs bg-[#F7FAFE] text-[#2C3345]"
+                    className="w-full min-w-0 px-3.5 py-2 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345]"
                   />
                 </div>
 
@@ -416,7 +416,7 @@ export default function HomePage() {
                   disabled={submitting}
                   className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs shadow-md transition-all flex items-center justify-center gap-1.5 active:scale-95"
                 >
-                  {submitting ? '正在注册...' : '注册账号并继续'}
+                  {submitting ? '注册中...' : '注册'}
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               </form>
@@ -424,7 +424,7 @@ export default function HomePage() {
           </>
         ) : (
           <div className="space-y-5">
-            <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-[#EEF3FD] border border-[#BDC6E3]/70">
+            <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#EEF3FD] border border-[#BDC6E3]/70">
               <div className="min-w-0">
                 <p className="text-xs font-bold text-[#2C3345] truncate">{displayNickname}</p>
                 {account?.username && (
@@ -459,8 +459,8 @@ export default function HomePage() {
             {pairCode && !isPaired && (
               <div className={`p-2.5 rounded-xl border text-[11px] leading-relaxed ${room?.status === 'closed' ? 'bg-amber-50 border-amber-200 text-amber-900' : 'bg-[#F7FAFE] border-[#CAD4EE] text-[#545E79]'}`}>
                 {room?.status === 'closed'
-                  ? '上一房间已结束或对方已退出；你可以直接发起新匹配、输入新匹配码，或点击「退出房间」清理旧状态。'
-                  : `当前处于等待配对房间（#${pairCode}），可继续生成/刷新匹配码，或点击「退出房间」重新开始。`}
+                  ? '上一房间已结束，可直接重新匹配或退出房间。'
+                  : `等待配对中（#${pairCode}）`}
               </div>
             )}
 
@@ -503,8 +503,8 @@ export default function HomePage() {
               <div className="space-y-4">
                 {hasActiveMatch && activeMatchCode ? (
                   <div className="p-4 rounded-xl bg-[#F7FAFE] border border-[#BDC6E3] text-center space-y-3">
-                    <p className="text-[11px] font-medium text-[#64708F]">将此 6 位临时匹配码发给对方（单次有效）</p>
-                    <div className="text-3xl font-black font-mono tracking-[0.28em] text-[#2C3345] select-all pl-[0.28em]">
+                    <p className="text-[11px] font-medium text-[#64708F]">发给对方（单次有效）</p>
+                    <div className="text-2xl sm:text-3xl font-black font-mono tracking-[0.2em] sm:tracking-[0.28em] text-[#2C3345] select-all pl-[0.2em] sm:pl-[0.28em]">
                       {activeMatchCode.code}
                     </div>
                     <div className="flex items-center justify-center gap-1.5 text-xs font-mono text-amber-700 bg-amber-50 border border-amber-200 rounded-lg py-1 px-2.5 w-fit mx-auto">
@@ -531,12 +531,12 @@ export default function HomePage() {
                         换新码
                       </button>
                     </div>
-                    <p className="text-[10px] text-[#64708F]">对方连接成功后，本页面将自动跳转至大厅。</p>
+                    <p className="text-[10px] text-[#64708F]">对方连接后自动进入大厅</p>
                   </div>
                 ) : (
                   <div className="space-y-3">
                     <p className="text-xs text-[#64708F] leading-relaxed">
-                      生成一个 <span className="font-bold text-[#2C3345]">2 分钟有效</span> 的一次性 6 位数字匹配码。连接一次后立即失效，双方以后直接用各自账号登录即可重连。
+                      生成 <span className="font-bold text-[#2C3345]">2 分钟有效</span> 的 6 位一次性匹配码。
                     </p>
                     <button
                       type="button"
@@ -544,7 +544,7 @@ export default function HomePage() {
                       disabled={submitting}
                       className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs shadow-md transition-all flex items-center justify-center gap-1.5 active:scale-95"
                     >
-                      {submitting ? '正在生成...' : (activeMatchCode ? '匹配码已过期，重新生成' : '生成 2 分钟临时匹配码')}
+                      {submitting ? '生成中...' : (activeMatchCode ? '重新生成' : '生成匹配码')}
                       <RefreshCw className={`w-3.5 h-3.5 ${submitting ? 'animate-spin' : ''}`} />
                     </button>
                   </div>
@@ -555,7 +555,7 @@ export default function HomePage() {
                     href="/lobby"
                     className="block text-center text-[11px] font-medium text-[#545E79] hover:underline"
                   >
-                    暂不等待，先进入空间大厅看看 →
+                    先进入大厅 →
                   </Link>
                 )}
               </div>
@@ -571,16 +571,16 @@ export default function HomePage() {
                     placeholder="000000"
                     value={inputMatchCode}
                     onChange={(e) => setInputMatchCode(e.target.value.replace(/\D/g, ''))}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-center font-mono text-2xl tracking-[0.25em] bg-[#F7FAFE] text-[#2C3345] font-bold"
+                    className="w-full min-w-0 px-3 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-center font-mono text-xl sm:text-2xl tracking-[0.18em] sm:tracking-[0.25em] bg-[#F7FAFE] text-[#2C3345] font-bold"
                   />
-                  <p className="text-[10px] text-[#64708F] mt-1">匹配码有效期为 2 分钟，且连续输错 5 次将临时冷却 2 分钟。</p>
+                  <p className="text-[10px] text-[#64708F] mt-1">2 分钟有效 · 错 5 次冷却 2 分钟</p>
                 </div>
                 <button
                   type="submit"
                   disabled={submitting || inputMatchCode.length !== 6}
                   className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs shadow-md transition-all flex items-center justify-center gap-1.5 active:scale-95"
                 >
-                  {submitting ? '正在验证连接...' : '连接并进入空间'}
+                  {submitting ? '连接中...' : '连接'}
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               </form>

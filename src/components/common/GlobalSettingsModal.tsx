@@ -156,7 +156,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-900/60 backdrop-blur-xs animate-fade-in">
-      <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-[#BDC6E3] overflow-hidden">
+      <div className="bg-white rounded-2xl max-w-md w-full max-h-[90dvh] flex flex-col shadow-2xl border border-[#BDC6E3] overflow-hidden">
         {/* 标题栏 */}
         <div className="p-4 border-b border-[#BDC6E3]/60 flex items-center justify-between bg-[#F5F8FE]">
           <div className="flex items-center gap-2">
@@ -164,10 +164,8 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
               <Settings className="w-4 h-4 text-[#D8E2FD]" />
             </span>
             <div>
-              <h3 className="text-sm font-bold text-[#2C3345]">全局设置与房间共享 AI</h3>
-              <p className="text-[11px] text-[#64708F]">
-                {account ? `账号: @${account.username} · 跨设备自动同步` : (pairCode ? '双端实时共享设置' : '配置大模型 API Key 算力')}
-              </p>
+              <h3 className="text-sm font-bold text-[#2C3345]">设置</h3>
+              <p className="text-[11px] text-[#64708F]">账号与共享 AI</p>
             </div>
           </div>
           <button
@@ -180,9 +178,9 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
         </div>
 
         {/* 内容表单 */}
-        <div className="max-h-[78vh] overflow-y-auto">
+        <div className="flex-1 min-h-0 overflow-y-auto">
           <div className="px-5 pt-4 pb-3 border-b border-[#BDC6E3]/50 bg-[#F7FAFE] space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-bold text-[#2C3345]">
                 <User className="w-3.5 h-3.5 text-[#545E79]" />
                 <span>当前账号</span>
@@ -228,7 +226,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                   className="text-[11px] text-rose-600 hover:text-rose-700 font-medium flex items-center gap-1"
                 >
                   <LogOut className="w-3 h-3" />
-                  退出本机
+                  退出账号
                 </button>
               </div>
             </div>
@@ -244,7 +242,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 onChange={(e) => setEditNick(e.target.value)}
                 maxLength={24}
                 placeholder="修改显示昵称"
-                className="flex-1 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-xs bg-white text-[#2C3345] focus:outline-none focus:ring-1 focus:ring-[#545E79]"
+                className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-base sm:text-sm bg-white text-[#2C3345] focus:outline-none focus:ring-1 focus:ring-[#545E79]"
               />
               <button
                 type="button"
@@ -262,14 +260,12 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
             <div className="bg-[#EEF3FD] border border-[#BDC6E3] rounded-xl p-3 text-xs space-y-1">
               <div className="flex items-center justify-between font-bold text-[#2C3345]">
                 <div className="flex items-center gap-1.5 text-[#545E79]">
-                  <Users className="w-4 h-4 text-[#545E79]" />
-                  <span>房间双端共享机制已生效</span>
+                  <Users className="w-3.5 h-3.5 text-[#545E79]" />
+                  <span>房间双端共享</span>
                 </div>
                 {loadingRemote && <Loader2 className="w-3 h-3 animate-spin text-[#545E79]" />}
               </div>
-              <p className="text-[11px] text-[#64708F] leading-relaxed">
-                只要你或 {partnerNickname} 其中一人输入并保存，房间内的两位玩家即可直接调用 AI 使用全部智能功能（如你画我猜 AI 题库、二十问猜词查证等）。
-              </p>
+              <p className="text-[11px] text-[#64708F]">任一方保存后，与 {partnerNickname} 共享。</p>
               {updatedBy && (
                 <div className="pt-1 text-[11px] font-medium text-emerald-700 flex items-center gap-1">
                   <Check className="w-3.5 h-3.5 text-emerald-600" />
@@ -279,7 +275,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
             </div>
           ) : (
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-[11px] text-slate-500">
-              提示：进入双人配对房间后，所配置的 API Key 将自动同步给队友共享使用。
+              配对后自动共享给对方
             </div>
           )}
 
@@ -346,7 +342,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
               placeholder={provider === 'openai' ? 'sk-xxxxxxxxxxxxxxxx' : 'AIzaSyxxxxxxxxxxxx'}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
-              className="w-full px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-xs focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] font-mono text-[#2C3345]"
+              className="w-full min-w-0 px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] font-mono text-[#2C3345]"
               required
             />
           </div>
@@ -362,7 +358,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 placeholder={provider === 'openai' ? 'https://api.deepseek.com' : '默认官方端点'}
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
-                className="w-full px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-xs focus:outline-none focus:ring-1 focus:ring-[#545E79] bg-[#F7FAFE] font-mono text-[#2C3345]"
+                className="w-full min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-1 focus:ring-[#545E79] bg-[#F7FAFE] font-mono text-[#2C3345]"
               />
             </div>
             <div>
@@ -374,14 +370,14 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 placeholder={provider === 'openai' ? 'deepseek-chat' : 'gemini-2.5-flash'}
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
-                className="w-full px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-xs focus:outline-none focus:ring-1 focus:ring-[#545E79] bg-[#F7FAFE] font-mono text-[#2C3345]"
+                className="w-full min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-1 focus:ring-[#545E79] bg-[#F7FAFE] font-mono text-[#2C3345]"
               />
             </div>
           </div>
 
           <div className="flex items-center gap-1.5 text-[11px] text-[#64708F] bg-[#EEF3FD]/60 p-2.5 rounded-xl border border-[#BDC6E3]/40">
             <ShieldCheck className="w-4 h-4 text-[#545E79] shrink-0" />
-            <span>采用安全客户端直连，仅在房间内双方设备间同步共享，零第三方存储。</span>
+            <span>仅在房间双方设备间同步。</span>
           </div>
 
           {/* 操作按钮 */}
@@ -393,7 +389,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 className="px-3 py-2 rounded-xl text-rose-600 hover:bg-rose-50 text-xs font-medium flex items-center gap-1 transition-colors"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                清除共享
+                清除
               </button>
             ) : <div />}
 
@@ -411,10 +407,10 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
               >
                 {savedSuccess ? (
                   <>
-                    <Check className="w-3.5 h-3.5" /> 已同步保存
+                    <Check className="w-3.5 h-3.5" /> 已保存
                   </>
                 ) : (
-                  '保存并同步房间'
+                  '保存'
                 )}
               </button>
             </div>

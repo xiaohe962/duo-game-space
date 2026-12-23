@@ -8,10 +8,8 @@ import {
   HelpCircle,
   Palette,
   Activity,
-  AtSign,
   Link2,
   ArrowRight,
-  UserCheck,
   Info,
   X,
   Sparkles,
@@ -85,7 +83,7 @@ const MODULE_DETAILS: Record<string, ModuleInfo> = {
     icon: Activity,
     overview: '双人专属的私密朋友圈与日常留言备忘墙。支持图文混排、图片直传、剪贴板截图、手绘便签以及专属资产账本（喵喵币、喵喵卡、小红花）。',
     rules: [
-      '资产账本系统：内置🪙喵喵币（千级计量）、🎟️喵喵卡、🌸小红花，支持双方互相增减并记录详细收支流水。',
+      '资产账本：喵喵币、喵喵卡、小红花，支持双方互相增减与流水记录。',
       '多媒体与涂鸦：支持直接上传本地图片、在输入框直接粘贴截图（Ctrl+V），以及使用即兴手绘板涂鸦插入。',
       '楼中楼与表态：点击动态可引用回复展开对话树，底部支持快捷表态表情一键点赞。',
       '快捷状态打卡：一键打卡当前状态（在路上、学习中、晚安等），即时同步给对方。',
@@ -97,10 +95,8 @@ const MODULE_DETAILS: Record<string, ModuleInfo> = {
 export default function LobbyPage() {
   const router = useRouter();
   const {
-    account,
     pairCode,
     nickname,
-    role,
     room,
     isPaired,
     isLoading,
@@ -130,15 +126,15 @@ export default function LobbyPage() {
   const activeModule = activeInfoKey ? MODULE_DETAILS[activeInfoKey] : null;
 
   return (
-    <div className="max-w-4xl mx-auto px-3 sm:px-4 py-3 sm:py-5 space-y-3 sm:space-y-4">
+    <div className="w-full min-w-0 max-w-4xl mx-auto px-3 sm:px-4 py-3 sm:py-5 space-y-3 sm:space-y-4">
       {/* 顶部超紧凑深色状态条：减少无用信息，释放视觉面积 */}
       <div className="rounded-xl bg-[#2C3345] border border-[#3D465C] px-3.5 py-2.5 text-white shadow-xs flex flex-wrap items-center justify-between gap-2.5">
         {/* 左侧：昵称搭档与在线状态 */}
-        <div className="flex items-center gap-2">
-          <div className="flex items-center gap-1.5 text-xs sm:text-sm font-bold tracking-tight">
-            <span>{nickname}</span>
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 text-xs sm:text-sm font-bold tracking-tight min-w-0">
+            <span className="truncate max-w-[120px]">{nickname}</span>
             <span className="text-slate-400 font-mono">&</span>
-            <span className="text-[#D8E2FD]">{partnerNickname}</span>
+            <span className="text-[#D8E2FD] truncate max-w-[120px]">{partnerNickname}</span>
           </div>
 
           <div
@@ -176,14 +172,14 @@ export default function LobbyPage() {
             />
             <span>
               {connectionStatus === 'connected'
-                ? '实时已连接'
+                ? '已连接'
                 : connectionStatus === 'connecting'
-                ? '通道连接中'
+                ? '连接中'
                 : connectionStatus === 'reconnecting'
-                ? '自动重连中'
+                ? '重连中'
                 : connectionStatus === 'error'
-                ? '连接异常'
-                : '本地演示模式'}
+                ? '异常'
+                : '本地模式'}
             </span>
             {(connectionStatus === 'error' || connectionStatus === 'reconnecting') && (
               <button
@@ -198,21 +194,6 @@ export default function LobbyPage() {
           </div>
         </div>
 
-        {/* 右侧：账号与身份 */}
-        <div className="flex items-center gap-2">
-          <div className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#3D465C] text-[#D8E2FD] border border-[#545E79] text-[11px] font-mono">
-            <UserCheck className="w-3 h-3 text-[#BDC6E3]" />
-            <span>{role === 'host' ? '房主' : '队员'}</span>
-          </div>
-
-          <div
-            title={account ? `当前账号 @${account.username}` : '当前登录身份'}
-            className="flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#3D465C] text-slate-200 text-xs font-mono border border-[#545E79]"
-          >
-            <AtSign className="w-3 h-3 text-[#BDC6E3]" />
-            <span className="font-bold text-[#D8E2FD]">{account?.username || nickname}</span>
-          </div>
-        </div>
       </div>
 
       {!isPaired && (
@@ -221,15 +202,15 @@ export default function LobbyPage() {
             <Link2 className="w-4 h-4 text-[#545E79] shrink-0" />
             <span>
               {room?.status === 'closed'
-                ? '对方已退出或当前房间已结束，可前往配对页退出上一房间并重新生成/输入匹配码。'
-                : '当前尚未完成双人配对，可前往配对页生成或输入 2 分钟临时匹配码。'}
+                ? '上一房间已结束，可前往配对页重新匹配。'
+                : '尚未完成双人配对。'}
             </span>
           </div>
           <Link
             href="/"
             className="px-3 py-1 rounded-lg bg-[#545E79] hover:bg-[#3D465C] text-white text-[11px] font-semibold transition-colors shrink-0"
           >
-            去配对连接
+            去配对
           </Link>
         </div>
       )}
@@ -293,7 +274,7 @@ export default function LobbyPage() {
                 href={mod.href}
                 className="mt-3 pt-2.5 border-t border-[#CAD4EE]/40 flex items-center justify-between text-xs font-semibold text-[#545E79] group-hover:text-[#2C3345] transition-colors"
               >
-                <span className="font-mono text-[11px]">进入板块</span>
+                <span className="font-mono text-[11px]">进入</span>
                 <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-1 transition-transform" />
               </Link>
             </div>
@@ -315,7 +296,7 @@ export default function LobbyPage() {
                 </div>
                 <div>
                   <h3 className="text-xs sm:text-sm font-bold text-[#2C3345]">
-                    {activeModule.title} · 玩法与规则介绍
+                    {activeModule.title}
                   </h3>
                   <span className="text-[10px] text-[#64708F] font-mono">
                     {activeModule.subtitle}
@@ -358,7 +339,7 @@ export default function LobbyPage() {
 
               {/* 战术与玩法小贴士 */}
               <div className="p-3 rounded-xl bg-[#EEF3FD] border border-[#BDC6E3] text-[#3D465C]">
-                <span className="font-bold text-[11px] block mb-0.5">💡 玩法贴士：</span>
+                <span className="font-bold text-[11px] block mb-0.5">贴士</span>
                 <span className="text-[11px] leading-normal">{activeModule.tips}</span>
               </div>
             </div>
@@ -376,7 +357,7 @@ export default function LobbyPage() {
                 href={activeModule.href}
                 className="px-4 py-1.5 rounded-lg bg-[#545E79] hover:bg-[#3D465C] text-white text-xs font-semibold shadow-xs flex items-center gap-1 active:scale-95 transition-all"
               >
-                <span>立即进入体验</span>
+                <span>进入</span>
                 <ArrowRight className="w-3 h-3" />
               </Link>
             </div>

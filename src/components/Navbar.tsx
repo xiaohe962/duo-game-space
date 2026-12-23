@@ -94,8 +94,8 @@ export function Navbar() {
 
   return (
     <>
-      <header className="sticky top-0 z-40 bg-[#2C3345] border-b border-[#3D465C] text-slate-100 shadow-xs transition-all">
-        <div className="max-w-6xl mx-auto px-3 sm:px-4 h-11 sm:h-12 flex items-center justify-between gap-2">
+      <header className="sticky top-0 z-40 h-[calc(2.75rem+env(safe-area-inset-top))] sm:h-[calc(3rem+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] bg-[#2C3345] border-b border-[#3D465C] text-slate-100 shadow-xs transition-all">
+        <div className="max-w-6xl mx-auto h-full px-3 sm:px-4 flex items-center justify-between gap-2">
           {isLobby ? (
             <Link href="/lobby" className="flex items-center gap-2 group shrink-0">
               <div className="w-7 h-7 rounded-lg bg-[#545E79] group-hover:bg-[#64708F] flex items-center justify-center text-white shadow-sm transition-colors border border-[#64708F]">
@@ -115,7 +115,7 @@ export function Navbar() {
                 title="返回主页大厅"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
-                <span>返回主页</span>
+                <span><span className="hidden sm:inline">返回</span>主页</span>
               </button>
               {plateInfo.title && (
                 <div className="flex items-center gap-1.5 pl-2 border-l border-[#545E79] min-w-0">
@@ -137,11 +137,12 @@ export function Navbar() {
             <button
               type="button"
               onClick={() => setShowGlobalSettings(true)}
-              title={account ? `当前账号 @${account.username}（${nickname}），点击打开设置` : '账号与设置'}
-              className="flex items-center gap-0.5 px-2 py-1 rounded-md bg-[#3D465C] hover:bg-[#545E79] text-slate-100 text-[11px] font-mono border border-[#545E79] transition-colors max-w-[116px] sm:max-w-[160px]"
+              title={account ? `@${account.username}（${nickname}）· 设置` : '设置'}
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-[#3D465C] hover:bg-[#545E79] text-slate-100 text-[11px] font-mono border border-[#545E79] transition-colors max-w-[128px] sm:max-w-[172px]"
             >
               <AtSign className="w-3 h-3 text-[#BDC6E3] shrink-0" />
               <span className="font-bold text-[#D8E2FD] truncate">{accountLabel}</span>
+              <Settings className="w-3 h-3 text-[#BDC6E3] shrink-0 ml-0.5" />
             </button>
 
             <button
@@ -174,15 +175,6 @@ export function Navbar() {
 
             <button
               type="button"
-              onClick={() => setShowGlobalSettings(true)}
-              title="账号设置与共享 AI"
-              className="p-1 rounded-md hover:bg-[#3D465C] text-slate-300 hover:text-[#D8E2FD] transition-colors"
-            >
-              <Settings className="w-3.5 h-3.5" />
-            </button>
-
-            <button
-              type="button"
               onClick={() => { setModalError(null); setShowSignOutModal(true); }}
               title="退出房间 / 退出账号"
               className="p-1 rounded-md hover:bg-[#3D465C] text-slate-300 hover:text-red-400 transition-colors ml-0.5"
@@ -208,10 +200,10 @@ export function Navbar() {
       {showSignOutModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
           <div className="bg-[#2C3345] border border-[#3D465C] rounded-2xl p-5 max-w-xs w-full shadow-2xl text-slate-100">
-            <h3 className="text-sm font-bold text-white mb-1.5">退出房间或账号</h3>
+            <h3 className="text-sm font-bold text-white mb-1.5">退出</h3>
             <p className="text-xs text-slate-400 mb-3 leading-relaxed">
-              • <span className="text-slate-200 font-semibold">退出房间</span>：解除当前账号与房间的绑定（保留登录态与历史记录），之后可重新生成匹配码或加入新房间。<br />
-              • <span className="text-slate-200 font-semibold">仅退出账号</span>：仅退出本设备上的账号{account?.username ? `（@${account.username}）` : ''}，房间绑定保留，下次登录自动恢复。
+              • <span className="text-slate-200 font-semibold">退出房间</span>：解绑房间，保留登录态与历史。<br />
+              • <span className="text-slate-200 font-semibold">退出账号</span>：仅退出本机{account?.username ? ` @${account.username}` : ''}，绑定保留。
             </p>
             {modalError && (
               <div className="mb-3 p-2.5 rounded-xl bg-red-950/60 border border-red-700/70 text-[11px] text-red-200 leading-relaxed">
@@ -225,7 +217,7 @@ export function Navbar() {
                 disabled={leavingRoom || signingOut}
                 className="w-full py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:bg-amber-900 text-white text-xs font-semibold transition-colors"
               >
-                {leavingRoom ? '正在退出房间...' : '退出房间（可重新配对）'}
+                {leavingRoom ? '退出中...' : '退出房间'}
               </button>
               <div className="flex gap-2">
                 <button
@@ -242,7 +234,7 @@ export function Navbar() {
                   disabled={leavingRoom || signingOut}
                   className="flex-1 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:bg-red-900 text-white text-xs font-semibold transition-colors"
                 >
-                  {signingOut ? '退出中...' : '仅退出账号'}
+                  {signingOut ? '退出中...' : '退出账号'}
                 </button>
               </div>
             </div>

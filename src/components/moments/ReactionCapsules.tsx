@@ -9,6 +9,7 @@ interface ReactionCapsulesProps {
   reactions: PostReaction[];
   currentUserId: string;
   onToggleReaction: (postId: string, emoji: string) => void;
+  alignRight?: boolean;
 }
 
 const PRESET_EMOJIS = ['❤️', '🌸', '👏', '🥺', '⚡', '🎉'];
@@ -18,6 +19,7 @@ export default function ReactionCapsules({
   reactions,
   currentUserId,
   onToggleReaction,
+  alignRight = false,
 }: ReactionCapsulesProps) {
   const [showPicker, setShowPicker] = useState(false);
 
@@ -77,7 +79,7 @@ export default function ReactionCapsules({
         </button>
 
         {showPicker && (
-          <div className="absolute left-0 bottom-full mb-1.5 z-30 flex items-center gap-1 bg-white border border-slate-200 rounded-full px-2 py-1 shadow-lg animate-fade-in">
+          <div className={`absolute ${alignRight ? 'right-0' : 'left-0'} bottom-full mb-1.5 z-30 flex items-center gap-1 bg-white border border-slate-200 rounded-full px-2 py-1 shadow-lg animate-fade-in max-w-[calc(100vw-2rem)]`}>
             {PRESET_EMOJIS.map((emoji) => {
               const hasReacted = reactionMap[emoji]?.hasReacted;
               return (

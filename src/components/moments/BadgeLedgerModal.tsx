@@ -41,7 +41,7 @@ export const ASSET_CONFIG: Record<AssetType, AssetConfigItem> = {
     name: '喵喵币',
     shortName: '币',
     emoji: '🪙',
-    unit: '枚',
+    unit: '',
     color: 'text-amber-700',
     bg: 'bg-amber-50',
     border: 'border-amber-200',
@@ -56,13 +56,13 @@ export const ASSET_CONFIG: Record<AssetType, AssetConfigItem> = {
       { label: '10k', value: 10000 },
       { label: '50k', value: 50000 },
     ],
-    scaleHint: '千级计量 · 单次 1 ~ 1,000,000 枚',
+    scaleHint: '1 ~ 1,000,000',
   },
   meow_card: {
     name: '喵喵卡',
     shortName: '卡',
     emoji: '🎟️',
-    unit: '张',
+    unit: '',
     color: 'text-indigo-700',
     bg: 'bg-indigo-50',
     border: 'border-indigo-200',
@@ -77,13 +77,13 @@ export const ASSET_CONFIG: Record<AssetType, AssetConfigItem> = {
       { label: '5', value: 5 },
       { label: '10', value: 10 },
     ],
-    scaleHint: '单次 1 ~ 999 张',
+    scaleHint: '1 ~ 999',
   },
   flower: {
     name: '小红花',
     shortName: '花',
     emoji: '🌸',
-    unit: '朵',
+    unit: '',
     color: 'text-rose-600',
     bg: 'bg-rose-50',
     border: 'border-rose-200',
@@ -98,7 +98,7 @@ export const ASSET_CONFIG: Record<AssetType, AssetConfigItem> = {
       { label: '10', value: 10 },
       { label: '20', value: 20 },
     ],
-    scaleHint: '单次 1 ~ 999 朵',
+    scaleHint: '1 ~ 999',
   },
 };
 
@@ -327,10 +327,9 @@ export default function BadgeLedgerModal({
               <Wallet className="w-4 h-4" />
             </span>
             <div>
-              <h3 className="text-sm font-bold text-[#2C3345] flex items-center gap-1.5 font-mono">
-                情侣资产账本
+              <h3 className="text-sm font-bold text-[#2C3345] font-mono">
+                资产账本
               </h3>
-              <p className="text-[11px] text-slate-500">喵喵币 · 喵喵卡 · 小红花 收支与奖惩记录</p>
             </div>
           </div>
           <button
@@ -352,7 +351,7 @@ export default function BadgeLedgerModal({
                 : 'text-slate-600 hover:text-[#2C3345]'
             }`}
           >
-            双方持有资产
+            余额
           </button>
           <button
             onClick={() => setTab('logs')}
@@ -362,7 +361,7 @@ export default function BadgeLedgerModal({
                 : 'text-slate-600 hover:text-[#2C3345]'
             }`}
           >
-            收支明细流水 ({logs.length})
+            流水 ({logs.length})
           </button>
           <button
             onClick={() => setTab('adjust')}
@@ -373,7 +372,7 @@ export default function BadgeLedgerModal({
             }`}
           >
             <Plus className="w-3 h-3" />
-            增减资产
+            增减
           </button>
         </div>
 
@@ -385,10 +384,9 @@ export default function BadgeLedgerModal({
               {/* 我的资产 */}
               <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-200/80">
                 <div className="flex items-center justify-between mb-2.5">
-                  <span className="text-xs font-bold text-slate-800 flex items-center gap-1">
-                    <span>👑 我的资产 ({nickname})</span>
+                  <span className="text-xs font-bold text-slate-800 truncate">
+                    我 ({nickname})
                   </span>
-                  <span className="text-[10px] text-slate-400 font-mono">MINE</span>
                 </div>
                 <div className="grid grid-cols-3 gap-2">
                   {ACTIVE_ASSET_TYPES.map((type) => {
@@ -411,7 +409,7 @@ export default function BadgeLedgerModal({
                           {formatAssetCount(cnt, type, false)}
                         </span>
                         <span className="text-[10px] text-slate-500 font-medium block mt-0.5">
-                          {cfg.name} · {cfg.unit}
+                          {cfg.name}
                         </span>
                         {isCoin && cnt >= 1000 && (
                           <span className="text-[9px] text-amber-600/80 font-mono block mt-0.5">
@@ -427,10 +425,9 @@ export default function BadgeLedgerModal({
               {/* 队友的资产 */}
               <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-200/80">
                 <div className="flex items-center justify-between mb-2.5">
-                  <span className="text-xs font-bold text-slate-800 flex items-center gap-1">
-                    <span>✨ {partnerNickname} 的资产</span>
+                  <span className="text-xs font-bold text-slate-800 truncate">
+                    {partnerNickname}
                   </span>
-                  <span className="text-[10px] text-slate-400 font-mono">PARTNER</span>
                 </div>
                 <div className="grid grid-cols-3 gap-2">
                   {ACTIVE_ASSET_TYPES.map((type) => {
@@ -453,7 +450,7 @@ export default function BadgeLedgerModal({
                           {formatAssetCount(cnt, type, false)}
                         </span>
                         <span className="text-[10px] text-slate-500 font-medium block mt-0.5">
-                          {cfg.name} · {cfg.unit}
+                          {cfg.name}
                         </span>
                         {isCoin && cnt >= 1000 && (
                           <span className="text-[9px] text-amber-600/80 font-mono block mt-0.5">
@@ -472,7 +469,7 @@ export default function BadgeLedgerModal({
                   className="px-4 py-2 rounded-xl bg-[#545E79] text-white text-xs font-semibold hover:bg-[#3D465C] transition-all inline-flex items-center gap-1.5"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                  <span>发放 / 扣除资产</span>
+                  <span>发放 / 扣除</span>
                 </button>
               </div>
             </div>
@@ -483,7 +480,7 @@ export default function BadgeLedgerModal({
             <div className="space-y-2.5">
               {logs.length === 0 ? (
                 <div className="text-center py-12 text-slate-400 text-xs">
-                  暂无资产变动记录，快去给对方发放第一笔资产吧！
+                  暂无记录
                 </div>
               ) : (
                 logs.map((log) => {
@@ -513,7 +510,7 @@ export default function BadgeLedgerModal({
                             )}
                           </div>
                           <p className="text-[11px] text-slate-600 mt-0.5 truncate">
-                            {cfg.name} · 理由：{log.reason || (isPositive ? '发放' : '扣除')}
+                            {cfg.name} · {log.reason || (isPositive ? '发放' : '扣除')}
                           </p>
                           <span className="text-[9px] text-slate-400 font-mono">
                             {new Date(log.created_at).toLocaleString()}
@@ -530,7 +527,7 @@ export default function BadgeLedgerModal({
                           }`}
                         >
                           <span>{isPositive ? '+' : '-'}{formatAssetCount(absDelta, log.badge_type, false)}</span>
-                          <span className="text-[10px] font-semibold">{cfg.unit}</span>
+                          {cfg.unit && <span className="text-[10px] font-semibold">{cfg.unit}</span>}
                         </span>
                       </div>
                     </div>
@@ -546,14 +543,14 @@ export default function BadgeLedgerModal({
               {prefilledPostId && (
                 <div className="px-3 py-2 rounded-xl bg-blue-50 border border-blue-200/80 text-[11px] text-blue-700 flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                  <span>本次资产变动将关联所选动态记录</span>
+                  <span>已关联所选动态</span>
                 </div>
               )}
 
               {/* 对象选择 */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  1. 选择对象
+                  1. 对象
                 </label>
                 <div className="grid grid-cols-2 gap-2">
                   <button
@@ -584,7 +581,7 @@ export default function BadgeLedgerModal({
               {/* 资产类型 */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  2. 选择资产类型
+                  2. 资产
                 </label>
                 <div className="grid grid-cols-3 gap-2">
                   {ACTIVE_ASSET_TYPES.map((type) => {
@@ -603,9 +600,6 @@ export default function BadgeLedgerModal({
                       >
                         <span className="text-xl block">{cfg.emoji}</span>
                         <span className="text-[11px] mt-0.5 block font-semibold">{cfg.name}</span>
-                        <span className={`text-[9px] block ${active ? 'text-[#D8E2FD]' : 'text-slate-400'}`}>
-                          单位：{cfg.unit}
-                        </span>
                       </button>
                     );
                   })}
@@ -616,7 +610,7 @@ export default function BadgeLedgerModal({
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-semibold text-slate-700">
-                    3. 增减变动数量
+                    3. 数量
                   </label>
                   {activeCfg.scaleHint && (
                     <span className="text-[10px] text-slate-400 font-mono">
@@ -625,8 +619,8 @@ export default function BadgeLedgerModal({
                   )}
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <div className="flex items-center gap-1.5 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1.5 flex-1 min-w-[140px]">
                     <button
                       type="button"
                       onClick={() => setDirection(1)}
@@ -653,8 +647,7 @@ export default function BadgeLedgerModal({
                     </button>
                   </div>
 
-                  <div className="flex items-center gap-1 shrink-0 bg-slate-50 px-2.5 py-1 rounded-xl border border-slate-200">
-                    <span className="text-[11px] font-medium text-slate-400">数量:</span>
+                  <div className="flex items-center gap-1.5 shrink-0 bg-slate-50 px-2 py-1 rounded-xl border border-slate-200">
                     <input
                       type="text"
                       inputMode="numeric"
@@ -676,9 +669,9 @@ export default function BadgeLedgerModal({
                           setAmount(activeCfg.defaultAmount);
                         }
                       }}
-                      className={`${selectedAsset === 'meow_coin' ? 'w-20' : 'w-14'} text-center font-mono font-bold text-xs bg-white border border-slate-200 rounded-md py-1 focus:outline-none focus:ring-1 focus:ring-slate-900`}
+                      aria-label="数量"
+                      className={`${selectedAsset === 'meow_coin' ? 'w-24 sm:w-20' : 'w-16 sm:w-14'} min-w-0 text-center font-mono font-bold text-base sm:text-sm bg-white border border-slate-200 rounded-md py-1 focus:outline-none focus:ring-1 focus:ring-slate-900`}
                     />
-                    <span className="text-[11px] text-slate-500">{activeCfg.unit}</span>
                   </div>
                 </div>
 
@@ -709,7 +702,7 @@ export default function BadgeLedgerModal({
                   <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200/80 text-[11px] text-amber-800 flex items-center gap-1.5">
                     <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                     <span>
-                      当前余额 {formatAssetCount(targetCurrentBalance, selectedAsset, false)} {activeCfg.unit}，扣除后将按规则归零（最低为 0）
+                      当前余额 {formatAssetCount(targetCurrentBalance, selectedAsset, false)}，扣除后最低为 0
                     </span>
                   </div>
                 )}
@@ -717,19 +710,16 @@ export default function BadgeLedgerModal({
 
               {/* 理由说明 (非必填) */}
               <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-semibold text-slate-700">
-                    4. 填写变动理由 (选填)
-                  </label>
-                  <span className="text-[10px] text-slate-400">选填</span>
-                </div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  4. 理由（选填）
+                </label>
                 <input
                   type="text"
-                  placeholder="填写变动理由（如：游戏获胜、完成约定、兑换奖励）..."
+                  placeholder="例如：游戏获胜、完成约定..."
                   value={reason}
                   onChange={(e) => setReason(e.target.value)}
                   maxLength={50}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900 bg-slate-50"
+                  className="w-full min-w-0 px-3 py-2 text-base sm:text-sm rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900 bg-slate-50"
                 />
               </div>
 
@@ -742,7 +732,7 @@ export default function BadgeLedgerModal({
                 <span>
                   {submitting
                     ? '正在入账...'
-                    : `确认${direction > 0 ? '发放' : '扣除'} ${formatAssetCount(safePositiveAmount, selectedAsset, false)} ${activeCfg.unit}${activeCfg.name}`}
+                    : `确认${direction > 0 ? '发放' : '扣除'} ${formatAssetCount(safePositiveAmount, selectedAsset, false)} ${activeCfg.name}`}
                 </span>
               </button>
             </form>

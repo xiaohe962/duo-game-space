@@ -936,7 +936,7 @@ export default function GuessPage() {
   }
 
   return (
-    <div className="w-full max-w-6xl mx-auto space-y-4 px-2 sm:px-4 py-2">
+    <div className="w-full min-w-0 max-w-6xl mx-auto space-y-4 px-2 sm:px-4 py-2">
       {/* 顶部状态与操作栏 */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white px-4 py-3 rounded-2xl border border-[#BDC6E3] shadow-xs">
         <div className="flex items-center gap-3">
@@ -1072,7 +1072,7 @@ export default function GuessPage() {
                   placeholder="或者输入自定义词语..."
                   value={customWord}
                   onChange={(e) => setCustomWord(e.target.value)}
-                  className="flex-1 px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-xs focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345]"
+                  className="flex-1 min-w-0 px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345]"
                 />
                 <button
                   onClick={() => {
@@ -1087,7 +1087,7 @@ export default function GuessPage() {
                   disabled={!customWord.trim()}
                   className="px-5 py-2 rounded-xl bg-[#545E79] disabled:bg-[#CAD4EE] text-white text-xs font-semibold hover:bg-[#3D465C] transition-colors active:scale-95"
                 >
-                  确定自定义
+                  确定
                 </button>
               </div>
             </div>
@@ -1436,12 +1436,12 @@ export default function GuessPage() {
                       placeholder="向 TA 提问（是非问答）..."
                       value={questionInput}
                       onChange={(e) => setQuestionInput(e.target.value)}
-                      className="flex-1 px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-xs focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345] disabled:bg-slate-100"
+                      className="flex-1 min-w-0 px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345] disabled:bg-slate-100"
                     />
                     <button
                       type="submit"
                       disabled={!questionInput.trim() || submitting}
-                      className="px-4 py-2 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-xs font-semibold shadow-xs transition-all flex items-center gap-1 active:scale-95"
+                      className="px-4 py-2 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-xs font-semibold shadow-xs transition-all flex items-center gap-1 shrink-0 active:scale-95"
                     >
                       <Send className="w-3.5 h-3.5" /> 提问
                     </button>
@@ -1480,14 +1480,14 @@ export default function GuessPage() {
                     placeholder="输入猜想词语..."
                     value={guessInput}
                     onChange={(e) => setGuessInput(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-xs font-bold text-center bg-[#F7FAFE] text-[#2C3345]"
+                    className="w-full min-w-0 px-3 py-2 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm font-bold text-center bg-[#F7FAFE] text-[#2C3345]"
                   />
                   <button
                     type="submit"
                     disabled={!guessInput.trim() || submitting}
                     className="w-full py-2.5 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-bold text-xs shadow-xs transition-all active:scale-95"
                   >
-                    提交正式猜词
+                    提交猜词
                   </button>
 
                   {/* 猜词人放弃本局 */}
@@ -1551,7 +1551,7 @@ export default function GuessPage() {
             <h2 className="text-lg font-bold text-[#2C3345]">
               {session.result === 'guessed'
                 ? '🎉 猜出秘密词语！'
-                : '🏳️ 已放弃本局，答案揭晓'}
+                : '🏳️ 已放弃本局'}
             </h2>
             <p className="text-xs text-[#64708F] mt-1 font-mono">
               秘密词语: <strong className="text-sm text-[#2C3345] font-bold">{session.secret_word}</strong>
@@ -1582,13 +1582,13 @@ export default function GuessPage() {
               className="flex-1 py-2.5 rounded-xl bg-[#545E79] hover:bg-[#3D465C] text-white font-semibold text-xs shadow-md transition-all flex items-center justify-center gap-1.5 active:scale-95 touch-manipulation cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              互换角色再来一局
+              互换再来一局
             </button>
             <button
               onClick={() => handleStartNewRound(false)}
               className="flex-1 py-2.5 rounded-xl border border-[#BDC6E3] text-[#545E79] font-semibold text-xs hover:bg-[#EEF3FD] transition-colors active:scale-95 touch-manipulation cursor-pointer"
             >
-              保持角色继续
+              继续
             </button>
           </div>
         </div>

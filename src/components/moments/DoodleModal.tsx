@@ -381,7 +381,7 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
               className="px-4 py-1.5 rounded-xl bg-[#545E79] hover:bg-[#3D465C] text-white text-xs font-bold shadow-md transition-all flex items-center gap-1.5"
             >
               <Check className="w-3.5 h-3.5" />
-              <span>确定并插入动态</span>
+              <span>插入</span>
             </button>
           </div>
         </div>

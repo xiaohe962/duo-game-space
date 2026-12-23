@@ -11,8 +11,7 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   width: 'device-width',
   initialScale: 1,
-  maximumScale: 1,
-  userScalable: false,
+  viewportFit: 'cover',
   interactiveWidget: 'resizes-content',
 };
 
@@ -44,10 +43,10 @@ export default function RootLayout({
           </>
         )}
       </head>
-      <body className="antialiased min-h-screen flex flex-col bg-[#EEF3FD] text-[#2C3345]">
+      <body className="antialiased min-h-dvh w-full overflow-x-clip flex flex-col bg-[#EEF3FD] text-[#2C3345]">
         <PairAuthProvider>
           <Navbar />
-          <main className="flex-1 min-h-0 flex flex-col">
+          <main className="flex-1 min-h-0 w-full flex flex-col">
             {children}
           </main>
         </PairAuthProvider>

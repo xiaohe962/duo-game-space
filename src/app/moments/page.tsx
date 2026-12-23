@@ -221,6 +221,7 @@ export default function MomentsPage() {
   const [ledgerDefaultAsset, setLedgerDefaultAsset] = useState<AssetType | undefined>(undefined);
   const [showDoodleModal, setShowDoodleModal] = useState(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
+  const [keyboardOffset, setKeyboardOffset] = useState<number>(0);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -245,15 +246,26 @@ export default function MomentsPage() {
     };
   }, []);
 
-  // 视口尺寸与移动端软键盘呼出监听（确保输入框始终紧贴输入法上方，杜绝输入遮挡与键盘冲突）
+  // 视口尺寸与移动端软键盘适配（兼容不支持 interactiveWidget 的 iOS Safari，且避免滚动时误触发回底）
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const vv = window.visualViewport;
     if (!vv) return;
 
+    let lastHeight = vv.height;
     const handleViewportChange = () => {
-      if (chatScrollRef.current) {
-        chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+      const rawOffset = window.innerHeight - vv.height - vv.offsetTop;
+      const nextOffset = window.innerHeight - vv.height > 80 ? Math.max(0, Math.round(rawOffset)) : 0;
+      setKeyboardOffset((prev) => (prev === nextOffset ? prev : nextOffset));
+
+      const shrunk = vv.height < lastHeight - 60;
+      lastHeight = vv.height;
+      if (shrunk && chatScrollRef.current) {
+        const el = chatScrollRef.current;
+        const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+        if (nearBottom || document.activeElement === textareaRef.current) {
+          el.scrollTop = el.scrollHeight;
+        }
       }
     };
 
@@ -264,6 +276,14 @@ export default function MomentsPage() {
       vv.removeEventListener('scroll', handleViewportChange);
     };
   }, []);
+
+  // 文本框随内容自动增高（上限 112px）
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
+  }, [content]);
 
   // 0. 本地持久化缓存快速秒开（修复重新进入记录丢失问题）
   useEffect(() => {
@@ -1150,7 +1170,11 @@ export default function MomentsPage() {
   };
 
   return (
-    <div className="h-[calc(100dvh-50px)] max-w-3xl mx-auto px-2 sm:px-4 py-1.5 flex flex-col justify-between overflow-hidden">
+    <div
+      className="fixed inset-x-0 top-[calc(2.75rem+env(safe-area-inset-top))] sm:top-[calc(3rem+env(safe-area-inset-top))] bottom-0 flex flex-col overflow-hidden bg-[#EEF3FD]"
+      style={keyboardOffset > 0 ? { bottom: keyboardOffset } : undefined}
+    >
+      <div className="w-full max-w-3xl mx-auto h-full min-h-0 min-w-0 px-2 sm:px-4 pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] flex flex-col overflow-hidden">
       {/* 顶部紧凑看板：三大资产（喵喵币 / 喵喵卡 / 小红花）与对方状态，小屏自动换行防溢出 */}
       <div className="bg-[#2C3345] rounded-xl px-2.5 sm:px-3 py-2 text-white border border-[#3D465C] shadow-xs flex flex-wrap items-center justify-between gap-y-2 gap-x-2 shrink-0">
         <div className="flex items-center gap-1.5 flex-wrap min-w-0">
@@ -1169,7 +1193,7 @@ export default function MomentsPage() {
                 key={assetType}
                 type="button"
                 onClick={() => openAssetLedger({ assetType, tab: 'balances', postId: null })}
-                title={`查看${cfg.name}资产（我 ${formatAssetCount(myCnt, assetType)} ${cfg.unit} / TA ${formatAssetCount(taCnt, assetType)} ${cfg.unit}）`}
+                title={`${cfg.name}（我 ${formatAssetCount(myCnt, assetType)} / TA ${formatAssetCount(taCnt, assetType)}）`}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#3D465C] hover:bg-[#545E79] border border-[#545E79] text-[11px] transition-all shadow-xs active:scale-95"
               >
                 <span>{cfg.emoji}</span>
@@ -1186,12 +1210,12 @@ export default function MomentsPage() {
         </div>
 
         {/* 对方实时状态 */}
-        <div className="text-[11px] font-mono text-slate-300 flex items-center gap-1.5 bg-[#3D465C] px-2 py-0.5 rounded-lg border border-[#545E79] ml-auto sm:ml-0">
-          <span className="text-slate-400">{partnerNickname}:</span>
+        <div className="text-[11px] font-mono text-slate-300 flex items-center gap-1.5 bg-[#3D465C] px-2 py-0.5 rounded-lg border border-[#545E79] ml-auto sm:ml-0 max-w-full min-w-0">
+          <span className="text-slate-400 truncate max-w-[84px]">{partnerNickname}:</span>
           {partnerStatus ? (
-            <span className="text-[#D8E2FD] font-semibold flex items-center gap-1">
-              <span>{partnerStatus.status_icon}</span>
-              <span>{partnerStatus.status_text}</span>
+            <span className="text-[#D8E2FD] font-semibold flex items-center gap-1 min-w-0">
+              <span className="shrink-0">{partnerStatus.status_icon}</span>
+              <span className="truncate">{partnerStatus.status_text}</span>
             </span>
           ) : (
             <span className="text-slate-400">在线</span>
@@ -1202,7 +1226,7 @@ export default function MomentsPage() {
       {/* 中间核心：QQ 式对话布局消息流（左侧对方，右侧自己） */}
       <div
         ref={chatScrollRef}
-        className="flex-1 min-h-0 overflow-y-auto px-1 sm:px-2 py-2 space-y-3 no-scrollbar"
+        className="flex-1 min-h-0 min-w-0 w-full overflow-y-auto overscroll-contain px-1 sm:px-2 py-2 space-y-3 no-scrollbar"
       >
         {hasMorePosts && posts.length > 0 && (
           <div className="flex justify-center pt-1 pb-2">
@@ -1218,8 +1242,7 @@ export default function MomentsPage() {
         )}
         {posts.length === 0 ? (
           <div className="py-20 text-center text-slate-400 text-xs font-mono space-y-1">
-            <p>还没有聊天记录</p>
-            <p className="text-[11px] text-slate-300">发一条文字、拍一张照片或画一张涂鸦吧！</p>
+            <p>暂无动态</p>
           </div>
         ) : (
           posts.map((post, idx) => {
@@ -1276,7 +1299,6 @@ export default function MomentsPage() {
                         }`}
                       >
                         <span>{post.mood}</span>
-                        <span>心情</span>
                       </div>
                     )}
 
@@ -1302,7 +1324,7 @@ export default function MomentsPage() {
                         >
                           <div className="flex-1 min-w-0">
                             <span className="font-bold mr-1 block text-[11px] opacity-80">
-                              引用 @{parentPost.author_nickname}:
+                              @{parentPost.author_nickname}:
                             </span>
                             <span className="line-clamp-2">{displayContent}</span>
                           </div>
@@ -1368,6 +1390,7 @@ export default function MomentsPage() {
                       reactions={reactions}
                       currentUserId={userId}
                       onToggleReaction={handleToggleReaction}
+                      alignRight={isMine}
                     />
 
                     {/* 快捷操作：引用回复 */}
@@ -1411,8 +1434,8 @@ export default function MomentsPage() {
         )}
       </div>
 
-      {/* 底部固定输入区（QQ 式输入条，紧贴底部防输入法遮挡） */}
-      <div className="sticky bottom-0 z-20 w-full min-w-0 max-w-full bg-white/95 backdrop-blur-md rounded-2xl border border-[#BDC6E3] shadow-md p-2 sm:p-2.5 space-y-1.5 shrink-0 mt-1 pb-[max(0.5rem,env(safe-area-inset-bottom))] overflow-hidden">
+      {/* 底部固定输入区（锁高 flex 布局底部 shrink-0，彻底隔离列表滚动） */}
+      <div className="relative z-20 w-full min-w-0 max-w-full bg-white/95 backdrop-blur-md rounded-2xl border border-[#BDC6E3] shadow-md p-2 sm:p-2.5 space-y-1.5 shrink-0 mt-1">
         {/* 引用回复提示条（带图片/涂鸦缩略图） */}
         {replyingTo && (() => {
           const replyingImages = replyingTo.image_url ? parseImages(replyingTo.image_url) : [];
@@ -1422,7 +1445,7 @@ export default function MomentsPage() {
 
           return (
             <div className="flex items-center justify-between bg-[#EEF3FD] border border-[#BDC6E3] rounded-lg px-2.5 py-1 text-xs text-[#2C3345] animate-fade-in">
-              <div className="flex items-center gap-2 truncate">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
                 <MessageSquareReply className="w-3.5 h-3.5 text-[#545E79] shrink-0" />
                 <span className="truncate">
                   回复 <strong>@{replyingTo.author_nickname}</strong>: {displayContent}
@@ -1462,14 +1485,40 @@ export default function MomentsPage() {
               </div>
             ))}
             <span className="text-[10px] text-[#64708F] font-mono shrink-0">
-              已选 {attachedImages.length} 张
+              {attachedImages.length} 张
             </span>
+          </div>
+        )}
+
+        {/* 心情选择内联面板（避免浮层被裁切或溢出视口） */}
+        {showMoodMenu && (
+          <div className="w-full min-w-0 max-w-full pt-1 pb-1.5 border-b border-[#CAD4EE]/40 animate-fade-in">
+            <div className="grid grid-cols-5 gap-1.5 w-full min-w-0">
+              {MOOD_OPTIONS.map((m) => (
+                <button
+                  key={m.label}
+                  type="button"
+                  onClick={() => {
+                    setSelectedMood(m.emoji || null);
+                    setShowMoodMenu(false);
+                  }}
+                  className={`p-1.5 rounded-lg text-center text-xs transition-all min-w-0 ${
+                    selectedMood === m.emoji || (!selectedMood && !m.emoji)
+                      ? 'bg-[#545E79] text-white font-bold'
+                      : 'bg-[#F7FAFE] hover:bg-[#EEF3FD] text-[#2C3345] border border-[#CAD4EE]/60'
+                  }`}
+                >
+                  <span className="text-base block leading-tight">{m.emoji || '🚫'}</span>
+                  <span className="text-[10px] block mt-0.5 truncate">{m.label}</span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
 
         {/* 快捷打卡展开抽屉 */}
         {showQuickStatus && (
-          <div className="w-full min-w-0 max-w-full overflow-hidden pt-1 pb-1.5 border-b border-[#CAD4EE]/40 animate-fade-in">
+          <div className="w-full min-w-0 max-w-full pt-1 pb-1.5 border-b border-[#CAD4EE]/40 animate-fade-in">
             <QuickStatusBar onSelectStatus={handleSelectQuickStatus} disabled={submitting} />
           </div>
         )}
@@ -1508,48 +1557,29 @@ export default function MomentsPage() {
             </button>
 
             {/* 心情选择 */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setShowMoodMenu(!showMoodMenu)}
-                className={`p-1.5 rounded-lg hover:bg-[#EEF3FD] flex items-center gap-1 text-xs transition-colors ${
-                  selectedMood ? 'bg-[#EEF3FD] text-[#545E79] font-bold border border-[#BDC6E3]' : 'text-[#545E79]'
-                }`}
-                title="选择心情"
-              >
-                <span>{selectedMood || <Smile className="w-4 h-4 text-amber-500" />}</span>
-                <span className="text-[11px]">{selectedMood ? '已选' : '心情'}</span>
-                <ChevronDown className="w-3 h-3 text-[#64708F]" />
-              </button>
-
-              {showMoodMenu && (
-                <div className="absolute bottom-8 left-0 z-50 bg-white rounded-xl shadow-xl border border-[#BDC6E3] p-2 grid grid-cols-5 gap-1.5 w-52 animate-fade-in">
-                  {MOOD_OPTIONS.map((m) => (
-                    <button
-                      key={m.label}
-                      type="button"
-                      onClick={() => {
-                        setSelectedMood(m.emoji || null);
-                        setShowMoodMenu(false);
-                      }}
-                      className={`p-1.5 rounded-lg text-center text-xs transition-all ${
-                        selectedMood === m.emoji || (!selectedMood && !m.emoji)
-                          ? 'bg-[#545E79] text-white font-bold'
-                          : 'hover:bg-[#EEF3FD] text-[#2C3345]'
-                      }`}
-                    >
-                      <span className="text-base block">{m.emoji || '🚫'}</span>
-                      <span className="text-[9px] block mt-0.5 truncate">{m.label}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setShowMoodMenu((v) => !v);
+                setShowQuickStatus(false);
+              }}
+              className={`p-1.5 rounded-lg hover:bg-[#EEF3FD] flex items-center gap-1 text-xs transition-colors ${
+                selectedMood || showMoodMenu ? 'bg-[#EEF3FD] text-[#545E79] font-bold border border-[#BDC6E3]' : 'text-[#545E79]'
+              }`}
+              title="心情"
+            >
+              <span>{selectedMood || <Smile className="w-4 h-4 text-amber-500" />}</span>
+              <span className="text-[11px]">心情</span>
+              <ChevronDown className={`w-3 h-3 text-[#64708F] transition-transform ${showMoodMenu ? 'rotate-180' : ''}`} />
+            </button>
 
             {/* 状态打卡入口切换 */}
             <button
               type="button"
-              onClick={() => setShowQuickStatus(!showQuickStatus)}
+              onClick={() => {
+                setShowQuickStatus((v) => !v);
+                setShowMoodMenu(false);
+              }}
               className={`p-1.5 rounded-lg hover:bg-[#EEF3FD] flex items-center gap-1 text-xs transition-colors ${
                 showQuickStatus ? 'bg-[#EEF3FD] text-[#545E79] font-bold border border-[#BDC6E3]' : 'text-[#545E79]'
               }`}
@@ -1561,7 +1591,7 @@ export default function MomentsPage() {
           </div>
 
           <span className="text-[10px] text-[#64708F] font-mono hidden sm:inline">
-            Enter 发送 · Shift+Enter 换行
+            Enter 发送
           </span>
         </div>
 
@@ -1583,7 +1613,7 @@ export default function MomentsPage() {
               }
             }}
             placeholder="发送消息..."
-            className="flex-1 max-h-24 min-h-[36px] py-1.5 px-3 rounded-xl border border-[#BDC6E3] text-xs focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345] resize-none leading-relaxed"
+            className="flex-1 min-w-0 max-h-28 min-h-[40px] py-2 px-3 rounded-xl border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345] resize-none overflow-y-auto leading-relaxed"
           />
 
           <button
@@ -1595,6 +1625,8 @@ export default function MomentsPage() {
             <span>发送</span>
           </button>
         </form>
+      </div>
+
       </div>
 
       {/* 情侣资产账本 Modal */}

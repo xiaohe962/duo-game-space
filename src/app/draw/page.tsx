@@ -1436,7 +1436,7 @@ export default function DrawPage() {
   }
 
   return (
-    <div className="h-[calc(100dvh-50px)] max-w-6xl mx-auto px-2 sm:px-4 py-1.5 flex flex-col justify-between space-y-1.5 overflow-hidden">
+    <div className="h-[calc(100dvh-2.75rem-env(safe-area-inset-top))] sm:h-[calc(100dvh-3rem-env(safe-area-inset-top))] w-full min-w-0 max-w-6xl mx-auto px-2 sm:px-4 py-1.5 flex flex-col justify-between space-y-1.5 overflow-hidden">
       {/* 极简紧凑顶部栏：支持手机两行自适应，防止内容拥挤 */}
       <div className="bg-white rounded-xl px-2.5 sm:px-3 py-1.5 border border-[#BDC6E3] shadow-xs flex flex-wrap items-center justify-between gap-y-1.5 gap-x-2 shrink-0">
         {/* 左侧：局数徽章 + 角色状态 */}
@@ -1547,7 +1547,7 @@ export default function DrawPage() {
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-[#BDC6E3] hover:border-[#545E79] bg-[#EEF3FD] hover:bg-white text-xs text-[#545E79] hover:text-[#2C3345] font-medium transition-all shadow-xs active:scale-95"
                 >
                   <RefreshCw className="w-3.5 h-3.5 text-[#545E79]" />
-                  <span>换一批题目</span>
+                  <span>换一批</span>
                 </button>
 
                 <button
@@ -1562,7 +1562,7 @@ export default function DrawPage() {
                   ) : (
                     <Sparkles className="w-3.5 h-3.5 text-[#D8E2FD]" />
                   )}
-                  <span>AI 灵感题库</span>
+                  <span>AI 题库</span>
                 </button>
               </div>
             </div>
@@ -1845,12 +1845,12 @@ export default function DrawPage() {
                 placeholder={isPainter ? '发送消息交流...' : '输入答案竞猜...'}
                 value={inputGuess}
                 onChange={(e) => setInputGuess(e.target.value)}
-                className="flex-1 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-xs focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345]"
+                className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345]"
               />
               <button
                 type="submit"
                 disabled={!inputGuess.trim()}
-                className="px-3.5 py-1.5 rounded-lg bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-xs font-semibold shadow-xs transition-all flex items-center gap-1 font-mono active:scale-95"
+                className="px-3.5 py-1.5 rounded-lg bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-xs font-semibold shadow-xs transition-all flex items-center gap-1 font-mono shrink-0 active:scale-95"
               >
                 <Send className="w-3 h-3" />
                 {isPainter ? '发' : '猜'}
@@ -1884,14 +1884,14 @@ export default function DrawPage() {
                 className="flex-1 py-2.5 rounded-xl bg-[#545E79] hover:bg-[#3D465C] text-white font-semibold text-xs shadow-md transition-all flex items-center justify-center gap-1.5 touch-manipulation cursor-pointer active:scale-95"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                互换画师再来一局
+                互换再来一局
               </button>
               <button
                 type="button"
                 onClick={() => handleStartNextRound(false)}
                 className="flex-1 py-2.5 rounded-xl border border-[#BDC6E3] text-[#545E79] font-semibold text-xs hover:bg-[#EEF3FD] transition-colors touch-manipulation cursor-pointer active:scale-95"
               >
-                保持角色继续
+                继续
               </button>
             </div>
           </div>
