@@ -370,19 +370,52 @@ interface GeminiModelCaps {
   useThinkingZero: boolean;
 }
 
+interface GeminiFallbackEntry {
+  model: string;
+  permanent: boolean;
+}
+
+interface DiscoveredGeminiCacheEntry {
+  ids: string[];
+  expiresAt: number;
+}
+
 const GEMINI_CACHE_STORAGE_KEY = 'duo_gemini_model_cache_v1';
 const LLM_TIMEOUT_MS = 15000;
+const LLM_FALLBACK_ATTEMPT_TIMEOUT_MS = 10000;
+const LLM_GEMINI_OVERALL_TIMEOUT_MS = 28000;
 const MODEL_LIST_TIMEOUT_MS = 8000;
+const GEMINI_DISCOVERY_TTL_MS = 10 * 60 * 1000;
+const GEMINI_COOLDOWN_UNAVAILABLE_MS = 30 * 60 * 1000;
+const GEMINI_COOLDOWN_ZERO_QUOTA_MS = 10 * 60 * 1000;
+const GEMINI_COOLDOWN_OVERLOADED_MS = 3 * 60 * 1000;
+const GEMINI_COOLDOWN_SERVER_OR_TIMEOUT_MS = 2 * 60 * 1000;
+const GEMINI_COOLDOWN_RATE_LIMIT_MS = 60 * 1000;
 
 const resolvedGeminiModelCache = new Map<string, string>();
-const fallbackGeminiModelCache = new Map<string, string>();
-const discoveredGeminiModelsCache = new Map<string, string[]>();
+const fallbackGeminiModelCache = new Map<string, GeminiFallbackEntry>();
+const discoveredGeminiModelsCache = new Map<string, DiscoveredGeminiCacheEntry>();
+const cooldownGeminiModelCache = new Map<string, number>();
 const geminiModelCapsCache = new Map<string, GeminiModelCaps>();
 let geminiCacheHydrated = false;
+
+function pruneExpiredGeminiEntries(now = Date.now()): void {
+  for (const [k, exp] of cooldownGeminiModelCache.entries()) {
+    if (!Number.isFinite(exp) || exp <= now) {
+      cooldownGeminiModelCache.delete(k);
+    }
+  }
+  for (const [k, entry] of discoveredGeminiModelsCache.entries()) {
+    if (!entry || !Array.isArray(entry.ids) || entry.ids.length === 0 || entry.expiresAt <= now) {
+      discoveredGeminiModelsCache.delete(k);
+    }
+  }
+}
 
 function hydrateGeminiCaches(): void {
   if (geminiCacheHydrated || typeof window === 'undefined') return;
   geminiCacheHydrated = true;
+  const now = Date.now();
   try {
     const raw = localStorage.getItem(GEMINI_CACHE_STORAGE_KEY);
     if (!raw) return;
@@ -394,7 +427,40 @@ function hydrateGeminiCaches(): void {
     }
     if (parsed?.fallback && typeof parsed.fallback === 'object') {
       for (const [k, v] of Object.entries(parsed.fallback)) {
-        if (typeof v === 'string' && v) fallbackGeminiModelCache.set(k, v);
+        if (typeof v === 'string' && v) {
+          fallbackGeminiModelCache.set(k, { model: v, permanent: true });
+        } else if (v && typeof v === 'object') {
+          const entry = v as Partial<GeminiFallbackEntry>;
+          if (typeof entry.model === 'string' && entry.model) {
+            fallbackGeminiModelCache.set(k, {
+              model: entry.model,
+              permanent: Boolean(entry.permanent),
+            });
+          }
+        }
+      }
+    }
+    if (parsed?.discovered && typeof parsed.discovered === 'object') {
+      for (const [k, v] of Object.entries(parsed.discovered)) {
+        const entry = v as Partial<DiscoveredGeminiCacheEntry>;
+        if (
+          Array.isArray(entry?.ids) &&
+          entry.ids.length > 0 &&
+          typeof entry.expiresAt === 'number' &&
+          entry.expiresAt > now
+        ) {
+          const ids = entry.ids.filter((id): id is string => typeof id === 'string' && !!id);
+          if (ids.length > 0) {
+            discoveredGeminiModelsCache.set(k, { ids, expiresAt: entry.expiresAt });
+          }
+        }
+      }
+    }
+    if (parsed?.cooldown && typeof parsed.cooldown === 'object') {
+      for (const [k, v] of Object.entries(parsed.cooldown)) {
+        if (typeof v === 'number' && Number.isFinite(v) && v > now) {
+          cooldownGeminiModelCache.set(k, v);
+        }
       }
     }
     if (parsed?.caps && typeof parsed.caps === 'object') {
@@ -418,20 +484,44 @@ function hydrateGeminiCaches(): void {
 
 function persistGeminiCaches(): void {
   if (typeof window === 'undefined') return;
+  pruneExpiredGeminiEntries();
   try {
     const payload = {
       resolved: Object.fromEntries(resolvedGeminiModelCache.entries()),
       fallback: Object.fromEntries(fallbackGeminiModelCache.entries()),
+      discovered: Object.fromEntries(discoveredGeminiModelsCache.entries()),
+      cooldown: Object.fromEntries(cooldownGeminiModelCache.entries()),
       caps: Object.fromEntries(geminiModelCapsCache.entries()),
     };
     localStorage.setItem(GEMINI_CACHE_STORAGE_KEY, JSON.stringify(payload));
   } catch {}
 }
 
+function isGeminiModelCoolingDown(cacheKey: string, modelId: string): boolean {
+  const key = `${cacheKey}|${modelId}`;
+  const exp = cooldownGeminiModelCache.get(key);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    cooldownGeminiModelCache.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markGeminiModelCooldown(cacheKey: string, modelId: string, cooldownMs: number): void {
+  if (!modelId || cooldownMs <= 0) return;
+  cooldownGeminiModelCache.set(`${cacheKey}|${modelId}`, Date.now() + cooldownMs);
+}
+
+function clearGeminiModelCooldown(cacheKey: string, modelId: string): void {
+  cooldownGeminiModelCache.delete(`${cacheKey}|${modelId}`);
+}
+
 export function clearGeminiModelCaches(): void {
   resolvedGeminiModelCache.clear();
   fallbackGeminiModelCache.clear();
   discoveredGeminiModelsCache.clear();
+  cooldownGeminiModelCache.clear();
   geminiModelCapsCache.clear();
   geminiCacheHydrated = true;
   if (typeof window !== 'undefined') {
@@ -447,6 +537,19 @@ function supportsZeroThinkingBudget(modelId: string): boolean {
   return /^gemini-(?:2\.5-flash|flash-latest|flash-lite-latest)/.test(lower);
 }
 
+class RequestTimeoutError extends Error {
+  timeoutMs: number;
+  constructor(timeoutMs: number) {
+    super(`AI 请求超时（${Math.round(timeoutMs / 1000)}s），请重试或切换更快的模型`);
+    this.name = 'RequestTimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
   if (typeof AbortController === 'undefined') {
     return fetch(url, init);
@@ -457,7 +560,7 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: numbe
     return await fetch(url, { ...init, signal: controller.signal });
   } catch (err: any) {
     if (err?.name === 'AbortError') {
-      throw new Error(`AI 请求超时（${Math.round(timeoutMs / 1000)}s），请重试或切换更快的模型`);
+      throw new RequestTimeoutError(timeoutMs);
     }
     throw err;
   } finally {
@@ -505,6 +608,10 @@ interface ParsedGeminiError {
   isInvalidApiKey: boolean;
   isQuotaExceeded: boolean;
   isZeroQuotaModel: boolean;
+  isOverloaded: boolean;
+  isServerError: boolean;
+  isTimeout: boolean;
+  isTransient: boolean;
   suggestedModel: string | null;
 }
 
@@ -537,6 +644,17 @@ function parseGeminiError(status: number, rawText: string, attemptedModel?: stri
     errorStatus === 'API_KEY_INVALID';
   const isQuotaExceeded = status === 429 || errorStatus === 'RESOURCE_EXHAUSTED' || /quota|rate limit/i.test(lower);
   const isZeroQuotaModel = isQuotaExceeded && /limit:\s*0\b/i.test(rawMessage);
+  const isOverloaded =
+    status === 503 ||
+    errorStatus === 'UNAVAILABLE' ||
+    /high demand|overloaded|temporarily unavailable|try again later|service unavailable|capacity/i.test(rawMessage);
+  const isServerError =
+    status === 500 ||
+    status === 502 ||
+    status === 504 ||
+    errorStatus === 'INTERNAL' ||
+    errorStatus === 'DEADLINE_EXCEEDED';
+  const isTransient = isOverloaded || isServerError || (isQuotaExceeded && !isZeroQuotaModel);
   let suggestedModel: string | null = null;
   const m = rawMessage.match(/use\s+(?:models\/)?(gemini-[a-z0-9._-]+)/i);
   if (m && m[1]) {
@@ -546,23 +664,63 @@ function parseGeminiError(status: number, rawText: string, attemptedModel?: stri
   return {
     status, rawMessage, errorStatus, isModelUnavailable, isResponseMimeUnsupported,
     isConfigArgUnsupported, isThinkingConfigUnsupported, isRegionBlocked, isInvalidApiKey, isQuotaExceeded,
-    isZeroQuotaModel, suggestedModel,
+    isZeroQuotaModel, isOverloaded, isServerError, isTimeout: false, isTransient, suggestedModel,
   };
 }
 
-function formatGeminiErrorMessage(err: ParsedGeminiError, model?: string): string {
+function makeTimeoutGeminiError(timeoutMs: number): ParsedGeminiError {
+  return {
+    status: 408,
+    rawMessage: `请求超时（${Math.round(timeoutMs / 1000)}s）`,
+    errorStatus: 'DEADLINE_EXCEEDED',
+    isModelUnavailable: false,
+    isResponseMimeUnsupported: false,
+    isConfigArgUnsupported: false,
+    isThinkingConfigUnsupported: false,
+    isRegionBlocked: false,
+    isInvalidApiKey: false,
+    isQuotaExceeded: false,
+    isZeroQuotaModel: false,
+    isOverloaded: false,
+    isServerError: false,
+    isTimeout: true,
+    isTransient: true,
+    suggestedModel: null,
+  };
+}
+
+function getGeminiCooldownMs(err: ParsedGeminiError): number {
+  if (err.isModelUnavailable) return GEMINI_COOLDOWN_UNAVAILABLE_MS;
+  if (err.isZeroQuotaModel) return GEMINI_COOLDOWN_ZERO_QUOTA_MS;
+  if (err.isOverloaded) return GEMINI_COOLDOWN_OVERLOADED_MS;
+  if (err.isTimeout || err.isServerError) return GEMINI_COOLDOWN_SERVER_OR_TIMEOUT_MS;
+  if (err.isQuotaExceeded) return GEMINI_COOLDOWN_RATE_LIMIT_MS;
+  return 0;
+}
+
+function formatGeminiErrorMessage(err: ParsedGeminiError, model?: string, triedCount = 1): string {
   const detail = err.rawMessage || `HTTP ${err.status}`;
+  const fallbackNote = triedCount > 1 ? `（已自动尝试 ${triedCount} 个模型）` : '';
   if (err.isRegionBlocked) {
     return `当前网络地区不支持 Gemini API (${err.status})，请切换节点或改用 DeepSeek。详情: ${detail}`;
   }
   if (err.isInvalidApiKey) {
     return `Gemini API Key 无效 (${err.status}): ${detail}`;
   }
+  if (err.isOverloaded) {
+    return `Gemini 当前高负载不可用 (${err.status})${model ? ` [${model}]` : ''}${fallbackNote}，请稍后重试或在设置中切换模型/DeepSeek。详情: ${detail}`;
+  }
+  if (err.isTimeout) {
+    return `Gemini 请求超时${model ? ` [${model}]` : ''}${fallbackNote}，请稍后重试或切换更快的模型`;
+  }
   if (err.isQuotaExceeded) {
-    return `Gemini 配额或速率受限 (${err.status})${model ? ` [${model}]` : ''}: ${detail}`;
+    return `Gemini 配额或速率受限 (${err.status})${model ? ` [${model}]` : ''}${fallbackNote}: ${detail}`;
   }
   if (err.isModelUnavailable) {
-    return `Gemini 模型不可用 (${err.status})${model ? ` [${model}]` : ''}: ${detail}`;
+    return `Gemini 模型不可用 (${err.status})${model ? ` [${model}]` : ''}${fallbackNote}: ${detail}`;
+  }
+  if (err.isServerError) {
+    return `Gemini 服务临时异常 (${err.status})${model ? ` [${model}]` : ''}${fallbackNote}，请稍后重试。详情: ${detail}`;
   }
   return `Gemini 请求失败 (${err.status})${model ? ` [${model}]` : ''}: ${detail}`;
 }
@@ -684,7 +842,8 @@ async function callLLM(
 
     const invokeGenerate = async (
       modelId: string,
-      opts: GeminiModelCaps
+      opts: GeminiModelCaps,
+      attemptTimeoutMs: number
     ): Promise<{ ok: true; text: string } | { ok: false; err: ParsedGeminiError }> => {
       const body: Record<string, any> = {
         contents: [
@@ -707,20 +866,28 @@ async function callLLM(
         }
         if (maxTokens) {
           // 兼容可能仍开启思考的模型，避免思考 token 占用导致 JSON 截断
-          genConfig.maxOutputTokens = opts.useThinkingZero ? maxTokens : Math.max(maxTokens * 3, 1024);
+          genConfig.maxOutputTokens = opts.useThinkingZero ? maxTokens : Math.max(maxTokens * 4, 2048);
         }
         body.generationConfig = genConfig;
       }
       const endpoint = `${origin}/${apiVersion}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const res = await fetchWithTimeout(
-        endpoint,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        },
-        timeoutMs
-      );
+      let res: Response;
+      try {
+        res = await fetchWithTimeout(
+          endpoint,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          },
+          attemptTimeoutMs
+        );
+      } catch (err: any) {
+        if (err instanceof RequestTimeoutError) {
+          return { ok: false, err: makeTimeoutGeminiError(err.timeoutMs) };
+        }
+        throw err;
+      }
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
         return { ok: false, err: parseGeminiError(res.status, errText, modelId) };
@@ -739,7 +906,8 @@ async function callLLM(
     };
 
     const invokeWithConfigFallback = async (
-      modelId: string
+      modelId: string,
+      attemptTimeoutMs: number
     ): Promise<{ ok: true; text: string } | { ok: false; err: ParsedGeminiError }> => {
       const capsKey = `${origin}|${apiVersion}|${modelId}`;
       const cachedCaps = geminiModelCapsCache.get(capsKey);
@@ -752,21 +920,21 @@ async function callLLM(
           };
       let changed = false;
 
-      let res = await invokeGenerate(modelId, opts);
+      let res = await invokeGenerate(modelId, opts, attemptTimeoutMs);
       if (!res.ok && opts.useThinkingZero && res.err.isThinkingConfigUnsupported) {
         opts = { ...opts, useThinkingZero: false };
         changed = true;
-        res = await invokeGenerate(modelId, opts);
+        res = await invokeGenerate(modelId, opts, attemptTimeoutMs);
       }
       if (!res.ok && opts.useJsonMime && res.err.isResponseMimeUnsupported) {
         opts = { ...opts, useJsonMime: false };
         changed = true;
-        res = await invokeGenerate(modelId, opts);
+        res = await invokeGenerate(modelId, opts, attemptTimeoutMs);
       }
       if (!res.ok && opts.useGenerationConfig && res.err.isConfigArgUnsupported) {
         opts = { useJsonMime: false, useGenerationConfig: false, useThinkingZero: false };
         changed = true;
-        res = await invokeGenerate(modelId, opts);
+        res = await invokeGenerate(modelId, opts, attemptTimeoutMs);
       }
       if (res.ok && (changed || !cachedCaps)) {
         geminiModelCapsCache.set(capsKey, opts);
@@ -777,58 +945,125 @@ async function callLLM(
 
     const loadDiscoveredIds = async (): Promise<string[]> => {
       const cached = discoveredGeminiModelsCache.get(cacheKey);
-      if (cached && cached.length > 0) return cached;
+      if (cached && cached.ids.length > 0 && cached.expiresAt > Date.now()) {
+        return cached.ids;
+      }
       const models = await listGeminiModels({ apiKey, baseUrl: config.baseUrl });
       const ids = models.map((m) => m.id);
-      if (ids.length > 0) discoveredGeminiModelsCache.set(cacheKey, ids);
+      if (ids.length > 0) {
+        discoveredGeminiModelsCache.set(cacheKey, {
+          ids,
+          expiresAt: Date.now() + GEMINI_DISCOVERY_TTL_MS,
+        });
+        persistGeminiCaches();
+      }
       return ids;
     };
 
+    pruneExpiredGeminiEntries();
     const tried = new Set<string>();
     const queue: string[] = [];
-    const enqueue = (id?: string | null) => {
+    const cooledBackup: string[] = [];
+    const enqueue = (id?: string | null, preferFront = false) => {
       const norm = normalizeGeminiModel(id || '');
-      if (norm && !tried.has(norm) && !queue.includes(norm)) queue.push(norm);
+      if (!norm || tried.has(norm)) return;
+      if (isGeminiModelCoolingDown(cacheKey, norm)) {
+        if (!queue.includes(norm) && !cooledBackup.includes(norm)) {
+          cooledBackup.push(norm);
+        }
+        return;
+      }
+      const cooledIdx = cooledBackup.indexOf(norm);
+      if (cooledIdx !== -1) cooledBackup.splice(cooledIdx, 1);
+      const existingIdx = queue.indexOf(norm);
+      if (existingIdx !== -1) {
+        if (preferFront && existingIdx > 0) {
+          queue.splice(existingIdx, 1);
+          queue.unshift(norm);
+        }
+        return;
+      }
+      if (preferFront) queue.unshift(norm);
+      else queue.push(norm);
     };
 
+    let discoveredAttempted = false;
+    let configuredFailedPermanently = false;
+    const cachedFallback = configuredModel
+      ? fallbackGeminiModelCache.get(`${cacheKey}|${configuredModel}`)
+      : undefined;
+
     if (configuredModel) {
-      const cachedFallback = fallbackGeminiModelCache.get(`${cacheKey}|${configuredModel}`);
-      if (cachedFallback) enqueue(cachedFallback);
-      enqueue(configuredModel);
-    } else {
-      const cachedResolved = resolvedGeminiModelCache.get(cacheKey);
-      if (cachedResolved) {
-        enqueue(cachedResolved);
+      const configuredCooling = isGeminiModelCoolingDown(cacheKey, configuredModel);
+      if (cachedFallback && (cachedFallback.permanent || configuredCooling)) {
+        enqueue(cachedFallback.model);
+        enqueue(configuredModel);
       } else {
+        enqueue(configuredModel);
+        if (cachedFallback) enqueue(cachedFallback.model);
+      }
+      if (queue.length === 0) {
+        discoveredAttempted = true;
         try {
           const ids = await loadDiscoveredIds();
           for (const id of ids) enqueue(id);
         } catch (err: any) {
-          if (queue.length === 0) throw err;
+          if (cooledBackup.length === 0) throw err;
         }
       }
-      if (queue.length === 0) {
+    } else {
+      const cachedResolved = resolvedGeminiModelCache.get(cacheKey);
+      if (cachedResolved && !isGeminiModelCoolingDown(cacheKey, cachedResolved)) {
+        enqueue(cachedResolved);
+      } else {
+        if (cachedResolved) enqueue(cachedResolved);
+        discoveredAttempted = true;
+        try {
+          const ids = await loadDiscoveredIds();
+          for (const id of ids) enqueue(id);
+        } catch (err: any) {
+          if (queue.length === 0 && cooledBackup.length === 0) throw err;
+        }
+      }
+      if (queue.length === 0 && cooledBackup.length === 0) {
         throw new Error('当前 Gemini API Key 下未找到支持 generateContent 的可用文本模型，请在设置中手动填写模型名称或改用 DeepSeek。');
       }
     }
 
-    let discoveredAttempted = !configuredModel && !resolvedGeminiModelCache.has(cacheKey);
+    if (queue.length === 0 && cooledBackup.length > 0) {
+      queue.push(...cooledBackup.splice(0, cooledBackup.length));
+    }
+
+    const overallDeadline = Date.now() + Math.max(timeoutMs * 2, LLM_GEMINI_OVERALL_TIMEOUT_MS);
     let lastErr: ParsedGeminiError | null = null;
     let lastModel = '';
     const maxAttempts = 6;
+    let usedSingleModelRetry = false;
 
     while (queue.length > 0 && tried.size < maxAttempts) {
+      const remainingMs = overallDeadline - Date.now();
+      if (tried.size > 0 && remainingMs < 2500) break;
+
       const candidate = queue.shift()!;
       if (tried.has(candidate)) continue;
       tried.add(candidate);
       lastModel = candidate;
 
-      const outcome = await invokeWithConfigFallback(candidate);
+      const attemptTimeoutMs =
+        tried.size === 1
+          ? Math.min(timeoutMs, Math.max(4000, remainingMs))
+          : Math.min(timeoutMs, LLM_FALLBACK_ATTEMPT_TIMEOUT_MS, Math.max(4000, remainingMs));
+
+      const outcome = await invokeWithConfigFallback(candidate, attemptTimeoutMs);
       if (outcome.ok) {
+        clearGeminiModelCooldown(cacheKey, candidate);
         if (!configuredModel) {
           resolvedGeminiModelCache.set(cacheKey, candidate);
         } else if (candidate !== configuredModel) {
-          fallbackGeminiModelCache.set(`${cacheKey}|${configuredModel}`, candidate);
+          fallbackGeminiModelCache.set(`${cacheKey}|${configuredModel}`, {
+            model: candidate,
+            permanent: configuredFailedPermanently,
+          });
         }
         persistGeminiCaches();
         return outcome.text;
@@ -836,33 +1071,37 @@ async function callLLM(
 
       lastErr = outcome.err;
       if (outcome.err.isRegionBlocked || outcome.err.isInvalidApiKey) {
-        throw new Error(formatGeminiErrorMessage(outcome.err, candidate));
+        throw new Error(formatGeminiErrorMessage(outcome.err, candidate, tried.size));
       }
 
-      const shouldFallback = outcome.err.isModelUnavailable || outcome.err.isZeroQuotaModel;
+      const isPermanentFail = outcome.err.isModelUnavailable || outcome.err.isZeroQuotaModel;
+      const shouldFallback = isPermanentFail || outcome.err.isTransient;
       if (!shouldFallback) {
-        throw new Error(formatGeminiErrorMessage(outcome.err, candidate));
+        throw new Error(formatGeminiErrorMessage(outcome.err, candidate, tried.size));
       }
 
-      if (candidate === resolvedGeminiModelCache.get(cacheKey)) {
+      if (configuredModel && candidate === configuredModel && isPermanentFail) {
+        configuredFailedPermanently = true;
+      }
+
+      const cooldownMs = getGeminiCooldownMs(outcome.err);
+      if (cooldownMs > 0) {
+        markGeminiModelCooldown(cacheKey, candidate, cooldownMs);
+      }
+
+      if (candidate === resolvedGeminiModelCache.get(cacheKey) && isPermanentFail) {
         resolvedGeminiModelCache.delete(cacheKey);
-        persistGeminiCaches();
       }
-      if (configuredModel && candidate === fallbackGeminiModelCache.get(`${cacheKey}|${configuredModel}`)) {
+      if (configuredModel && candidate === fallbackGeminiModelCache.get(`${cacheKey}|${configuredModel}`)?.model) {
         fallbackGeminiModelCache.delete(`${cacheKey}|${configuredModel}`);
-        persistGeminiCaches();
       }
+      persistGeminiCaches();
 
       if (outcome.err.suggestedModel) {
-        const sNorm = normalizeGeminiModel(outcome.err.suggestedModel);
-        if (sNorm && !tried.has(sNorm)) {
-          const idx = queue.indexOf(sNorm);
-          if (idx !== -1) queue.splice(idx, 1);
-          queue.unshift(sNorm);
-        }
+        enqueue(outcome.err.suggestedModel, true);
       }
 
-      if (!discoveredAttempted) {
+      if (!discoveredAttempted && queue.length === 0) {
         discoveredAttempted = true;
         try {
           const ids = await loadDiscoveredIds();
@@ -871,10 +1110,35 @@ async function callLLM(
           // 忽略模型发现异常，继续尝试队列或抛出原始错误
         }
       }
+
+      // 若账号下仅剩唯一候选模型且遇到非超时瞬态波动（如 503/429），退避重试 1 次
+      if (
+        !usedSingleModelRetry &&
+        queue.length === 0 &&
+        cooledBackup.length === 0 &&
+        tried.size === 1 &&
+        outcome.err.isTransient &&
+        !outcome.err.isTimeout &&
+        overallDeadline - Date.now() > 6000
+      ) {
+        usedSingleModelRetry = true;
+        await sleepMs(700);
+        const retryTimeoutMs = Math.min(timeoutMs, LLM_FALLBACK_ATTEMPT_TIMEOUT_MS, Math.max(4000, overallDeadline - Date.now()));
+        const retryOutcome = await invokeWithConfigFallback(candidate, retryTimeoutMs);
+        if (retryOutcome.ok) {
+          clearGeminiModelCooldown(cacheKey, candidate);
+          persistGeminiCaches();
+          return retryOutcome.text;
+        }
+        lastErr = retryOutcome.err;
+        if (retryOutcome.err.isRegionBlocked || retryOutcome.err.isInvalidApiKey) {
+          throw new Error(formatGeminiErrorMessage(retryOutcome.err, candidate, tried.size));
+        }
+      }
     }
 
     if (lastErr) {
-      throw new Error(formatGeminiErrorMessage(lastErr, lastModel));
+      throw new Error(formatGeminiErrorMessage(lastErr, lastModel, tried.size));
     }
     throw new Error('未找到可用的 Gemini 模型，请在设置中点击获取可用模型或改用 DeepSeek。');
   }
