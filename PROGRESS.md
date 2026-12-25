@@ -14,7 +14,10 @@
    - `PairAuthContext` 维护全局唯一房间频道与 Presence 在线感知，支持 5 秒状态环形缓存、`visibilitychange` 防唤醒反杀及 `pagehide` 快速 `untrack`；
    - 统一数据库记录 UUID 主键与状态竞态防护，[migration_v7_replica_identity.sql](supabase/migration_v7_replica_identity.sql) 为核心同步表开启 `REPLICA IDENTITY FULL`；
    - GuessWhat 采用单调毫秒时间戳 `rev` 与 `reset: true` 跳过策略；你画我猜采用 `0~10000` 整型压缩、45ms 微批次与 3 秒防抖快照（结算时显式清空）；动态空间采用 `Blob URL` 单阶段图传、30 条/4KB 缓存保护及 `increment_badge_balance` 原子 RPC。
-3. **目录迁移与可移植性检查**：
+3. **Gemini 503 高负载自动降级与冷却**：
+   - `src/lib/ai/guessAI.ts` 新增 `503/UNAVAILABLE`、`500/502/504`、瞬时 `429` 与 `AbortError` 超时的识别及自动模型降级（避免单模型高负载卡死），并提高非零思考模式输出上限至 `max(maxTokens * 4, 2048)`；
+   - 持久化模型临时冷却（`503` 3 分钟 / `5xx`/超时 2 分钟 / `429` 1 分钟 / `limit:0` 10 分钟 / `404` 30 分钟）与 10 分钟模型发现列表缓存，总预算 28s / 降级单次 10s，单模型瞬态故障自动退避重试 1 次。
+4. **目录迁移与可移植性检查**：
    - 本地项目已整体迁移至独立目录 `duospace`；全仓源码、`.bat` 脚本（均采用 `cd /d "%~dp0"`）与说明文档已清理完毕，零旧绝对路径硬编码依赖。
 
 ## 3. 待办 SQL（首次部署需确认）
