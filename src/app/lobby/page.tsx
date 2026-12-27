@@ -4,12 +4,14 @@ import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { usePairAuth } from '@/context/PairAuthContext';
+import { fetchSyncPendingCount } from '@/lib/syncMatch/storage';
 import {
   HelpCircle,
   Palette,
   Activity,
   MapPin,
   Search,
+  HeartHandshake,
   Link2,
   ArrowRight,
   Info,
@@ -129,6 +131,24 @@ const MODULE_DETAILS: Record<string, ModuleInfo> = {
     ],
     tips: '双人合作模式点击「直接看汤底」需双方均确认才会揭晓，防止误触剧透！',
   },
+  syncMatch: {
+    id: 'syncMatch',
+    title: '默契同频',
+    subtitle: '同题同选 · 异步补答',
+    badge: 'SYNC',
+    color: 'border-[#545E79]',
+    bgColor: 'bg-[#EEF3FD]',
+    textColor: 'text-[#545E79]',
+    href: '/sync-match',
+    icon: HeartHandshake,
+    overview: '轻松无压力的双人默契问答。内置 60 道精选题目，涵盖日常偏好、恋爱脑洞、了解彼此与此刻状态四大分类，以及二选一、四选一、滑条与联想短词四种题型。',
+    rules: [
+      '严格防偷看机制：锁定答案前对方无法看到你的选择，集齐双方答案后同步翻牌（支持「仪式翻牌」与「极速展开」切换）。',
+      '支持实时与异步衔接：对方不在线时可先往后连抽，TA 上线后首页显示待作答角标，进入即定位到未答题补答。',
+      '随时点击「结束结算」即可生成默契战报卡，并可发布极简战报到动态空间（点击查看详情回看全题）。',
+    ],
+    tips: '联想短词题若字面不同但意思相通，双方都点「算我们默契！」即可改判命中！',
+  },
 };
 
 export default function LobbyPage() {
@@ -137,6 +157,7 @@ export default function LobbyPage() {
     pairCode,
     nickname,
     room,
+    isHost,
     isPaired,
     isLoading,
     partnerOnline,
@@ -146,6 +167,23 @@ export default function LobbyPage() {
   } = usePairAuth();
 
   const [activeInfoKey, setActiveInfoKey] = useState<string | null>(null);
+  const [syncPendingCount, setSyncPendingCount] = useState<number>(0);
+
+  useEffect(() => {
+    if (!pairCode) {
+      setSyncPendingCount(0);
+      return;
+    }
+    let active = true;
+    fetchSyncPendingCount(pairCode, isHost ? 'host' : 'guest')
+      .then((count) => {
+        if (active) setSyncPendingCount(count);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [pairCode, isHost]);
 
   useEffect(() => {
     if (!isLoading && !pairCode) {
@@ -284,9 +322,19 @@ export default function LobbyPage() {
                     <Icon className="w-5 h-5" />
                   </div>
                   <div className="truncate">
-                    <h2 className="text-sm font-bold text-[#2C3345] group-hover:text-[#545E79] transition-colors truncate">
-                      {mod.title}
-                    </h2>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <h2 className="text-sm font-bold text-[#2C3345] group-hover:text-[#545E79] transition-colors truncate">
+                        {mod.title}
+                      </h2>
+                      {mod.id === 'syncMatch' && syncPendingCount > 0 && (
+                        <span
+                          className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-bold shrink-0"
+                          data-testid="lobby-sync-pending-badge"
+                        >
+                          有 {syncPendingCount} 题待作答
+                        </span>
+                      )}
+                    </div>
                     <span className="text-[10px] text-[#64708F] font-mono block">
                       {mod.subtitle}
                     </span>

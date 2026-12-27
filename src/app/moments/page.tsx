@@ -39,6 +39,8 @@ import BadgeLedgerModal, {
 import DoodleModal from '@/components/moments/DoodleModal';
 import ReactionCapsules, { PRESET_EMOJIS } from '@/components/moments/ReactionCapsules';
 import QuickStatusBar from '@/components/moments/QuickStatusBar';
+import { SyncReportDetailModal } from '@/components/syncMatch/SyncReportCard';
+import type { SyncReportSnapshot } from '@/lib/syncMatch/types';
 
 // 解析支持单图、多图 JSON 数组或分隔符格式
 function parseImages(imageUrl: string | null | undefined): string[] {
@@ -223,6 +225,7 @@ export default function MomentsPage() {
   const [ledgerDefaultAsset, setLedgerDefaultAsset] = useState<AssetType | undefined>(undefined);
   const [showDoodleModal, setShowDoodleModal] = useState(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
+  const [viewingSyncReport, setViewingSyncReport] = useState<SyncReportSnapshot | null>(null);
   const [keyboardOffset, setKeyboardOffset] = useState<number>(0);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1286,6 +1289,9 @@ export default function MomentsPage() {
               prevPost.post_type !== 'status' &&
               prevPost.author_id === post.author_id;
             const isStatusPost = post.post_type === 'status';
+            const isSyncReportPost =
+              post.post_type === 'sync_match_report' ||
+              post.meta?.kind === 'sync_match_report';
             const statusLabel = post.content.startsWith('打卡状态：')
               ? post.content.slice('打卡状态：'.length).trim()
               : post.content;
@@ -1324,6 +1330,62 @@ export default function MomentsPage() {
                           <Trash2 className="w-3 h-3" />
                         </button>
                       )}
+                    </div>
+                  </div>
+                ) : isSyncReportPost ? (
+                  <div className="flex justify-center">
+                    <div
+                      className="w-full max-w-sm bg-white border border-[#BDC6E3] rounded-2xl px-3.5 py-2.5 shadow-2xs flex items-center justify-between gap-3"
+                      data-testid="moments-sync-report-card"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="px-1.5 py-0.5 rounded-md bg-[#EEF3FD] text-[#3D465C] border border-[#CAD4EE] text-[10px] font-bold">
+                            默契同频
+                          </span>
+                          <span className="text-[10px] text-[#9BA8C8] font-mono">
+                            {formatChatTime(post.created_at)}
+                          </span>
+                        </div>
+                        <div className="text-xs font-bold text-[#2C3345] truncate">
+                          已玩 {post.meta?.total_answered ?? post.meta?.report_snapshot?.total_answered ?? '-'} 题 · 默契率{' '}
+                          <span className="text-emerald-700 font-mono">
+                            {post.meta?.match_rate ?? post.meta?.report_snapshot?.match_rate ?? '-'}%
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (post.meta?.report_snapshot) {
+                              setViewingSyncReport(post.meta.report_snapshot as SyncReportSnapshot);
+                              return;
+                            }
+                            if (isSupabaseConfigured && post.meta?.session_id) {
+                              const { data } = await supabase.rpc('get_sync_report_detail', {
+                                p_session_id: post.meta.session_id,
+                              });
+                              if (data?.session?.report_snapshot) {
+                                setViewingSyncReport(data.session.report_snapshot as SyncReportSnapshot);
+                              }
+                            }
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#545E79] hover:bg-[#3D465C] text-white text-[11px] font-bold transition-colors"
+                        >
+                          查看详情
+                        </button>
+                        {isMine && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeletePost(post.id)}
+                            className="p-1 text-slate-400 hover:text-rose-500 transition-colors"
+                            title="删除战报动态"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ) : (
@@ -1758,6 +1820,15 @@ export default function MomentsPage() {
           setAttachedImages((prev) => [...prev, dataUrl]);
           setShowDoodleModal(false);
         }}
+      />
+
+      {/* 默契同频战报详情弹窗 */}
+      <SyncReportDetailModal
+        isOpen={Boolean(viewingSyncReport)}
+        snapshot={viewingSyncReport}
+        hostLabel={role === 'host' ? nickname : partnerNickname}
+        guestLabel={role === 'host' ? partnerNickname : nickname}
+        onClose={() => setViewingSyncReport(null)}
       />
 
       {/* 大图预览灯箱 */}

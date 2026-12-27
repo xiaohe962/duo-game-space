@@ -15,6 +15,7 @@ import {
   Activity,
   MapPin,
   Search,
+  HeartHandshake,
   Settings,
   AtSign,
 } from 'lucide-react';
@@ -64,6 +65,7 @@ export function Navbar() {
     if (pathname.startsWith('/moments')) return { title: '动态空间', icon: Activity };
     if (pathname.startsWith('/food')) return { title: '美食地图', icon: MapPin };
     if (pathname.startsWith('/turtle-soup')) return { title: '海龟汤', icon: Search };
+    if (pathname.startsWith('/sync-match')) return { title: '默契同频', icon: HeartHandshake };
     return { title: '', icon: null };
   };
 
