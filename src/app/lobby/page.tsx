@@ -9,6 +9,7 @@ import {
   Palette,
   Activity,
   MapPin,
+  Search,
   Link2,
   ArrowRight,
   Info,
@@ -109,6 +110,24 @@ const MODULE_DETAILS: Record<string, ModuleInfo> = {
       '支持海外大区自定义与国家归属迁移，并提供带校验的 JSON 导入/导出备份。',
     ],
     tips: '点击地图上的省份或大区可筛选对应美食并展开二级城市胶囊；拖拉抽屉手柄可切换收起 / 半屏 / 全屏三档视图。',
+  },
+  turtleSoup: {
+    id: 'turtleSoup',
+    title: '海龟汤',
+    subtitle: '双人/单人情境推理',
+    badge: 'SOUP',
+    color: 'border-[#545E79]',
+    bgColor: 'bg-[#D8E2FD]',
+    textColor: 'text-[#3D465C]',
+    href: '/turtle-soup',
+    icon: Search,
+    overview: '经典情境猜谜（海龟汤）推理游戏。内置清汤、红汤、黑汤、恋爱与日常四大汤种共 20 道精选逻辑题，也支持 AI 现场出题与房间自定义题库。',
+    rules: [
+      '支持三种模式：双人合作（AI 裁判、强制轮流与跳过）、人工主持（汤底严密隔离、手动勾选真相点进度）、单人练手（AI 裁判自由提问）。',
+      '普通提问仅返回「是 / 不是 / 无关 / 接近了」四枚徽章，不剧透吐槽；可点击钉选将关键问答加入共享线索板。',
+      'AI 裁判模式下整局共享 3 次模糊方向提示；结算后支持一键发布纯结果战报到动态空间（无剧透）。',
+    ],
+    tips: '双人合作模式点击「直接看汤底」需双方均确认才会揭晓，防止误触剧透！',
   },
 };
 

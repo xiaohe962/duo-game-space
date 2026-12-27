@@ -21,8 +21,13 @@
    - 使用 `d3-geo` + `d3-zoom` + `topojson-client` 渲染离线矢量地图，静态数据落盘于 `public/geo/`（`china_provinces.json` + `countries-110m.json`），零外部地图 CDN 依赖；对 DataV GeoJSON 执行球面绕向修正（含 `100000_JD`），剔除世界底图 `156`/`158`/`344`/`446` 重叠区，缩放阈值自动合并/拆分中国区域与角标；
    - 两层数据结构（菜品百科层 + 店铺体验层，一菜多地）与三档吸附抽屉（收起/半屏/全屏），支持跨层状态筛选与 0 店筛选、3 态气泡切状态、重名追加地区提醒、「今天吃啥」随机抽签、7 个默认海外大区及国家迁移/安全删除转移、带版本与枚举校验的 JSON 导入/导出备份；
    - 数据库脚本见 [migration_v11_food_map.sql](supabase/migration_v11_food_map.sql)（4 张独立表 + `is_food_room_member` RLS + 索引 + `REPLICA IDENTITY FULL` + Realtime 订阅），无 Supabase 配置时自动回退 `localStorage` 演示模式。
-5. **目录迁移与可移植性检查**：
+5. **独立「海龟汤」推理游戏模块（`/turtle-soup`）**：
+   - 复用 `guessAI.ts` 导出的 `callLLM`（零重复降级/冷却逻辑）、`GlobalSettingsModal` 与 `couple_posts` 纯结果动态发布（无资产耦合、零剧透）；
+   - 四大汤种（清汤/红汤/黑汤/恋爱与日常）共 20 道精选本地逻辑题库、AI 现场随机出题、自定义题库（含 AI 拆解核心真相点）与黑汤安全拦截友好提示；
+   - 三种模式（`coop_ai` 轮流/跳过/双人投票看汤底/共享 3 次提示、`human_host` 汤底严密隔离/手动勾选进度/4 大按钮判定、`solo_ai` 自由提问/二次确认看汤底）、5 档筛选气泡、共享线索板（无便签区）及 Realtime 同步；
+   - 数据库脚本见 [migration_v12_turtle_soup.sql](supabase/migration_v12_turtle_soup.sql)（3 张表 + `is_turtle_soup_room_member` RLS + 索引 + `REPLICA IDENTITY FULL` + Realtime 订阅）。
+6. **目录迁移与可移植性检查**：
    - 本地项目已整体迁移至独立目录 `duospace`；全仓源码、`.bat` 脚本（均采用 `cd /d "%~dp0"`）与说明文档已清理完毕，零旧绝对路径硬编码依赖。
 
 ## 3. 待办 SQL（首次部署需确认）
-- 在 Supabase SQL Editor 按需确认已执行 `supabase/migration_v5_perf_indexes.sql`、`supabase/migration_v6_atomic_perf.sql`、`supabase/migration_v7_replica_identity.sql`、`supabase/migration_v8_accounts_and_match_codes.sql`、`supabase/migration_v10_fix_session_rejoin_and_remove_legacy.sql` 以及本次新增的 `supabase/migration_v11_food_map.sql`。
+- 在 Supabase SQL Editor 按需确认已执行 `supabase/migration_v5_perf_indexes.sql`、`supabase/migration_v6_atomic_perf.sql`、`supabase/migration_v7_replica_identity.sql`、`supabase/migration_v8_accounts_and_match_codes.sql`、`supabase/migration_v10_fix_session_rejoin_and_remove_legacy.sql`、`supabase/migration_v11_food_map.sql` 以及本次新增的 `supabase/migration_v12_turtle_soup.sql`。

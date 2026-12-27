@@ -14,6 +14,7 @@ import {
   HelpCircle,
   Activity,
   MapPin,
+  Search,
   Settings,
   AtSign,
 } from 'lucide-react';
@@ -62,6 +63,7 @@ export function Navbar() {
     if (pathname.startsWith('/guess')) return { title: 'GuessWhat', icon: HelpCircle };
     if (pathname.startsWith('/moments')) return { title: '动态空间', icon: Activity };
     if (pathname.startsWith('/food')) return { title: '美食地图', icon: MapPin };
+    if (pathname.startsWith('/turtle-soup')) return { title: '海龟汤', icon: Search };
     return { title: '', icon: null };
   };
 

@@ -774,7 +774,7 @@ function extractGeminiText(data: any): string {
 /**
  * 统一大模型纯前端请求分发器
  */
-async function callLLM(
+export async function callLLM(
   systemPrompt: string,
   userPrompt: string,
   temperature = 0.7,
