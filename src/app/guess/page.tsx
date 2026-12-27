@@ -54,6 +54,7 @@ import {
   evaluateOffTrackWarning,
   generateWordCandidates,
   verifyQuestionFact,
+  isUserAbortError,
   AIFactCheckResult,
   AIOffTrackResult,
 } from '@/lib/ai/guessAI';
@@ -93,11 +94,16 @@ export default function GuessPage() {
   // AI 弹窗与状态
   const [showAISettings, setShowAISettings] = useState(false);
   const [aiModelName, setAiModelName] = useState<string>('未配置');
-  const [showAIAssistant, setShowAIAssistant] = useState(true);
   const [aiAction, setAiAction] = useState<'recommend' | 'hint' | 'offtrack' | null>(null);
   const aiLoading = aiAction !== null;
   const questionInputRef = useRef<HTMLInputElement | null>(null);
   const [aiWordsLoading, setAiWordsLoading] = useState(false);
+  const [aiWordsError, setAiWordsError] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<{
+    message: string;
+    retryAction?: 'recommend' | 'hint' | 'offtrack';
+  } | null>(null);
+  const [usedAIWords, setUsedAIWords] = useState<string[]>([]);
   const [aiRecommendations, setAiRecommendations] = useState<
     Array<{ question: string; rationale: string }> | null
   >(null);
@@ -106,6 +112,41 @@ export default function GuessPage() {
   const [factChecks, setFactChecks] = useState<
     Record<string, { loading: boolean; result?: AIFactCheckResult; error?: string }>
   >({});
+
+  // AI 竞态防护与中止控制器
+  const roundEpochRef = useRef<number>(0);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const aiWordsAbortRef = useRef<AbortController | null>(null);
+  const factCheckAbortsRef = useRef<Record<string, AbortController>>({});
+  const questionsRef = useRef<GuessQuestion[]>([]);
+  questionsRef.current = questions;
+
+  const resetRoundAIState = useCallback(() => {
+    roundEpochRef.current += 1;
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+    aiWordsAbortRef.current?.abort();
+    aiWordsAbortRef.current = null;
+    Object.values(factCheckAbortsRef.current).forEach((c) => c.abort());
+    factCheckAbortsRef.current = {};
+    setAiAction(null);
+    setAiWordsLoading(false);
+    setAiWordsError(null);
+    setAiError(null);
+    setAiRecommendations(null);
+    setStageHint(null);
+    setOffTrackResult(null);
+    setFactChecks({});
+    setUsedAIWords([]);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      aiAbortRef.current?.abort();
+      aiWordsAbortRef.current?.abort();
+      Object.values(factCheckAbortsRef.current).forEach((c) => c.abort());
+    };
+  }, []);
 
   // 快捷问题预设
   const QUICK_QUESTIONS = [
@@ -300,9 +341,12 @@ export default function GuessPage() {
       if (payload.reset) {
         setQuestions([]);
         setRecords([]);
+        resetRoundAIState();
       }
       if (payload.deletedQuestionId) {
         const delId = payload.deletedQuestionId;
+        factCheckAbortsRef.current[delId]?.abort();
+        delete factCheckAbortsRef.current[delId];
         setQuestions((prev) => prev.filter((q) => q.id !== delId));
         setFactChecks((prev) => {
           if (!(delId in prev)) return prev;
@@ -651,18 +695,32 @@ export default function GuessPage() {
     soundEffects.playPop();
   };
 
-  // 出题人：AI 灵感题库生成
+  // 出题人：AI 灵感题库生成（带排重、取消与轮次校验）
   const handleGenerateAIWords = async () => {
-    if (!isAIConfigured()) {
+    const effectivePairCode = pairCode || undefined;
+    if (!isAIConfigured(effectivePairCode)) {
       setShowAISettings(true);
       return;
     }
+    aiWordsAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiWordsAbortRef.current = controller;
+    const epoch = roundEpochRef.current;
+
+    setAiWordsError(null);
     setAiWordsLoading(true);
     try {
+      const excludeWords = Array.from(
+        new Set([...usedAIWords, ...candidateWords.map((w) => w.name)])
+      );
       const generated = await generateWordCandidates({
         theme: selectedTheme,
         count: 4,
+        excludeWords,
+        pairCode: effectivePairCode,
+        signal: controller.signal,
       });
+      if (epoch !== roundEpochRef.current || controller.signal.aborted) return;
       if (generated && generated.length > 0) {
         setCandidateWords(
           generated.map((w, idx) => ({
@@ -673,22 +731,35 @@ export default function GuessPage() {
             note: w.note,
           }))
         );
+        setUsedAIWords((prev) => [...prev, ...generated.map((w) => w.name)]);
         soundEffects.playDing();
+      } else {
+        setAiWordsError('AI 未返回新的候选词条，请重试');
       }
     } catch (err: any) {
-      alert(err.message || 'AI 题库生成失败');
+      if (epoch !== roundEpochRef.current || controller.signal.aborted || isUserAbortError(err)) {
+        return;
+      }
+      setAiWordsError(err?.message || 'AI 题库生成失败');
     } finally {
-      setAiWordsLoading(false);
+      if (aiWordsAbortRef.current === controller) aiWordsAbortRef.current = null;
+      if (epoch === roundEpochRef.current) setAiWordsLoading(false);
     }
   };
 
-  // 出题人：事实查证助手
+  // 出题人：事实查证助手（轮次与问题存在性双重校验）
   const handleFactCheck = async (question: GuessQuestion) => {
     if (!session?.secret_word) return;
-    if (!isAIConfigured()) {
+    const effectivePairCode = pairCode || undefined;
+    if (!isAIConfigured(effectivePairCode)) {
       setShowAISettings(true);
       return;
     }
+
+    factCheckAbortsRef.current[question.id]?.abort();
+    const controller = new AbortController();
+    factCheckAbortsRef.current[question.id] = controller;
+    const epoch = roundEpochRef.current;
 
     setFactChecks((prev) => ({
       ...prev,
@@ -700,72 +771,149 @@ export default function GuessPage() {
         secretWord: session.secret_word,
         theme: session.theme || '通用',
         questionText: question.text,
+        pairCode: effectivePairCode,
+        signal: controller.signal,
       });
+      if (
+        epoch !== roundEpochRef.current ||
+        controller.signal.aborted ||
+        !questionsRef.current.some((q) => q.id === question.id)
+      ) {
+        return;
+      }
       setFactChecks((prev) => ({
         ...prev,
         [question.id]: { loading: false, result: res },
       }));
     } catch (err: any) {
+      if (
+        epoch !== roundEpochRef.current ||
+        controller.signal.aborted ||
+        isUserAbortError(err) ||
+        !questionsRef.current.some((q) => q.id === question.id)
+      ) {
+        return;
+      }
       setFactChecks((prev) => ({
         ...prev,
-        [question.id]: { loading: false, error: err.message || '查证失败' },
+        [question.id]: { loading: false, error: err?.message || '查证失败' },
       }));
+    } finally {
+      if (factCheckAbortsRef.current[question.id] === controller) {
+        delete factCheckAbortsRef.current[question.id];
+      }
     }
+  };
+
+  const handleCancelAIAction = () => {
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+    setAiAction(null);
   };
 
   // 猜词人：请求 AI 推荐下一问
   const handleRequestAIRecommend = async () => {
-    if (!isAIConfigured()) {
+    const effectivePairCode = pairCode || undefined;
+    if (!isAIConfigured(effectivePairCode)) {
       setShowAISettings(true);
       return;
     }
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    const epoch = roundEpochRef.current;
+
+    setAiError(null);
     setAiAction('recommend');
     try {
       const res = await generateQuestionRecommendations({
         theme: session?.theme || '通用',
         questions,
+        pairCode: effectivePairCode,
+        signal: controller.signal,
       });
+      if (epoch !== roundEpochRef.current || controller.signal.aborted) return;
       setAiRecommendations(res.questions);
     } catch (err: any) {
-      alert(err.message || 'AI 推荐失败');
+      if (epoch !== roundEpochRef.current || controller.signal.aborted || isUserAbortError(err)) {
+        return;
+      }
+      setAiError({
+        message: err?.message || 'AI 推荐失败',
+        retryAction: 'recommend',
+      });
     } finally {
-      setAiAction(null);
+      if (aiAbortRef.current === controller) aiAbortRef.current = null;
+      if (epoch === roundEpochRef.current) setAiAction(null);
     }
   };
 
   // 猜词人：请求 AI 阶段提示
   const handleRequestAIHint = async () => {
-    if (!isAIConfigured()) {
+    const effectivePairCode = pairCode || undefined;
+    if (!isAIConfigured(effectivePairCode)) {
       setShowAISettings(true);
       return;
     }
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    const epoch = roundEpochRef.current;
+
+    setAiError(null);
     setAiAction('hint');
     try {
       const res = await generateStageHint({
         theme: session?.theme || '通用',
         questions,
+        pairCode: effectivePairCode,
+        signal: controller.signal,
       });
+      if (epoch !== roundEpochRef.current || controller.signal.aborted) return;
       setStageHint(res);
     } catch (err: any) {
-      alert(err.message || 'AI 提示生成失败');
+      if (epoch !== roundEpochRef.current || controller.signal.aborted || isUserAbortError(err)) {
+        return;
+      }
+      setAiError({
+        message: err?.message || 'AI 提示生成失败',
+        retryAction: 'hint',
+      });
     } finally {
-      setAiAction(null);
+      if (aiAbortRef.current === controller) aiAbortRef.current = null;
+      if (epoch === roundEpochRef.current) setAiAction(null);
     }
   };
 
   // 猜词人：请求偏航评估
   const handleEvaluateOffTrack = async () => {
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    const epoch = roundEpochRef.current;
+
+    setAiError(null);
     setAiAction('offtrack');
     try {
       const res = await evaluateOffTrackWarning({
         theme: session?.theme || '通用',
         questions,
+        pairCode: pairCode || undefined,
+        signal: controller.signal,
       });
+      if (epoch !== roundEpochRef.current || controller.signal.aborted) return;
       setOffTrackResult(res);
     } catch (err: any) {
-      alert(err.message || '评估失败');
+      if (epoch !== roundEpochRef.current || controller.signal.aborted || isUserAbortError(err)) {
+        return;
+      }
+      setAiError({
+        message: err?.message || '评估失败',
+        retryAction: 'offtrack',
+      });
     } finally {
-      setAiAction(null);
+      if (aiAbortRef.current === controller) aiAbortRef.current = null;
+      if (epoch === roundEpochRef.current) setAiAction(null);
     }
   };
 
@@ -860,10 +1008,7 @@ export default function GuessPage() {
     setSession(restartedSession);
     setQuestions([]);
     setRecords([]);
-    setAiRecommendations(null);
-    setStageHint(null);
-    setOffTrackResult(null);
-    setFactChecks({});
+    resetRoundAIState();
     setCandidateWords(getRandomWords(4, selectedTheme));
     soundEffects.playDing();
     broadcastDelta({ session: restartedSession, reset: true, sound: 'ding' });
@@ -911,6 +1056,7 @@ export default function GuessPage() {
     setSession(updatedSession);
     setQuestions([]);
     setRecords([]);
+    resetRoundAIState();
     soundEffects.playDing();
     broadcastDelta({ session: updatedSession, reset: true, sound: 'ding' });
 
@@ -967,10 +1113,7 @@ export default function GuessPage() {
     setSession(nextSession);
     setQuestions([]);
     setRecords([]);
-    setAiRecommendations(null);
-    setStageHint(null);
-    setOffTrackResult(null);
-    setFactChecks({});
+    resetRoundAIState();
     setCandidateWords(getRandomWords(4, selectedTheme));
     soundEffects.playDing();
     broadcastDelta({ session: nextSession, reset: true, sound: 'ding' });
@@ -1022,10 +1165,11 @@ export default function GuessPage() {
           <button
             type="button"
             onClick={() => setShowAISettings(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#BDC6E3] hover:border-[#545E79] bg-[#EEF3FD] hover:bg-white text-[#545E79] text-xs font-semibold transition-all active:scale-95 shadow-2xs"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#BDC6E3] hover:border-[#545E79] bg-[#EEF3FD] hover:bg-white text-[#545E79] text-xs font-semibold transition-all active:scale-95 shadow-2xs min-w-0"
+            title={`AI: ${aiModelName}`}
           >
-            <Settings className="w-3.5 h-3.5" />
-            <span>AI: {aiModelName}</span>
+            <Settings className="w-3.5 h-3.5 shrink-0" />
+            <span className="max-w-[120px] sm:max-w-[160px] truncate">AI: {aiModelName}</span>
           </button>
 
           {/* 阶段 2 放弃本局按钮 */}
@@ -1121,9 +1265,47 @@ export default function GuessPage() {
                   ) : (
                     <Sparkles className="w-3.5 h-3.5 text-[#D8E2FD]" />
                   )}
-                  <span>AI 灵感题库</span>
+                  <span>{aiWordsLoading ? '生成中...' : 'AI 灵感题库'}</span>
                 </button>
+                {aiWordsLoading && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      aiWordsAbortRef.current?.abort();
+                      aiWordsAbortRef.current = null;
+                      setAiWordsLoading(false);
+                    }}
+                    className="inline-flex items-center px-3 py-2 rounded-xl border border-[#BDC6E3] text-[#545E79] hover:bg-slate-50 text-xs font-medium"
+                  >
+                    取消
+                  </button>
+                )}
               </div>
+
+              {aiWordsError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] text-rose-700 flex flex-wrap items-center justify-between gap-2">
+                  <span className="flex items-start gap-1.5 min-w-0 flex-1 break-words">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{aiWordsError}</span>
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleGenerateAIWords}
+                      className="px-2 py-0.5 rounded-md bg-white border border-rose-200 text-rose-700 hover:bg-rose-100 font-semibold"
+                    >
+                      重试
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAISettings(true)}
+                      className="px-2 py-0.5 rounded-md bg-white border border-[#BDC6E3] text-[#545E79] hover:bg-[#EEF3FD] font-semibold"
+                    >
+                      检查 AI 设置
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* 自定义词语输入 */}
               <div className="pt-4 border-t border-[#CAD4EE]/40 flex flex-col sm:flex-row gap-2.5">
@@ -1402,7 +1584,7 @@ export default function GuessPage() {
                         <Sparkles className="w-3.5 h-3.5 text-[#545E79]" />
                         <span>AI 思路助手</span>
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           onClick={handleRequestAIRecommend}
@@ -1442,8 +1624,49 @@ export default function GuessPage() {
                           )}
                           <span>{aiAction === 'offtrack' ? '评估中...' : '偏航评估'}</span>
                         </button>
+                        {aiLoading && (
+                          <button
+                            type="button"
+                            onClick={handleCancelAIAction}
+                            className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-[11px] font-medium text-[#64708F]"
+                          >
+                            取消
+                          </button>
+                        )}
                       </div>
                     </div>
+
+                    {/* 非阻塞内联 AI 错误提示条 */}
+                    {aiError && (
+                      <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-700 flex flex-wrap items-center justify-between gap-2 animate-fade-in">
+                        <span className="flex items-start gap-1.5 min-w-0 flex-1 break-words">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>{aiError.message}</span>
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {aiError.retryAction && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (aiError.retryAction === 'recommend') void handleRequestAIRecommend();
+                                else if (aiError.retryAction === 'hint') void handleRequestAIHint();
+                                else if (aiError.retryAction === 'offtrack') void handleEvaluateOffTrack();
+                              }}
+                              className="px-2 py-0.5 rounded-md bg-white border border-rose-200 text-rose-700 hover:bg-rose-100 font-semibold"
+                            >
+                              重试
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setShowAISettings(true)}
+                            className="px-2 py-0.5 rounded-md bg-white border border-[#BDC6E3] text-[#545E79] hover:bg-[#EEF3FD] font-semibold"
+                          >
+                            检查 AI 设置
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {/* AI 推荐问题展示 (一键填入输入框) */}
                     {aiRecommendations && aiRecommendations.length > 0 && (
@@ -1484,10 +1707,10 @@ export default function GuessPage() {
                       </div>
                     )}
 
-                    {/* AI 偏航评估展示 */}
+                    {/* AI 偏航评估展示（区分 AI 评估 vs 本地规则及降级原因） */}
                     {offTrackResult && (
                       <div
-                        className={`p-2.5 rounded-lg border text-xs leading-relaxed animate-fade-in ${
+                        className={`p-2.5 rounded-lg border text-xs leading-relaxed animate-fade-in space-y-1 ${
                           offTrackResult.status === 'effective'
                             ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
                             : offTrackResult.status === 'possible_off_track'
@@ -1495,14 +1718,30 @@ export default function GuessPage() {
                             : 'bg-white border-[#BDC6E3] text-[#64708F]'
                         }`}
                       >
-                        <span className="font-bold block mb-0.5 text-[11px]">
-                          {offTrackResult.status === 'effective'
-                            ? '✔ 推进正常'
-                            : offTrackResult.status === 'possible_off_track'
-                            ? '⚠ 可能偏航'
-                            : 'ℹ 信息补充中'}
-                        </span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-[11px]">
+                            {offTrackResult.status === 'effective'
+                              ? '✔ 推进正常'
+                              : offTrackResult.status === 'possible_off_track'
+                              ? '⚠ 可能偏航'
+                              : 'ℹ 信息补充中'}
+                          </span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded font-medium border shrink-0 ${
+                              offTrackResult.source === 'ai'
+                                ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                                : 'bg-slate-100 border-slate-200 text-slate-600'
+                            }`}
+                          >
+                            {offTrackResult.source === 'ai' ? 'AI 评估' : '本地规则'}
+                          </span>
+                        </div>
                         <p className="text-[11px]">{offTrackResult.rationale}</p>
+                        {offTrackResult.fallbackReason && (
+                          <p className="text-[10px] opacity-80 break-words">
+                            降级原因：{offTrackResult.fallbackReason}
+                          </p>
+                        )}
                       </div>
                     )}
                   </div>

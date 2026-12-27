@@ -120,7 +120,11 @@ export function TurtleSoupSetup({
           },
         });
       } else {
-        const generated = await generateTurtleSoupPuzzle({ soupType, difficulty });
+        const generated = await generateTurtleSoupPuzzle({
+          soupType,
+          difficulty,
+          pairCode: pairCode || undefined,
+        });
         await onStart({
           mode,
           hostSlot,

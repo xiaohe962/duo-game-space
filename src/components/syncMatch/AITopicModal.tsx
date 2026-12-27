@@ -52,6 +52,7 @@ export function AITopicModal({
         categories,
         promptTypes,
         count: 6,
+        pairCode: pairCode || undefined,
       });
       await onEnqueue(items, saveToCustom);
       setTopic('');

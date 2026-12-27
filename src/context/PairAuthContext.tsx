@@ -10,7 +10,12 @@ import {
   normalizeUsername,
   usernameToAuthEmail,
 } from '@/lib/supabase/client';
-import { pullRemoteRoomAIConfig, clearGeminiModelCaches, AIConfig } from '@/lib/ai/guessAI';
+import {
+  pullRemoteRoomAIConfig,
+  applyRemoteRoomAIConfigRow,
+  clearLocalRoomAIConfig,
+  clearGeminiModelCaches,
+} from '@/lib/ai/guessAI';
 
 type BroadcastHandler = (payload: any) => void;
 
@@ -104,7 +109,6 @@ const STATE_SYNC_EVENTS = new Set([
   'GUESS:STATE_UPDATE',
   'ROOM:PARTNER_JOINED',
   'ROOM:NICKNAME_UPDATE',
-  'ROOM:AI_CONFIG_SYNC',
 ]);
 
 const EPHEMERAL_EVENTS = new Set(['DRAW:STROKE']);
@@ -176,7 +180,7 @@ function clearRoomLocalCaches(roomCodes: string[] = []) {
     localStorage.removeItem(STORAGE_KEY_ROLE);
     localStorage.removeItem(STORAGE_KEY_MOCK_ROOM);
     localStorage.removeItem(STORAGE_KEY_MOCK_MATCH);
-    localStorage.removeItem('duo_guess_ai_config');
+    clearGeminiModelCaches();
     for (const code of roomCodes) {
       if (code) {
         localStorage.removeItem(`${STORAGE_KEY_ROOM_CACHE}_${code}`);
@@ -355,11 +359,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         (nextCode !== null && channelPairCodeRef.current !== null && channelPairCodeRef.current !== nextCode);
 
       if (switchingRoom) {
-        if (pairCodeRef.current && nextCode !== pairCodeRef.current && typeof window !== 'undefined') {
-          try {
-            localStorage.removeItem('duo_guess_ai_config');
-          } catch (_) {}
-        }
+        clearGeminiModelCaches();
         resetChannelRuntime();
       }
 
@@ -387,11 +387,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           localStorage.setItem(STORAGE_KEY_NICKNAME, resolvedNick);
         } catch (_) {}
 
-        pullRemoteRoomAIConfig(nextCode).then((cfg) => {
-          if (cfg && typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: cfg }));
-          }
-        });
+        void pullRemoteRoomAIConfig(nextCode);
       } else {
         try {
           localStorage.removeItem(STORAGE_KEY_CODE);
@@ -774,6 +770,25 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
+    // 退房前主动删除本人上传的共享 AI 配置（作为前端双保险，数据库触发器亦会兜底）
+    const currentAccountId = accountRef.current?.id;
+    if (prevCode && currentAccountId) {
+      try {
+        const { error: aiDelErr } = await supabase
+          .from('room_ai_configs')
+          .delete()
+          .eq('pair_code', prevCode)
+          .eq('owner_account_id', currentAccountId);
+        if (
+          aiDelErr &&
+          aiDelErr.code !== '42P01' &&
+          aiDelErr.code !== 'PGRST205'
+        ) {
+          console.warn('退房前清理本人共享 AI 配置异常:', aiDelErr.message);
+        }
+      } catch (_) {}
+    }
+
     const { data, error } = await supabase.rpc('leave_current_room');
     if (error) {
       const msg = (error.message || '').toLowerCase();
@@ -1126,21 +1141,11 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           cacheRoomLocally(next);
           return next;
         });
-      } else if (eventName === 'ROOM:AI_CONFIG_SYNC' && payload?.config) {
-        const cfg = payload.config as AIConfig;
-        if (typeof window !== 'undefined' && cfg?.apiKey) {
-          localStorage.setItem(`duo_room_ai_config_${pairCode}`, JSON.stringify(cfg));
-          localStorage.setItem('duo_guess_ai_config', JSON.stringify(cfg));
-          clearGeminiModelCaches();
-          window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: cfg }));
-        }
+      } else if (eventName === 'ROOM:AI_CONFIG_SYNC') {
+        // 无密钥信号：忽略任何广播体中的 config 字段，仅重新拉取云端受控表
+        void pullRemoteRoomAIConfig(pairCode);
       } else if (eventName === 'ROOM:AI_CONFIG_CLEAR') {
-        if (typeof window !== 'undefined') {
-          localStorage.removeItem(`duo_room_ai_config_${pairCode}`);
-          localStorage.removeItem('duo_guess_ai_config');
-          clearGeminiModelCaches();
-          window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: null }));
-        }
+        clearLocalRoomAIConfig(pairCode, true);
       } else if (eventName === 'ROOM:PARTNER_LEFT') {
         void refreshSessionRoom();
       }
@@ -1218,18 +1223,23 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'user_status', filter: roomFilter },
+        { event: '*', schema: 'public', table: 'room_ai_configs', filter: roomFilter },
         (change: any) => {
-          const row = change?.new;
-          if (row?.user_id === `room_ai_config_${pairCode}`) {
-            pullRemoteRoomAIConfig(pairCode).then((cfg) => {
-              clearGeminiModelCaches();
-              if (typeof window !== 'undefined') {
-                window.dispatchEvent(new CustomEvent('duo_ai_config_updated', { detail: cfg }));
-              }
-            });
+          if (change?.eventType === 'DELETE') {
+            if (change?.old?.pair_code === pairCode) {
+              clearLocalRoomAIConfig(pairCode, true);
+            }
             return;
           }
+          if (change?.new?.pair_code === pairCode) {
+            applyRemoteRoomAIConfigRow(pairCode, change.new);
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'user_status', filter: roomFilter },
+        (change: any) => {
           emitLocalEvent('DB:MOMENTS_CHANGED', { table: 'user_status', change });
         }
       );

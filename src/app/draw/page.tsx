@@ -4,7 +4,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import { usePairAuth } from '@/context/PairAuthContext';
-import { getRandomWords, WordItem } from '@/lib/data/wordBank';
+import { THEMES, getRandomWords, WordItem } from '@/lib/data/wordBank';
 import { DrawSession, DrawMessage, DrawStrokePayload, DrawStrokePoint } from '@/lib/types';
 import { supabase, isSupabaseConfigured, createUuid, isValidUuid } from '@/lib/supabase/client';
 import { soundEffects } from '@/lib/audio/sound';
@@ -14,6 +14,7 @@ import {
   isAIConfigured,
   getAIModelDisplayName,
   generateDrawWordCandidates,
+  isUserAbortError,
 } from '@/lib/ai/guessAI';
 
 const GlobalSettingsModal = dynamic(() => import('@/components/common/GlobalSettingsModal'), {
@@ -76,6 +77,7 @@ import {
   Sliders,
   Settings,
   Loader2,
+  AlertTriangle,
 } from 'lucide-react';
 
 // 精确控制在 11 种高频预制颜色（包含主题深烟青 #545E79、丁香暮蓝 #BDC6E3 与淡冰蓝 #D8E2FD），第 12 个格子为自选调色器
@@ -128,7 +130,20 @@ export default function DrawPage() {
   const [showAISettings, setShowAISettings] = useState(false);
   const [aiModelName, setAiModelName] = useState<string>('未配置');
   const [aiWordsLoading, setAiWordsLoading] = useState(false);
+  const [aiWordsError, setAiWordsError] = useState<string | null>(null);
+  const [selectedTheme, setSelectedTheme] = useState<string>('全部');
   const [usedWordNames, setUsedWordNames] = useState<string[]>([]);
+  const aiWordsAbortRef = useRef<AbortController | null>(null);
+  const usedWordNamesRef = useRef<string[]>([]);
+  usedWordNamesRef.current = usedWordNames;
+  const selectedThemeRef = useRef<string>(selectedTheme);
+  selectedThemeRef.current = selectedTheme;
+
+  useEffect(() => {
+    return () => {
+      aiWordsAbortRef.current?.abort();
+    };
+  }, []);
 
   // 角色固定标准 ID
   const hostId = pairCode ? `pair_${pairCode}_host` : '';
@@ -482,32 +497,59 @@ export default function DrawPage() {
   // 每局固定锁定 4 个候选词，避免组件渲染或重连时题目不断跳变
   useEffect(() => {
     if (candidateWords.length === 0) {
-      const initial = getRandomWords(4, undefined, usedWordNames);
+      const themeArg = selectedThemeRef.current === '全部' ? undefined : selectedThemeRef.current;
+      const initial = getRandomWords(4, themeArg, usedWordNames);
       setCandidateWords(initial);
       setUsedWordNames((prev) => [...prev, ...initial.map((w) => w.name)]);
     }
   }, [candidateWords.length, usedWordNames]);
 
-  // 主动换一批候选题目（优先排除历史已出词条，保证不重复）
-  const handleRefreshWords = () => {
-    const nextWords = getRandomWords(4, undefined, usedWordNames);
+  const handleSelectTheme = (theme: string) => {
+    if (theme === selectedTheme) return;
+    aiWordsAbortRef.current?.abort();
+    aiWordsAbortRef.current = null;
+    setAiWordsLoading(false);
+    setAiWordsError(null);
+    setSelectedTheme(theme);
+    const themeArg = theme === '全部' ? undefined : theme;
+    const nextWords = getRandomWords(4, themeArg, usedWordNamesRef.current);
     setCandidateWords(nextWords);
     setUsedWordNames((prev) => [...prev, ...nextWords.map((w) => w.name)]);
     soundEffects.playPop();
   };
 
-  // 调用大模型生成具象新词条（具备历史排重能力）
+  // 主动换一批候选题目（携带分类并优先排除历史已出词条）
+  const handleRefreshWords = () => {
+    setAiWordsError(null);
+    const themeArg = selectedTheme === '全部' ? undefined : selectedTheme;
+    const nextWords = getRandomWords(4, themeArg, usedWordNames);
+    setCandidateWords(nextWords);
+    setUsedWordNames((prev) => [...prev, ...nextWords.map((w) => w.name)]);
+    soundEffects.playPop();
+  };
+
+  // 调用大模型生成具象新词条（携带分类、历史排重、显式 pairCode 与取消控制）
   const handleGenerateAIWords = async () => {
-    if (!isAIConfigured()) {
+    const effectivePairCode = pairCode || undefined;
+    if (!isAIConfigured(effectivePairCode)) {
       setShowAISettings(true);
       return;
     }
+    aiWordsAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiWordsAbortRef.current = controller;
+
+    setAiWordsError(null);
     setAiWordsLoading(true);
     try {
       const aiWords = await generateDrawWordCandidates({
+        theme: selectedTheme,
         count: 4,
         excludeWords: usedWordNames,
+        pairCode: effectivePairCode,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       if (aiWords && aiWords.length > 0) {
         const mapped: WordItem[] = aiWords.map((w, idx) => ({
           id: 'ai_draw_' + Date.now() + '_' + idx,
@@ -520,11 +562,15 @@ export default function DrawPage() {
         setCandidateWords(mapped);
         setUsedWordNames((prev) => [...prev, ...mapped.map((m) => m.name)]);
         soundEffects.playDing();
+      } else {
+        setAiWordsError('AI 未返回新的候选词条，请重试');
       }
     } catch (err: any) {
-      alert(err.message || 'AI 题库生成失败');
+      if (controller.signal.aborted || isUserAbortError(err)) return;
+      setAiWordsError(err?.message || 'AI 题库生成失败');
     } finally {
-      setAiWordsLoading(false);
+      if (aiWordsAbortRef.current === controller) aiWordsAbortRef.current = null;
+      if (!controller.signal.aborted) setAiWordsLoading(false);
     }
   };
 
@@ -1215,9 +1261,19 @@ export default function DrawPage() {
       if (ctx) ctx.clearRect(0, 0, rect.width, rect.height);
     }
 
+    aiWordsAbortRef.current?.abort();
+    aiWordsAbortRef.current = null;
+    setAiWordsLoading(false);
+    setAiWordsError(null);
+    const restartedWords = getRandomWords(
+      4,
+      selectedTheme === '全部' ? undefined : selectedTheme,
+      usedWordNames
+    );
     setSession(restartedSession);
     setMessages([]);
-    setCandidateWords(getRandomWords(4));
+    setCandidateWords(restartedWords);
+    setUsedWordNames((prev) => [...prev, ...restartedWords.map((w) => w.name)]);
     soundEffects.playPop();
 
     broadcastState(restartedSession, [], 'DING', true);
@@ -1250,9 +1306,19 @@ export default function DrawPage() {
       category: '',
       hint: '',
     };
+    aiWordsAbortRef.current?.abort();
+    aiWordsAbortRef.current = null;
+    setAiWordsLoading(false);
+    setAiWordsError(null);
+    const takeoverWords = getRandomWords(
+      4,
+      selectedTheme === '全部' ? undefined : selectedTheme,
+      usedWordNames
+    );
     resetSyncState();
     setSession(nextSession);
-    setCandidateWords(getRandomWords(4));
+    setCandidateWords(takeoverWords);
+    setUsedWordNames((prev) => [...prev, ...takeoverWords.map((w) => w.name)]);
     soundEffects.playDing();
     broadcastState(nextSession, messages, 'DING');
 
@@ -1487,9 +1553,19 @@ export default function DrawPage() {
       if (ctx) ctx.clearRect(0, 0, rect.width, rect.height);
     }
 
+    aiWordsAbortRef.current?.abort();
+    aiWordsAbortRef.current = null;
+    setAiWordsLoading(false);
+    setAiWordsError(null);
+    const nextRoundWords = getRandomWords(
+      4,
+      selectedTheme === '全部' ? undefined : selectedTheme,
+      usedWordNames
+    );
     setSession(nextSession);
     setMessages([]);
-    setCandidateWords(getRandomWords(4));
+    setCandidateWords(nextRoundWords);
+    setUsedWordNames((prev) => [...prev, ...nextRoundWords.map((w) => w.name)]);
 
     broadcastState(nextSession, [], 'DING', true);
 
@@ -1560,10 +1636,13 @@ export default function DrawPage() {
           <button
             type="button"
             onClick={() => setShowAISettings(true)}
-            className="px-2 sm:px-2.5 py-1 rounded-lg bg-[#EEF3FD] hover:bg-[#D8E2FD] text-[#545E79] hover:text-[#2C3345] text-xs font-semibold flex items-center gap-1 transition-all active:scale-95 border border-[#BDC6E3]/60 shadow-2xs"
+            className="px-2 sm:px-2.5 py-1 rounded-lg bg-[#EEF3FD] hover:bg-[#D8E2FD] text-[#545E79] hover:text-[#2C3345] text-xs font-semibold flex items-center gap-1 transition-all active:scale-95 border border-[#BDC6E3]/60 shadow-2xs min-w-0"
+            title={`AI: ${aiModelName}`}
           >
-            <Settings className="w-3.5 h-3.5" />
-            <span className="text-[11px] sm:text-xs">AI: {aiModelName}</span>
+            <Settings className="w-3.5 h-3.5 shrink-0" />
+            <span className="text-[11px] sm:text-xs max-w-[120px] sm:max-w-[160px] truncate">
+              AI: {aiModelName}
+            </span>
           </button>
 
           {/* 重新开始按钮 */}
@@ -1616,19 +1695,45 @@ export default function DrawPage() {
               </div>
               <h2 className="text-base font-bold text-[#2C3345]">选择作画词条</h2>
 
-              <div className="grid grid-cols-2 gap-2.5 pt-2">
+              {/* 分类筛选标签 */}
+              <div className="flex flex-wrap gap-1.5 justify-center">
+                {THEMES.map((theme) => (
+                  <button
+                    key={theme}
+                    type="button"
+                    onClick={() => handleSelectTheme(theme)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-all ${
+                      selectedTheme === theme
+                        ? 'bg-[#545E79] text-white shadow-xs'
+                        : 'bg-[#EEF3FD] text-[#545E79] hover:bg-[#D8E2FD] border border-[#BDC6E3]/60'
+                    }`}
+                  >
+                    {theme}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
                 {candidateWords.map((word) => (
                   <button
                     key={word.id}
                     onClick={() => handleSelectWord(word)}
-                    className="p-3.5 rounded-xl bg-[#F7FAFE] hover:bg-[#EEF3FD] border border-[#BDC6E3] hover:border-[#545E79] text-left transition-all shadow-xs group"
+                    className="p-3.5 rounded-xl bg-[#F7FAFE] hover:bg-[#EEF3FD] border border-[#BDC6E3] hover:border-[#545E79] text-left transition-all shadow-xs group min-w-0"
                   >
                     <span className="text-xs font-bold text-[#2C3345] group-hover:text-[#545E79] block">
                       {word.name}
                     </span>
-                    <span className="text-[11px] text-[#64708F] mt-1 block">
+                    <span className="text-[10px] text-[#64708F] mt-0.5 block">
                       {word.theme}
                     </span>
+                    {word.drawHint && (
+                      <span
+                        className="text-[10px] text-[#545E79]/80 mt-1 block truncate"
+                        title={word.drawHint}
+                      >
+                        提示：{word.drawHint}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -1655,9 +1760,47 @@ export default function DrawPage() {
                   ) : (
                     <Sparkles className="w-3.5 h-3.5 text-[#D8E2FD]" />
                   )}
-                  <span>AI 题库</span>
+                  <span>{aiWordsLoading ? '生成中...' : 'AI 题库'}</span>
                 </button>
+                {aiWordsLoading && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      aiWordsAbortRef.current?.abort();
+                      aiWordsAbortRef.current = null;
+                      setAiWordsLoading(false);
+                    }}
+                    className="inline-flex items-center px-3 py-2 rounded-xl border border-[#BDC6E3] text-[#545E79] hover:bg-slate-50 text-xs font-medium"
+                  >
+                    取消
+                  </button>
+                )}
               </div>
+
+              {aiWordsError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] text-rose-700 flex flex-wrap items-center justify-between gap-2 text-left">
+                  <span className="flex items-start gap-1.5 min-w-0 flex-1 break-words">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{aiWordsError}</span>
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleGenerateAIWords}
+                      className="px-2 py-0.5 rounded-md bg-white border border-rose-200 text-rose-700 hover:bg-rose-100 font-semibold"
+                    >
+                      重试
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAISettings(true)}
+                      className="px-2 py-0.5 rounded-md bg-white border border-[#BDC6E3] text-[#545E79] hover:bg-[#EEF3FD] font-semibold"
+                    >
+                      AI 设置
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <div className="py-12 sm:py-16 text-center space-y-4 max-w-sm mx-auto">

@@ -89,6 +89,7 @@ export function CustomPuzzleModal({
         surface: surface.trim(),
         bottom: bottom.trim(),
         soupType,
+        pairCode: pairCode || undefined,
       });
       setKeyPoints(pts.map((p) => p.text));
     } catch (err: any) {

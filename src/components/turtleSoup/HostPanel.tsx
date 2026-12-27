@@ -62,6 +62,7 @@ export function HostPanel({
         soupType: session.soup_type,
         matchedPointIds: session.matched_point_ids,
         history: messages,
+        pairCode: pairCode || undefined,
       });
       setAiSuggestion(text);
     } catch (err: any) {

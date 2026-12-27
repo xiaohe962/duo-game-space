@@ -36,8 +36,14 @@
    - 严格防偷看隔离：[migration_v14_fold_story.sql](supabase/migration_v14_fold_story.sql) 撤销 `fold_story_lines` 客户端直连权限且不入 Realtime publication，全部读写走校对 `auth.uid()` 真实 `slot` + `FOR UPDATE` 行锁的 `SECURITY DEFINER` RPC，部分唯一索引约束同房间最多 1 本 `writing` 草稿；
    - 支持自由折纸（`6/8/10/12` 句，8–60 字）与经典填空（固定 5 步，2–30 字，可选全盲不看上一格）、撤回重写自动回填草稿与任务卡、3D `rotateX` 折纸逐段展开/自动连翻/全部展开/重播、主页异步待接句角标；
    - 动态空间最小扩展支持极简卡片（`post_type: 'fold_story_report'`），点击「查看详情」弹出全文并支持重播折纸展开动画。
-8. **目录迁移与可移植性检查**：
+8. **AI 接入安全加固与架构模块化重构（纯前端 BYOK + 受控表 + 无密钥广播）**：
+   - 将原 1,437 行 `src/lib/ai/guessAI.ts` 拆分为 6 个模块：[types.ts](src/lib/ai/types.ts)、[config.ts](src/lib/ai/config.ts)、[openaiAdapter.ts](src/lib/ai/openaiAdapter.ts)、[geminiAdapter.ts](src/lib/ai/geminiAdapter.ts)、[client.ts](src/lib/ai/client.ts)、[guessAI.ts](src/lib/ai/guessAI.ts)（保留全部兼容导出与 `callLLM`）；
+   - 数据库脚本见 [migration_v12_room_ai_security.sql](supabase/migration_v12_room_ai_security.sql)：新增 `is_pair_room_member(text)`、`room_ai_configs` 独立表（严格 RLS + `REPLICA IDENTITY FULL` + Realtime）、安全 PL/pgSQL 迁移旧 `user_status` `ai_config` 并删 `couple_rooms.ai_config`、`couple_rooms` `AFTER UPDATE` 退房自动清理本人 Key 触发器、收紧 `user_status` RLS；
+   - `config.ts` 与 `PairAuthContext.tsx` 彻底隔离房间键（`duo_room_ai_config_${pairCode}`）与个人键（`duo_guess_ai_config`），`getAIConfig(pairCode)` 取消隐式读 `duo_pair_code`（并同步给 `turtleSoupAI.ts`、`syncMatchAI.ts` 及调用方补齐可选 `pairCode` 透传），远端返回 `null` 主动清僵尸 Key，Broadcast 仅发无密钥变更信号，`room_ai_configs` 表未创建时自动降级旧 `user_status`；
+   - OpenAI/Gemini 适配器增强：`normalizeOpenAIEndpoint` 智能路径与 404 回退、响应体超时与 `AbortSignal` 取消、推理模型参数兼容与 400 回退、429/5xx 退避重试、`listOpenAIModels`、Gemini 原生 `systemInstruction` 与回退、空文本走降级与冷却、能力/fallback 缓存 TTL 与 key 隔离、排除 `gemma-*`、`callAIJson` 平衡括号提取与中文错误、`testAIConnection`；
+   - `GlobalSettingsModal.tsx` 拆分 `useEffect`（修复改昵称清空未保存 AI 配置 Bug）、增加保存范围切换与准确隐私说明、OpenAI 预设/模型拉取/连接测试、内联报错与 `saving` 锁；`guess/page.tsx` 与 `draw/page.tsx` 增加轮次 epoch 与中止竞态防护、内联非阻塞错误条、排重/分类/`drawHint` 与顶栏长模型名截断；移除无引用的 `AISettingsModal.tsx`，`.env.example` 补充静态导出安全提醒。
+9. **目录迁移与可移植性检查**：
    - 本地项目已整体迁移至独立目录 `duospace`；全仓源码、`.bat` 脚本（均采用 `cd /d "%~dp0"`）与说明文档已清理完毕，零旧绝对路径硬编码依赖。
 
 ## 3. 待办 SQL（首次部署需确认）
-- 在 Supabase SQL Editor 按需确认已执行 `supabase/migration_v5_perf_indexes.sql`、`supabase/migration_v6_atomic_perf.sql`、`supabase/migration_v7_replica_identity.sql`、`supabase/migration_v8_accounts_and_match_codes.sql`、`supabase/migration_v10_fix_session_rejoin_and_remove_legacy.sql`、`supabase/migration_v11_food_map.sql`、`supabase/migration_v12_turtle_soup.sql`、`supabase/migration_v13_sync_match.sql` 以及本次新增的 `supabase/migration_v14_fold_story.sql`。
+- 在 Supabase SQL Editor 按需确认已执行 `supabase/migration_v5_perf_indexes.sql`、`supabase/migration_v6_atomic_perf.sql`、`supabase/migration_v7_replica_identity.sql`、`supabase/migration_v8_accounts_and_match_codes.sql`、`supabase/migration_v10_fix_session_rejoin_and_remove_legacy.sql`、`supabase/migration_v11_food_map.sql`、`supabase/migration_v12_turtle_soup.sql`、`supabase/migration_v13_sync_match.sql`、`supabase/migration_v14_fold_story.sql`，以及本次安全加固新增的 **`supabase/migration_v12_room_ai_security.sql`**。

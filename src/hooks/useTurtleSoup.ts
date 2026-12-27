@@ -297,6 +297,7 @@ export function useTurtleSoup({
           matchedPointIds: cur.matched_point_ids,
           history: messagesRef.current,
           question: text,
+          pairCode: roomCode || undefined,
         });
 
         const updatedMsg = await updateTurtleSoupMessageVerdict(roomCode, msgId, res.verdict);
@@ -383,6 +384,7 @@ export function useTurtleSoup({
           matchedPointIds: cur.matched_point_ids,
           history: messagesRef.current,
           guess,
+          pairCode: roomCode || undefined,
         });
 
         const updatedMsg = await updateTurtleSoupMessageVerdict(
@@ -399,6 +401,7 @@ export function useTurtleSoup({
               snapshot: cur.puzzle_snapshot,
               soupType: cur.soup_type,
               history: messagesRef.current,
+              pairCode: roomCode || undefined,
             });
           }
           const patched = await patchTurtleSoupSession(roomCode, cur.id, {
@@ -459,6 +462,7 @@ export function useTurtleSoup({
         soupType: cur.soup_type,
         matchedPointIds: cur.matched_point_ids,
         history: messagesRef.current,
+        pairCode: roomCode || undefined,
       });
 
       const hintMsg = await appendTurtleSoupMessage({

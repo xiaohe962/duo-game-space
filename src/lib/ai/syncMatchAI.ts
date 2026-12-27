@@ -75,6 +75,7 @@ export async function generateSyncPromptsByTopic(params: {
   categories: SyncCategory[];
   promptTypes: SyncPromptType[];
   count?: number;
+  pairCode?: string;
 }): Promise<GeneratedSyncPrompt[]> {
   const count = Math.min(8, Math.max(5, params.count || 6));
   const cats = params.categories.length > 0 ? params.categories : ['daily', 'romance', 'know_each_other', 'right_now'] as SyncCategory[];
@@ -105,7 +106,11 @@ export async function generateSyncPromptsByTopic(params: {
   ]
 }`;
 
-  const raw = await callLLM(systemPrompt, userPrompt, 0.85, { maxTokens: 1200, timeoutMs: 22000 });
+  const raw = await callLLM(systemPrompt, userPrompt, 0.85, {
+    maxTokens: 1200,
+    timeoutMs: 22000,
+    pairCode: params.pairCode,
+  });
   const parsed = parseJsonObject(raw);
   const list = Array.isArray(parsed?.prompts) ? parsed.prompts : [];
   const valid: GeneratedSyncPrompt[] = [];

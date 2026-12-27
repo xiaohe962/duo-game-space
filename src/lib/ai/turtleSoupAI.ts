@@ -97,6 +97,7 @@ function normalizeMatchedIds(raw: unknown, keyPoints: TurtleSoupKeyPoint[], exis
 export async function generateTurtleSoupPuzzle(params: {
   soupType: TurtleSoupType;
   difficulty: 1 | 2 | 3;
+  pairCode?: string;
 }): Promise<TurtleSoupSnapshot> {
   const meta = SOUP_TYPE_META[params.soupType];
   const diffText = params.difficulty === 1 ? '简单（线索直观）' : params.difficulty === 2 ? '中等（需要转折）' : '困难（多步推理）';
@@ -127,7 +128,11 @@ export async function generateTurtleSoupPuzzle(params: {
 }`;
 
   try {
-    const raw = await callLLM(systemPrompt, userPrompt, 0.9, { maxTokens: 700, timeoutMs: 20000 });
+    const raw = await callLLM(systemPrompt, userPrompt, 0.9, {
+      maxTokens: 700,
+      timeoutMs: 20000,
+      pairCode: params.pairCode,
+    });
     const parsed = parseStrictJsonObject(raw);
     const title = String(parsed.title || '').trim();
     const surface = String(parsed.surface || '').trim();
@@ -166,6 +171,7 @@ export async function extractTurtleSoupKeyPoints(params: {
   surface: string;
   bottom: string;
   soupType: TurtleSoupType;
+  pairCode?: string;
 }): Promise<TurtleSoupKeyPoint[]> {
   const systemPrompt = `你是海龟汤结构化编辑助手。请根据给定的汤面和汤底，提炼出 3～4 条最关键、可供裁判判定进度的核心真相点。严格输出纯 JSON。`;
   const userPrompt = `标题：${params.title || '未命名'}
@@ -182,7 +188,10 @@ export async function extractTurtleSoupKeyPoints(params: {
 }`;
 
   try {
-    const raw = await callLLM(systemPrompt, userPrompt, 0.2, { maxTokens: 320 });
+    const raw = await callLLM(systemPrompt, userPrompt, 0.2, {
+      maxTokens: 320,
+      pairCode: params.pairCode,
+    });
     const parsed = parseStrictJsonObject(raw);
     const list = Array.isArray(parsed.key_points) ? parsed.key_points : [];
     const points = list
@@ -213,6 +222,7 @@ export async function judgeTurtleSoupQuestion(params: {
   matchedPointIds: number[];
   history: TurtleSoupMessage[];
   question: string;
+  pairCode?: string;
 }): Promise<JudgeQuestionResult> {
   const systemPrompt = `你是极其严谨克制的海龟汤裁判。
 只能根据汤底客观事实回答玩家的是非问题，绝对禁止剧透，禁止输出任何多余文字或吐槽。
@@ -238,7 +248,10 @@ ${formatHistoryForJudge(params.history)}
 { "verdict": "YES" | "NO" | "IRRELEVANT" | "PARTIAL", "matched_point_ids": [1] }`;
 
   try {
-    const raw = await callLLM(systemPrompt, userPrompt, 0.1, { maxTokens: 160 });
+    const raw = await callLLM(systemPrompt, userPrompt, 0.1, {
+      maxTokens: 160,
+      pairCode: params.pairCode,
+    });
     const parsed = parseStrictJsonObject(raw);
     const v = String(parsed.verdict || '').toUpperCase().trim();
     const valid = ['YES', 'NO', 'IRRELEVANT', 'PARTIAL'];
@@ -274,6 +287,7 @@ export async function judgeTurtleSoupGuessBottom(params: {
   matchedPointIds: number[];
   history: TurtleSoupMessage[];
   guess: string;
+  pairCode?: string;
 }): Promise<JudgeGuessResult> {
   const questionCount = params.history.filter((m) => m.msg_type === 'question').length;
   const systemPrompt = `你是严谨但友好的海龟汤裁判。
@@ -300,7 +314,10 @@ ${formatHistoryForJudge(params.history)}
 }`;
 
   try {
-    const raw = await callLLM(systemPrompt, userPrompt, 0.2, { maxTokens: 320 });
+    const raw = await callLLM(systemPrompt, userPrompt, 0.2, {
+      maxTokens: 320,
+      pairCode: params.pairCode,
+    });
     const parsed = parseStrictJsonObject(raw);
     const passed = Boolean(parsed.passed);
     const matched = passed
@@ -335,6 +352,7 @@ export async function generateTurtleSoupHint(params: {
   soupType: TurtleSoupType;
   matchedPointIds: number[];
   history: TurtleSoupMessage[];
+  pairCode?: string;
 }): Promise<string> {
   const unmatched = params.snapshot.key_points.filter(
     (kp) => !params.matchedPointIds.includes(kp.id)
@@ -355,7 +373,10 @@ ${formatHistoryForJudge(params.history)}
 请返回：{ "hint": "一句不超过40字的不剧透方向引导" }`;
 
   try {
-    const raw = await callLLM(systemPrompt, userPrompt, 0.5, { maxTokens: 140 });
+    const raw = await callLLM(systemPrompt, userPrompt, 0.5, {
+      maxTokens: 140,
+      pairCode: params.pairCode,
+    });
     const parsed = parseStrictJsonObject(raw);
     const hint = String(parsed.hint || '').trim();
     if (!hint) throw new Error('AI 未返回有效提示，请重试');
@@ -372,6 +393,7 @@ export async function generateTurtleSoupRecap(params: {
   snapshot: TurtleSoupSnapshot;
   soupType: TurtleSoupType;
   history: TurtleSoupMessage[];
+  pairCode?: string;
 }): Promise<string> {
   const questionCount = params.history.filter((m) => m.msg_type === 'question').length;
   const systemPrompt = `你是海龟汤复盘主持。请用 40~80 字简短总结这场还原过程，点出最关键的一问与总提问次数。严格返回 JSON：{ "recap": "..." }。`;
@@ -383,7 +405,10 @@ ${formatHistoryForJudge(params.history)}
 请返回：{ "recap": "..." }`;
 
   try {
-    const raw = await callLLM(systemPrompt, userPrompt, 0.4, { maxTokens: 200 });
+    const raw = await callLLM(systemPrompt, userPrompt, 0.4, {
+      maxTokens: 200,
+      pairCode: params.pairCode,
+    });
     const parsed = parseStrictJsonObject(raw);
     return String(parsed.recap || `共经历 ${questionCount} 次提问成功还原真相，推理节奏非常清晰！`).trim();
   } catch {
