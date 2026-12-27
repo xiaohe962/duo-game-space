@@ -8,6 +8,7 @@ import {
   HelpCircle,
   Palette,
   Activity,
+  MapPin,
   Link2,
   ArrowRight,
   Info,
@@ -89,6 +90,25 @@ const MODULE_DETAILS: Record<string, ModuleInfo> = {
       '快捷状态打卡：一键打卡当前状态（在路上、学习中、晚安等），即时同步给对方。',
     ],
     tips: '完成生活小约定或游戏胜利时，可以在资产账本里为 TA 发放喵喵币、喵喵卡或小红花；重要备忘可直接配图发出。',
+  },
+  food: {
+    id: 'food',
+    title: '美食地图',
+    subtitle: '双人私密吃货收藏夹',
+    badge: 'MAP',
+    color: 'border-[#545E79]',
+    bgColor: 'bg-[#EEF3FD]',
+    textColor: 'text-[#545E79]',
+    href: '/food',
+    icon: MapPin,
+    overview: '独立于游戏资产的双人美食收藏地图。支持点亮中国 34 个省级行政区与可自定义海外大区，以「菜品百科 + 店铺体验」两层结构沉淀共同的吃喝记忆。',
+    rules: [
+      '上半屏矢量地图支持自由缩放与拖动：缩放至世界视角时中国自动合并高亮并汇总角标，放大回到中国视角拆分为各省独立高亮。',
+      '支持一菜多地关联（如 A、B 两地各 +1 角标，总数按菜品 ID 去重），并内置「今天吃啥」随机抽签。',
+      '店铺支持三态管理（想吃 / 已吃过 / 避雷）、10 分制评分、人均价格与共同短评，双端实时同步。',
+      '支持海外大区自定义与国家归属迁移，并提供带校验的 JSON 导入/导出备份。',
+    ],
+    tips: '点击地图上的省份或大区可筛选对应美食并展开二级城市胶囊；拖拉抽屉手柄可切换收起 / 半屏 / 全屏三档视图。',
   },
 };
 
@@ -225,7 +245,7 @@ export default function LobbyPage() {
       )}
 
       {/* 模块选择主入口卡片：精简内容，仅保留标题，简介折叠至感叹号里 */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         {Object.values(MODULE_DETAILS).map((mod) => {
           const Icon = mod.icon;
           return (

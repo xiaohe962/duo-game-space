@@ -17,8 +17,12 @@
 3. **Gemini 503 高负载自动降级与冷却**：
    - `src/lib/ai/guessAI.ts` 新增 `503/UNAVAILABLE`、`500/502/504`、瞬时 `429` 与 `AbortError` 超时的识别及自动模型降级（避免单模型高负载卡死），并提高非零思考模式输出上限至 `max(maxTokens * 4, 2048)`；
    - 持久化模型临时冷却（`503` 3 分钟 / `5xx`/超时 2 分钟 / `429` 1 分钟 / `limit:0` 10 分钟 / `404` 30 分钟）与 10 分钟模型发现列表缓存，总预算 28s / 降级单次 10s，单模型瞬态故障自动退避重试 1 次。
-4. **目录迁移与可移植性检查**：
+4. **独立「美食地图」模块（`/food`）**：
+   - 使用 `d3-geo` + `d3-zoom` + `topojson-client` 渲染离线矢量地图，静态数据落盘于 `public/geo/`（`china_provinces.json` + `countries-110m.json`），零外部地图 CDN 依赖；对 DataV GeoJSON 执行球面绕向修正（含 `100000_JD`），剔除世界底图 `156`/`158`/`344`/`446` 重叠区，缩放阈值自动合并/拆分中国区域与角标；
+   - 两层数据结构（菜品百科层 + 店铺体验层，一菜多地）与三档吸附抽屉（收起/半屏/全屏），支持跨层状态筛选与 0 店筛选、3 态气泡切状态、重名追加地区提醒、「今天吃啥」随机抽签、7 个默认海外大区及国家迁移/安全删除转移、带版本与枚举校验的 JSON 导入/导出备份；
+   - 数据库脚本见 [migration_v11_food_map.sql](supabase/migration_v11_food_map.sql)（4 张独立表 + `is_food_room_member` RLS + 索引 + `REPLICA IDENTITY FULL` + Realtime 订阅），无 Supabase 配置时自动回退 `localStorage` 演示模式。
+5. **目录迁移与可移植性检查**：
    - 本地项目已整体迁移至独立目录 `duospace`；全仓源码、`.bat` 脚本（均采用 `cd /d "%~dp0"`）与说明文档已清理完毕，零旧绝对路径硬编码依赖。
 
 ## 3. 待办 SQL（首次部署需确认）
-- 在 Supabase SQL Editor 按需确认已执行 `supabase/migration_v5_perf_indexes.sql`、`supabase/migration_v6_atomic_perf.sql` 与 `supabase/migration_v7_replica_identity.sql`。
+- 在 Supabase SQL Editor 按需确认已执行 `supabase/migration_v5_perf_indexes.sql`、`supabase/migration_v6_atomic_perf.sql`、`supabase/migration_v7_replica_identity.sql`、`supabase/migration_v8_accounts_and_match_codes.sql`、`supabase/migration_v10_fix_session_rejoin_and_remove_legacy.sql` 以及本次新增的 `supabase/migration_v11_food_map.sql`。
