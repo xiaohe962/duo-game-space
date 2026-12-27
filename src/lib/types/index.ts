@@ -35,7 +35,7 @@ export interface CoupleRoom {
 }
 
 // 模块 3：动态空间
-export type PostType = 'normal' | 'status' | 'badge_reward' | 'doodle' | 'sync_match_report';
+export type PostType = 'normal' | 'status' | 'badge_reward' | 'doodle' | 'sync_match_report' | 'fold_story_report';
 export type AssetType = 'meow_coin' | 'meow_card' | 'flower';
 export type LegacyBadgeType = 'star' | 'coffee' | 'hug';
 export type BadgeType = AssetType | LegacyBadgeType;

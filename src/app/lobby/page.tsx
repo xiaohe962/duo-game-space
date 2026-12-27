@@ -5,6 +5,8 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { usePairAuth } from '@/context/PairAuthContext';
 import { fetchSyncPendingCount } from '@/lib/syncMatch/storage';
+import { fetchFoldStoryPendingInfo } from '@/lib/foldStory/storage';
+import type { FoldStoryPendingInfo } from '@/lib/foldStory/types';
 import {
   HelpCircle,
   Palette,
@@ -12,6 +14,7 @@ import {
   MapPin,
   Search,
   HeartHandshake,
+  FileText,
   Link2,
   ArrowRight,
   Info,
@@ -149,6 +152,24 @@ const MODULE_DETAILS: Record<string, ModuleInfo> = {
     ],
     tips: '联想短词题若字面不同但意思相通，双方都点「算我们默契！」即可改判命中！',
   },
+  foldStory: {
+    id: 'foldStory',
+    title: '盲写折纸故事',
+    subtitle: '只看上一句接龙 · 折叠揭晓',
+    badge: 'FOLD',
+    color: 'border-[#545E79]',
+    bgColor: 'bg-[#D8E2FD]',
+    textColor: 'text-[#3D465C]',
+    href: '/fold-story',
+    icon: FileText,
+    overview: '纯离线轻互动接龙故事游戏（零 AI 依赖）。每人每次只能看到对方刚写的那一句（或经典全盲填空模式），写完最后一笔后沿折痕逐段翻开收获惊喜！',
+    rules: [
+      '支持两种模式：自由折纸（6/8/10/12 句，每句 8–60 字）与经典填空（固定 5 步：时间/地点/人物/事件/结局，可选全盲不看上一格）。',
+      '内置 5 种画风共 35 条脑洞开头与 30 张折纸任务卡，首句支持随机抽开头，每轮可抽 1 张任务卡增加戏剧性。',
+      '对方尚未接句前支持「撤回重写」并自动回填草稿；揭晓后可发布极简卡片到动态空间，点击详情重播折纸展开动画。',
+    ],
+    tips: '同一房间同时最多保留 1 本进行中的故事草稿，随时随地接一句刚刚好！',
+  },
 };
 
 export default function LobbyPage() {
@@ -168,16 +189,24 @@ export default function LobbyPage() {
 
   const [activeInfoKey, setActiveInfoKey] = useState<string | null>(null);
   const [syncPendingCount, setSyncPendingCount] = useState<number>(0);
+  const [foldPendingInfo, setFoldPendingInfo] = useState<FoldStoryPendingInfo | null>(null);
 
   useEffect(() => {
     if (!pairCode) {
       setSyncPendingCount(0);
+      setFoldPendingInfo(null);
       return;
     }
     let active = true;
-    fetchSyncPendingCount(pairCode, isHost ? 'host' : 'guest')
+    const mySlot = isHost ? 'host' : 'guest';
+    fetchSyncPendingCount(pairCode, mySlot)
       .then((count) => {
         if (active) setSyncPendingCount(count);
+      })
+      .catch(() => {});
+    fetchFoldStoryPendingInfo(pairCode, mySlot)
+      .then((info) => {
+        if (active) setFoldPendingInfo(info);
       })
       .catch(() => {});
     return () => {
@@ -332,6 +361,16 @@ export default function LobbyPage() {
                           data-testid="lobby-sync-pending-badge"
                         >
                           有 {syncPendingCount} 题待作答
+                        </span>
+                      )}
+                      {mod.id === 'foldStory' && foldPendingInfo?.is_my_turn && (
+                        <span
+                          className="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 text-[10px] font-bold shrink-0"
+                          data-testid="lobby-fold-pending-badge"
+                        >
+                          {foldPendingInfo.next_slot_label
+                            ? `等你填「${foldPendingInfo.next_slot_label}」`
+                            : `等你接第 ${foldPendingInfo.next_line_index} 句`}
                         </span>
                       )}
                     </div>

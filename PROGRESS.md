@@ -31,8 +31,13 @@
    - 严格防偷看机制：[migration_v13_sync_match.sql](supabase/migration_v13_sync_match.sql) 隔离 `sync_match_answers`（禁止客户端直连且不入 Realtime publication），全部答案读写走校对 `auth.uid()` 身份的 `SECURITY DEFINER` RPC，Broadcast 仅传 `{ locked: true }`；
    - 支持实时翻牌（仪式感 `3-2-1` / 极速展开）、异步连抽与补答定位（首页显示 `有 X 题待作答` 角标）、滑条双气泡差值连线、`word` 题「算我们默契！」改判投票、随时结算战报卡；
    - 动态空间最小扩展支持极简战报卡片（`couple_posts.meta` JSONB + `post_type: 'sync_match_report'`），点击「查看详情」弹出完整战报，兼容全部旧动态与海龟汤动态。
-7. **目录迁移与可移植性检查**：
+7. **独立「盲写折纸故事」模块（`/fold-story`）**：
+   - 纯本地零 AI 零资产耦合：5 种画风 × 7 条共 35 条脑洞开头、10 条经典「时间」灵感词、30 张通用「折纸任务卡」；
+   - 严格防偷看隔离：[migration_v14_fold_story.sql](supabase/migration_v14_fold_story.sql) 撤销 `fold_story_lines` 客户端直连权限且不入 Realtime publication，全部读写走校对 `auth.uid()` 真实 `slot` + `FOR UPDATE` 行锁的 `SECURITY DEFINER` RPC，部分唯一索引约束同房间最多 1 本 `writing` 草稿；
+   - 支持自由折纸（`6/8/10/12` 句，8–60 字）与经典填空（固定 5 步，2–30 字，可选全盲不看上一格）、撤回重写自动回填草稿与任务卡、3D `rotateX` 折纸逐段展开/自动连翻/全部展开/重播、主页异步待接句角标；
+   - 动态空间最小扩展支持极简卡片（`post_type: 'fold_story_report'`），点击「查看详情」弹出全文并支持重播折纸展开动画。
+8. **目录迁移与可移植性检查**：
    - 本地项目已整体迁移至独立目录 `duospace`；全仓源码、`.bat` 脚本（均采用 `cd /d "%~dp0"`）与说明文档已清理完毕，零旧绝对路径硬编码依赖。
 
 ## 3. 待办 SQL（首次部署需确认）
-- 在 Supabase SQL Editor 按需确认已执行 `supabase/migration_v5_perf_indexes.sql`、`supabase/migration_v6_atomic_perf.sql`、`supabase/migration_v7_replica_identity.sql`、`supabase/migration_v8_accounts_and_match_codes.sql`、`supabase/migration_v10_fix_session_rejoin_and_remove_legacy.sql`、`supabase/migration_v11_food_map.sql`、`supabase/migration_v12_turtle_soup.sql` 以及本次新增的 `supabase/migration_v13_sync_match.sql`。
+- 在 Supabase SQL Editor 按需确认已执行 `supabase/migration_v5_perf_indexes.sql`、`supabase/migration_v6_atomic_perf.sql`、`supabase/migration_v7_replica_identity.sql`、`supabase/migration_v8_accounts_and_match_codes.sql`、`supabase/migration_v10_fix_session_rejoin_and_remove_legacy.sql`、`supabase/migration_v11_food_map.sql`、`supabase/migration_v12_turtle_soup.sql`、`supabase/migration_v13_sync_match.sql` 以及本次新增的 `supabase/migration_v14_fold_story.sql`。

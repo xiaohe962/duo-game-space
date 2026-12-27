@@ -41,6 +41,9 @@ import ReactionCapsules, { PRESET_EMOJIS } from '@/components/moments/ReactionCa
 import QuickStatusBar from '@/components/moments/QuickStatusBar';
 import { SyncReportDetailModal } from '@/components/syncMatch/SyncReportCard';
 import type { SyncReportSnapshot } from '@/lib/syncMatch/types';
+import { FoldStoryDetailModal } from '@/components/foldStory/OrigamiRevealView';
+import { fetchFoldStoryState } from '@/lib/foldStory/storage';
+import { FOLD_MODE_META, FOLD_THEME_META, type FoldStoryLine, type FoldStorySession } from '@/lib/foldStory/types';
 
 // 解析支持单图、多图 JSON 数组或分隔符格式
 function parseImages(imageUrl: string | null | undefined): string[] {
@@ -226,6 +229,7 @@ export default function MomentsPage() {
   const [showDoodleModal, setShowDoodleModal] = useState(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [viewingSyncReport, setViewingSyncReport] = useState<SyncReportSnapshot | null>(null);
+  const [viewingFoldStory, setViewingFoldStory] = useState<{ session: FoldStorySession; lines: FoldStoryLine[] } | null>(null);
   const [keyboardOffset, setKeyboardOffset] = useState<number>(0);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1292,6 +1296,9 @@ export default function MomentsPage() {
             const isSyncReportPost =
               post.post_type === 'sync_match_report' ||
               post.meta?.kind === 'sync_match_report';
+            const isFoldStoryPost =
+              post.post_type === 'fold_story_report' ||
+              post.meta?.kind === 'fold_story_report';
             const statusLabel = post.content.startsWith('打卡状态：')
               ? post.content.slice('打卡状态：'.length).trim()
               : post.content;
@@ -1381,6 +1388,61 @@ export default function MomentsPage() {
                             onClick={() => handleDeletePost(post.id)}
                             className="p-1 text-slate-400 hover:text-rose-500 transition-colors"
                             title="删除战报动态"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ) : isFoldStoryPost ? (
+                  <div className="flex justify-center">
+                    <div
+                      className="w-full max-w-sm bg-white border border-[#BDC6E3] rounded-2xl px-3.5 py-2.5 shadow-2xs flex items-center justify-between gap-3"
+                      data-testid="moments-fold-story-card"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="px-1.5 py-0.5 rounded-md bg-[#D8E2FD] text-[#3D465C] border border-[#BDC6E3] text-[10px] font-bold">
+                            盲写折纸故事
+                          </span>
+                          <span className="text-[10px] text-[#9BA8C8] font-mono">
+                            {formatChatTime(post.created_at)}
+                          </span>
+                        </div>
+                        <div className="text-xs font-bold text-[#2C3345] truncate">
+                          {post.meta?.mode && FOLD_MODE_META[post.meta.mode as 'free_write' | 'classic_slots']?.label || '折纸故事'} ·{' '}
+                          {post.meta?.theme && FOLD_THEME_META[post.meta.theme as 'funny' | 'campus' | 'sweet' | 'mystery' | 'scifi']?.label || ''} ·{' '}
+                          <span className="font-mono">{post.meta?.line_count ?? '-'} 句</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const sid = post.meta?.session_id;
+                            if (!sid || !pairCode) return;
+                            try {
+                              const data = await fetchFoldStoryState(
+                                pairCode,
+                                sid,
+                                role === 'host' ? 'host' : 'guest'
+                              );
+                              if (data?.session && data.lines.length > 0) {
+                                setViewingFoldStory({ session: data.session, lines: data.lines });
+                              }
+                            } catch {}
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#545E79] hover:bg-[#3D465C] text-white text-[11px] font-bold transition-colors"
+                        >
+                          查看详情
+                        </button>
+                        {isMine && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeletePost(post.id)}
+                            className="p-1 text-slate-400 hover:text-rose-500 transition-colors"
+                            title="删除折纸故事动态"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -1829,6 +1891,14 @@ export default function MomentsPage() {
         hostLabel={role === 'host' ? nickname : partnerNickname}
         guestLabel={role === 'host' ? partnerNickname : nickname}
         onClose={() => setViewingSyncReport(null)}
+      />
+
+      {/* 盲写折纸故事全文详情弹窗 */}
+      <FoldStoryDetailModal
+        isOpen={Boolean(viewingFoldStory)}
+        session={viewingFoldStory?.session || null}
+        lines={viewingFoldStory?.lines || []}
+        onClose={() => setViewingFoldStory(null)}
       />
 
       {/* 大图预览灯箱 */}
