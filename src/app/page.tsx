@@ -10,6 +10,10 @@ import {
   Palette,
   HelpCircle,
   Activity,
+  MapPin,
+  Search,
+  HeartHandshake,
+  FileText,
   LogIn,
   UserPlus,
   Copy,
@@ -586,21 +590,60 @@ export default function HomePage() {
         )}
       </div>
 
-      <div className="mt-8 grid grid-cols-3 gap-2 text-center">
-        <div className="p-3 rounded-xl bg-white border border-[#BDC6E3] shadow-xs">
-          <HelpCircle className="w-4 h-4 mx-auto text-[#545E79] mb-1" />
-          <p className="text-xs font-bold text-[#2C3345]">GuessWhat</p>
-          <p className="text-[10px] text-[#64708F] mt-0.5">20问对决</p>
-        </div>
-        <div className="p-3 rounded-xl bg-white border border-[#BDC6E3] shadow-xs">
-          <Palette className="w-4 h-4 mx-auto text-[#64708F] mb-1" />
-          <p className="text-xs font-bold text-[#2C3345]">你画我猜</p>
-          <p className="text-[10px] text-[#64708F] mt-0.5">实时画板</p>
-        </div>
-        <div className="p-3 rounded-xl bg-white border border-[#BDC6E3] shadow-xs">
-          <Activity className="w-4 h-4 mx-auto text-[#545E79] mb-1" />
-          <p className="text-xs font-bold text-[#2C3345]">动态空间</p>
-          <p className="text-[10px] text-[#64708F] mt-0.5">日常与账本</p>
+      <div className="mt-8 space-y-2">
+        <p className="text-[10px] font-mono text-[#64708F] text-center tracking-wider">
+          7 大互动模块
+        </p>
+        <div className="grid grid-cols-2 gap-2">
+          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
+            <HelpCircle className="w-4 h-4 text-[#545E79] shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-[#2C3345] truncate">GuessWhat</p>
+              <p className="text-[10px] text-[#64708F] truncate">20问对决</p>
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
+            <Palette className="w-4 h-4 text-[#64708F] shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-[#2C3345] truncate">你画我猜</p>
+              <p className="text-[10px] text-[#64708F] truncate">实时画板</p>
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
+            <Activity className="w-4 h-4 text-[#545E79] shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-[#2C3345] truncate">动态空间</p>
+              <p className="text-[10px] text-[#64708F] truncate">日常与账本</p>
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
+            <MapPin className="w-4 h-4 text-[#64708F] shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-[#2C3345] truncate">美食地图</p>
+              <p className="text-[10px] text-[#64708F] truncate">双人收藏夹</p>
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
+            <Search className="w-4 h-4 text-[#545E79] shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-[#2C3345] truncate">海龟汤</p>
+              <p className="text-[10px] text-[#64708F] truncate">情境推理</p>
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
+            <HeartHandshake className="w-4 h-4 text-[#64708F] shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-[#2C3345] truncate">默契同频</p>
+              <p className="text-[10px] text-[#64708F] truncate">同题同选</p>
+            </div>
+          </div>
+          <div className="col-span-2 p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center justify-center gap-2.5 min-w-0">
+            <FileText className="w-4 h-4 text-[#545E79] shrink-0" />
+            <div className="min-w-0 flex items-baseline gap-1.5">
+              <p className="text-xs font-bold text-[#2C3345] truncate">盲写折纸故事</p>
+              <p className="text-[10px] text-[#64708F] truncate">只看上一句接龙 · 折叠揭晓</p>
+            </div>
+          </div>
         </div>
       </div>
     </div>

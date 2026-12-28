@@ -603,6 +603,7 @@ export default function DrawPage() {
           strokeHistoryRef.current = [];
           strokeBufferRef.current = [];
           resetSyncState();
+          setInputGuess('');
           const canvas = canvasRef.current;
           if (canvas) {
             const ctx = canvas.getContext('2d');
@@ -1272,6 +1273,7 @@ export default function DrawPage() {
     );
     setSession(restartedSession);
     setMessages([]);
+    setInputGuess('');
     setCandidateWords(restartedWords);
     setUsedWordNames((prev) => [...prev, ...restartedWords.map((w) => w.name)]);
     soundEffects.playPop();
@@ -1317,6 +1319,7 @@ export default function DrawPage() {
     );
     resetSyncState();
     setSession(nextSession);
+    setInputGuess('');
     setCandidateWords(takeoverWords);
     setUsedWordNames((prev) => [...prev, ...takeoverWords.map((w) => w.name)]);
     soundEffects.playDing();
@@ -1370,6 +1373,7 @@ export default function DrawPage() {
     }
 
     setSession(nextSession);
+    setInputGuess('');
     setRemainingTime(120);
 
     const startMsg: DrawMessage = {
@@ -1564,6 +1568,7 @@ export default function DrawPage() {
     );
     setSession(nextSession);
     setMessages([]);
+    setInputGuess('');
     setCandidateWords(nextRoundWords);
     setUsedWordNames((prev) => [...prev, ...nextRoundWords.map((w) => w.name)]);
 

@@ -79,6 +79,8 @@ export function useTurtleSoup({
   messagesRef.current = messages;
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightRef = useRef(false);
+  const pendingReloadRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -88,6 +90,10 @@ export function useTurtleSoup({
 
   const loadAll = useCallback(
     async (silent = false) => {
+      if (refetchTimerRef.current) {
+        clearTimeout(refetchTimerRef.current);
+        refetchTimerRef.current = null;
+      }
       if (!roomCode) {
         setSession(null);
         setMessages([]);
@@ -95,6 +101,11 @@ export function useTurtleSoup({
         setLoading(false);
         return;
       }
+      if (inFlightRef.current) {
+        pendingReloadRef.current = true;
+        return;
+      }
+      inFlightRef.current = true;
       if (!silent) setLoading(true);
       setError(null);
       try {
@@ -113,7 +124,15 @@ export function useTurtleSoup({
           setError(raw);
         }
       } finally {
+        inFlightRef.current = false;
         if (!silent) setLoading(false);
+        if (pendingReloadRef.current) {
+          pendingReloadRef.current = false;
+          refetchTimerRef.current = setTimeout(() => {
+            refetchTimerRef.current = null;
+            void loadAll(true);
+          }, 260);
+        }
       }
     },
     [roomCode, myUserId]

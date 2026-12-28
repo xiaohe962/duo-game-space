@@ -135,7 +135,7 @@ export function OrigamiRevealView({
           return (
             <div
               key={line.id || line.line_index}
-              className={`border-b last:border-b-0 border-[#CAD4EE]/80 transition-all duration-500 ease-out origin-top motion-reduce:transition-none motion-reduce:transform-none ${
+              className={`border-b last:border-b-0 border-[#CAD4EE]/80 transition-[transform,opacity,max-height] duration-500 ease-out origin-top motion-reduce:transition-none motion-reduce:transform-none ${
                 isHostAuthor ? 'bg-white' : 'bg-[#FAFBFD]'
               }`}
               style={{
@@ -143,6 +143,7 @@ export function OrigamiRevealView({
                 opacity: isOpen ? 1 : 0.25,
                 maxHeight: isOpen ? '320px' : '16px',
                 overflow: 'hidden',
+                willChange: isOpen ? 'auto' : 'transform, opacity',
               }}
               data-testid={`fold-line-${line.line_index}`}
               data-open={isOpen ? 'true' : 'false'}

@@ -193,6 +193,8 @@ export default function GuessPage() {
   const dbSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionRef = useRef<GuessSession | null>(null);
   sessionRef.current = session;
+  // 防护本端刚完成选词后的瞬态陈旧 DB 回声把 secret_word 覆写回 null
+  const recentLocalSelectRef = useRef<{ sessionId: string; secretWord: string; until: number } | null>(null);
 
   const initOrFetchSession = useCallback(async () => {
     if (!pairCode) return;
@@ -251,6 +253,20 @@ export default function GuessPage() {
             .eq('id', activeSession.id);
         }
 
+        const guard = recentLocalSelectRef.current;
+        if (
+          guard &&
+          guard.sessionId === sessionObj.id &&
+          guard.until > Date.now() &&
+          !sessionObj.secret_word &&
+          sessionObj.status === 'word_selection'
+        ) {
+          sessionObj = {
+            ...sessionObj,
+            status: 'playing',
+            secret_word: guard.secretWord,
+          };
+        }
         setSession(sessionObj);
         const sessionTs = new Date(
           (sessionObj as any).updated_at || sessionObj.created_at || Date.now()
@@ -337,8 +353,23 @@ export default function GuessPage() {
         if (payload.rev <= revRef.current) return;
         revRef.current = payload.rev;
       }
-      if (payload.session) setSession(payload.session);
+      if (payload.session) {
+        const incoming = payload.session;
+        setSession((prev) => {
+          if (
+            !payload.reset &&
+            incoming.status === 'playing' &&
+            !incoming.secret_word &&
+            prev?.id === incoming.id &&
+            prev?.secret_word
+          ) {
+            return { ...incoming, secret_word: prev.secret_word };
+          }
+          return incoming;
+        });
+      }
       if (payload.reset) {
+        recentLocalSelectRef.current = null;
         setQuestions([]);
         setRecords([]);
         setCustomWord('');
@@ -416,6 +447,16 @@ export default function GuessPage() {
         const isDelete = change.eventType === 'DELETE';
         if (!isDelete) {
           if (!row?.id) return;
+          const guard = recentLocalSelectRef.current;
+          if (
+            guard &&
+            guard.sessionId === row.id &&
+            guard.until > Date.now() &&
+            row.status === 'word_selection' &&
+            !row.secret_word
+          ) {
+            return;
+          }
           const changed =
             !curSession ||
             curSession.id !== row.id ||
@@ -481,6 +522,11 @@ export default function GuessPage() {
       secret_word_note: word.note || null,
     };
 
+    recentLocalSelectRef.current = {
+      sessionId: updated.id,
+      secretWord: word.name,
+      until: Date.now() + 4000,
+    };
     setSession(updated);
     setCustomWord('');
 
@@ -1009,6 +1055,7 @@ export default function GuessPage() {
       ended_at: null,
     };
 
+    recentLocalSelectRef.current = null;
     setSession(restartedSession);
     setQuestions([]);
     setRecords([]);
@@ -1060,6 +1107,7 @@ export default function GuessPage() {
       guesser_id: otherGuesserId,
     };
 
+    recentLocalSelectRef.current = null;
     setSession(updatedSession);
     setQuestions([]);
     setRecords([]);
@@ -1120,6 +1168,7 @@ export default function GuessPage() {
       ended_at: null,
     };
 
+    recentLocalSelectRef.current = null;
     setSession(nextSession);
     setQuestions([]);
     setRecords([]);
@@ -1855,7 +1904,7 @@ export default function GuessPage() {
                 </form>
               ) : (
                 <div className="p-3.5 rounded-xl bg-[#F7FAFE] border border-[#BDC6E3]/60 text-xs text-[#545E79] leading-relaxed">
-                  <div className="font-semibold text-[#2C3345] mb-1">秘密词语：{session.secret_word}</div>
+                  <div className="font-semibold text-[#2C3345] mb-1">秘密词语：{session.secret_word || '同步中...'}</div>
                   <div className="text-[11px] text-[#64708F]">{partnerNickname} 竞猜中...</div>
                 </div>
               )}

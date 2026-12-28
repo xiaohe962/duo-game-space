@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { geoArea, geoNaturalEarth1, geoPath, type GeoPermissibleObjects } from 'd3-geo';
-import { zoom as d3Zoom, zoomIdentity, type ZoomBehavior, type ZoomTransform } from 'd3-zoom';
+import { zoom as d3Zoom, zoomIdentity, zoomTransform as getZoomTransform, type ZoomBehavior, type ZoomTransform } from 'd3-zoom';
 import { select } from 'd3-selection';
 import { feature as topoFeature } from 'topojson-client';
 import { Globe2, LocateFixed, Loader2 } from 'lucide-react';
@@ -134,7 +134,12 @@ export function FoodMapCanvas({
 }: FoodMapCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const panZoomGRef = useRef<SVGGElement | null>(null);
   const zoomBehaviorRef = useRef<ZoomBehavior<SVGSVGElement, unknown> | null>(null);
+  const zoomCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chinaFitKRef = useRef<number>(2.6);
+  const chinaFitTransformRef = useRef<ZoomTransform>(zoomIdentity);
+  const viewModeRef = useRef<'china' | 'world'>('china');
   const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({ w: 390, h: 790 });
   const [sizeReady, setSizeReady] = useState(false);
   const [geo, setGeo] = useState<LoadedGeoData | null>(null);
@@ -243,6 +248,9 @@ export function FoodMapCanvas({
     };
   }, [geo, viewW, viewH]);
 
+  chinaFitKRef.current = chinaFitK;
+  chinaFitTransformRef.current = chinaFitTransform;
+
   // 预计算静态路径字符串，避免拖拽缩放时重复调用 d3 geoPath 计算
   const renderedPaths = useMemo(() => {
     if (!geo) return null;
@@ -314,6 +322,7 @@ export function FoodMapCanvas({
   }, [overseasRegions, renderedPaths, projection]);
 
   // 初始化 d3-zoom，并在首次加载完成后平滑聚焦中国
+  // 缩放/拖拽期间直接操作 <g> transform，零 React 重绘；仅在跨阈值切换视角或手势结束时提交状态
   useEffect(() => {
     const svgEl = svgRef.current;
     if (!svgEl || !geo) return;
@@ -325,6 +334,31 @@ export function FoodMapCanvas({
         [BASE_W * 1.8, BASE_H * 1.8],
       ])
       .on('zoom', (event) => {
+        const nextT: ZoomTransform = event.transform;
+        if (panZoomGRef.current) {
+          panZoomGRef.current.setAttribute('transform', nextT.toString());
+        }
+        const nextMode: 'china' | 'world' =
+          nextT.k < chinaFitKRef.current * WORLD_SWITCH_RATIO ? 'world' : 'china';
+        if (wrapRef.current) {
+          wrapRef.current.dataset.zoomK = nextT.k.toFixed(2);
+          wrapRef.current.dataset.viewMode = nextMode;
+        }
+        if (nextMode !== viewModeRef.current) {
+          viewModeRef.current = nextMode;
+          setTransform(nextT);
+        }
+        if (zoomCommitTimerRef.current) clearTimeout(zoomCommitTimerRef.current);
+        zoomCommitTimerRef.current = setTimeout(() => {
+          zoomCommitTimerRef.current = null;
+          setTransform(nextT);
+        }, 110);
+      })
+      .on('end', (event) => {
+        if (zoomCommitTimerRef.current) {
+          clearTimeout(zoomCommitTimerRef.current);
+          zoomCommitTimerRef.current = null;
+        }
         setTransform(event.transform);
       });
 
@@ -334,20 +368,24 @@ export function FoodMapCanvas({
 
     if (!initialCenteredRef.current && sizeReady) {
       initialCenteredRef.current = true;
-      sel.call(zoomBeh.transform, chinaFitTransform);
+      sel.call(zoomBeh.transform, chinaFitTransformRef.current);
     }
 
     return () => {
+      if (zoomCommitTimerRef.current) {
+        clearTimeout(zoomCommitTimerRef.current);
+        zoomCommitTimerRef.current = null;
+      }
       sel.on('.zoom', null);
     };
-  }, [geo, sizeReady, chinaFitTransform]);
+  }, [geo, sizeReady]);
 
-  const animateTransformTo = useCallback((target: ZoomTransform, durationMs = 300) => {
+  const animateTransformTo = useCallback((target: ZoomTransform, durationMs = 280) => {
     const svgEl = svgRef.current;
     const zoomBeh = zoomBehaviorRef.current;
     if (!svgEl || !zoomBeh) return;
     const sel = select(svgEl);
-    const start = transform;
+    const start = getZoomTransform(svgEl);
     const t0 = performance.now();
     const tick = (now: number) => {
       const p = Math.min(1, (now - t0) / durationMs);
@@ -359,7 +397,7 @@ export function FoodMapCanvas({
       if (p < 1) requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
-  }, [transform]);
+  }, []);
 
   const handleResetToChina = useCallback(() => {
     animateTransformTo(chinaFitTransform);
@@ -371,6 +409,7 @@ export function FoodMapCanvas({
 
   const k = transform.k || 1;
   const viewMode: 'china' | 'world' = k < chinaFitK * WORLD_SWITCH_RATIO ? 'world' : 'china';
+  viewModeRef.current = viewMode;
 
   const handleChinaProvinceClick = (regionKey: string) => {
     if (viewMode === 'world') {
@@ -420,7 +459,7 @@ export function FoodMapCanvas({
         className="w-full h-full block touch-none cursor-grab active:cursor-grabbing"
         style={{ touchAction: 'none' }}
       >
-        <g transform={transform.toString()}>
+        <g ref={panZoomGRef} transform={transform.toString()}>
           {/* 世界底图（已剔除与中国/港澳台重叠多边形） */}
           {renderedPaths?.countries.map((country) => {
             const ovRegion = countryToRegion.get(country.code);

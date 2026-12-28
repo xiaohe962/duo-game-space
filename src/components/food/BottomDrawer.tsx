@@ -22,8 +22,11 @@ export function BottomDrawer({
   header,
   children,
 }: BottomDrawerProps) {
+  const drawerRef = useRef<HTMLElement | null>(null);
   const [containerH, setContainerH] = useState(720);
-  const [dragHeight, setDragHeight] = useState<number | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const dragRafRef = useRef<number | null>(null);
+  const pendingHeightRef = useRef<number | null>(null);
   const dragStateRef = useRef<{
     startY: number;
     startH: number;
@@ -47,6 +50,7 @@ export function BottomDrawer({
     return () => {
       ro.disconnect();
       window.removeEventListener('resize', measure);
+      if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
     };
   }, [containerRef]);
 
@@ -56,7 +60,7 @@ export function BottomDrawer({
     full: Math.round(containerH * FULL_RATIO),
   };
 
-  const activeHeight = dragHeight !== null ? dragHeight : snapHeights[snap];
+  const activeHeight = snapHeights[snap];
 
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -64,6 +68,7 @@ export function BottomDrawer({
       const target = e.target as HTMLElement | null;
       if (target && target.closest('button, input, select, textarea, a')) return;
       e.currentTarget.setPointerCapture(e.pointerId);
+      setIsDragging(true);
       dragStateRef.current = {
         startY: e.clientY,
         startH: snapHeights[snap],
@@ -86,7 +91,17 @@ export function BottomDrawer({
       st.lastTime = performance.now();
       const minH = snapHeights.collapsed - 12;
       const maxH = snapHeights.full + 10;
-      setDragHeight(Math.max(minH, Math.min(maxH, st.startH + dy)));
+      pendingHeightRef.current = Math.max(minH, Math.min(maxH, st.startH + dy));
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          const h = pendingHeightRef.current;
+          if (h !== null && drawerRef.current) {
+            drawerRef.current.style.height = `${h}px`;
+            drawerRef.current.dataset.drawerHeight = String(Math.round(h));
+          }
+        });
+      }
     },
     [snapHeights.collapsed, snapHeights.full]
   );
@@ -96,12 +111,20 @@ export function BottomDrawer({
       const st = dragStateRef.current;
       if (!st || st.pointerId !== e.pointerId) return;
       dragStateRef.current = null;
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      pendingHeightRef.current = null;
+      setIsDragging(false);
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {}
 
       if (!st.moved) {
-        setDragHeight(null);
+        if (drawerRef.current) {
+          drawerRef.current.style.height = `${snapHeights[snap]}px`;
+        }
         // 轻点手柄在三档之间循环
         const next: DrawerSnap =
           snap === 'collapsed' ? 'half' : snap === 'half' ? 'full' : 'half';
@@ -114,48 +137,44 @@ export function BottomDrawer({
         snapHeights.collapsed,
         Math.min(snapHeights.full, st.startH + dyTotal)
       );
-      setDragHeight(null);
 
-      // 优先结合滑动方向做顺滑吸附
+      let nextSnap: DrawerSnap;
       const threshold = 48;
-      if (dyTotal > threshold) {
-        if (snap === 'collapsed') {
-          onSnapChange(curH > (snapHeights.half + snapHeights.full) / 2 ? 'full' : 'half');
-          return;
-        }
-        if (snap === 'half') {
-          onSnapChange('full');
-          return;
-        }
-      } else if (dyTotal < -threshold) {
-        if (snap === 'full') {
-          onSnapChange(curH < (snapHeights.collapsed + snapHeights.half) / 2 ? 'collapsed' : 'half');
-          return;
-        }
-        if (snap === 'half') {
-          onSnapChange('collapsed');
-          return;
-        }
+      if (dyTotal > threshold && snap === 'collapsed') {
+        nextSnap = curH > (snapHeights.half + snapHeights.full) / 2 ? 'full' : 'half';
+      } else if (dyTotal > threshold && snap === 'half') {
+        nextSnap = 'full';
+      } else if (dyTotal < -threshold && snap === 'full') {
+        nextSnap = curH < (snapHeights.collapsed + snapHeights.half) / 2 ? 'collapsed' : 'half';
+      } else if (dyTotal < -threshold && snap === 'half') {
+        nextSnap = 'collapsed';
+      } else {
+        const entries: Array<[DrawerSnap, number]> = [
+          ['collapsed', Math.abs(curH - snapHeights.collapsed)],
+          ['half', Math.abs(curH - snapHeights.half)],
+          ['full', Math.abs(curH - snapHeights.full)],
+        ];
+        entries.sort((a, b) => a[1] - b[1]);
+        nextSnap = entries[0][0];
       }
 
-      // 否则吸附到最近档位
-      const entries: Array<[DrawerSnap, number]> = [
-        ['collapsed', Math.abs(curH - snapHeights.collapsed)],
-        ['half', Math.abs(curH - snapHeights.half)],
-        ['full', Math.abs(curH - snapHeights.full)],
-      ];
-      entries.sort((a, b) => a[1] - b[1]);
-      onSnapChange(entries[0][0]);
+      if (drawerRef.current) {
+        drawerRef.current.style.height = `${snapHeights[nextSnap]}px`;
+        drawerRef.current.dataset.drawerHeight = String(Math.round(snapHeights[nextSnap]));
+      }
+      onSnapChange(nextSnap);
     },
     [snap, snapHeights.collapsed, snapHeights.half, snapHeights.full, onSnapChange]
   );
 
   return (
     <section
+      ref={drawerRef}
       className="absolute inset-x-0 bottom-0 z-20 flex flex-col bg-white rounded-t-2xl border-t border-[#BDC6E3] shadow-[0_-8px_28px_rgba(44,51,69,0.14)]"
       style={{
         height: `${activeHeight}px`,
-        transition: dragHeight !== null ? 'none' : 'height 240ms cubic-bezier(0.22, 1, 0.36, 1)',
+        transition: isDragging ? 'none' : 'height 240ms cubic-bezier(0.22, 1, 0.36, 1)',
+        willChange: isDragging ? 'height' : 'auto',
       }}
       data-testid="food-bottom-drawer"
       data-drawer-snap={snap}
@@ -180,7 +199,7 @@ export function BottomDrawer({
       {/* 可滚动列表内容区 */}
       <div
         className="flex-1 min-h-0 overflow-y-auto overscroll-contain bg-[#F5F8FE] px-3 py-2.5 pb-[max(1rem,env(safe-area-inset-bottom))]"
-        style={{ touchAction: 'pan-y' }}
+        style={{ touchAction: 'pan-y', contain: 'layout style' }}
       >
         {children}
       </div>
