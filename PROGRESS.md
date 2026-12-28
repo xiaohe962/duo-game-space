@@ -64,12 +64,14 @@
    - [GlobalSettingsModal.tsx](src/components/common/GlobalSettingsModal.tsx)：将「清除 / 取消 / 保存」与 `saveError` 错误提示一并固定于底部栏（`form="global-settings-form"`），确保矮桌面与移动端任何滚动位置点击保存均能立即看到操作栏与报错信息；
    - [useFoodMap.ts](src/hooks/useFoodMap.ts) / [useTurtleSoup.ts](src/hooks/useTurtleSoup.ts) / [useSyncMatch.ts](src/hooks/useSyncMatch.ts) / [useFoldStory.ts](src/hooks/useFoldStory.ts)：统一改用 `isMissingSchemaError` 展示含 SQL 文件名的明确中文提示。
 
-## 4. 待办 SQL（线上数据库实测尚未执行，需用户在 Supabase SQL Editor 依次运行）
-- **线上实测缺失（均返回 `PGRST205` / `PGRST202`）**：
-  1. `supabase/migration_v11_food_map.sql`（缺失 `food_overseas_regions`、`food_dishes`、`food_dish_regions`、`food_shops`）
-  2. `supabase/migration_v12_turtle_soup.sql`（缺失 `turtle_soup_sessions`、`turtle_soup_custom_puzzles` 等）
-  3. `supabase/migration_v13_sync_match.sql`（缺失 `sync_match_sessions`、`sync_match_custom_prompts` 及 RPC `get_sync_pending_count` 等）
-  4. `supabase/migration_v14_fold_story.sql`（缺失 `fold_story_sessions` 及 RPC `get_fold_story_pending_info` 等）
-  5. `supabase/migration_v12_room_ai_security.sql`（缺失 `room_ai_configs`，已修复迁移正则 Bug）
-- **前置脚本（按需确认）**：`migration_v5_perf_indexes.sql`、`migration_v6_atomic_perf.sql`、`migration_v7_replica_identity.sql`、`migration_v8_accounts_and_match_codes.sql`、`migration_v10_fix_session_rejoin_and_remove_legacy.sql`。
-- **执行 SQL 后的下一步**：重新对 `visitor1` / `visitor2` 执行 `/food`、`/turtle-soup`、`/sync-match`、`/fold-story` 与房间共享 AI Key 的线上双端联机回归测试（以及 Cloudflare 重新部署后的 `room_ai_configs` 冷却与设置弹窗实测）。
+## 4. SQL 迁移执行与线上双端复测结论（2026-12-28）
+- **全部 5 份迁移脚本已在线上 Supabase 执行并验证通过（全路由 `HTTP_ERRORS: []`、`PAGE_ERRORS: []`，零迁移警告）**：
+  1. `supabase/migration_v11_food_map.sql`：实测新建一菜多地（2 省）、Realtime 双端同步、重名提醒、添加店铺（`201`，`rating: 9.2`、`avg_price: 55`）、3 态气泡切状态（`已吃过 → 想吃`）双端实时同步、随机抽签、级联删除清理至 `共 0 道特色菜` 全部通过；
+  2. `supabase/migration_v12_turtle_soup.sql`：实测 `human_host` 模式主持面板展示与侦探端汤底严格隔离、实时提问、主持人判「是」同步、钉选计数切换（`0 → 1 → 0`）、揭晓结算全部通过；
+  3. `supabase/migration_v13_sync_match.sql`：实测开局、单方锁定等待、对端防偷看隔离（未锁不露答案）、双方答齐揭晓、结算战报卡全部通过；
+  4. `supabase/migration_v14_fold_story.sql`：实测经典填空开局、撤回重写回填草稿、盲写折叠堆叠、5 句接龙完成与全部展开揭晓全部通过；
+  5. `supabase/migration_v12_room_ai_security.sql`：实测 `room_ai_configs` 写入、双端实时同步、清除及刷新后无僵尸 Key 全部通过。
+- **待后续按需优化的小项（非阻断）**：
+  - `/food` 单次 `POST`/`PATCH` 会触发多次 `postgres_changes` 引起的重复全量 `GET` 刷新（可后续对 `loadDataset` 做轻防抖）；
+  - 真实 AI API Key 的模型拉取/连接测试/海龟汤 AI 裁判/默契同频 AI 出题尚未用真实 Key 实测；
+  - `src/app/draw/page.tsx` 的 `inputGuess` 在重开/下一轮可考虑顺手清空。
