@@ -46,19 +46,21 @@
    - 本地项目已整体迁移至独立目录 `duospace`；全仓源码、`.bat` 脚本（均采用 `cd /d "%~dp0"`）与说明文档已清理完毕，零旧绝对路径硬编码依赖。
 
 ## 3. 2026-12-28 双账号（`visitor1` / `visitor2`）线上全功能巡检与复核修复
-1. **线上实测已验证正常（`4dd3751` 已上线）**：
+1. **线上实测已验证正常（含 `4dd3751`、`a2053c5`、`b3f44b8`）**：
    - 账号与配对：双账号登录、退出账号重登、`GlobalSettingsModal` 改昵称并实时同步至对端（已恢复原昵称）、退出房间、生成 6 位匹配码并重新配对回 `/lobby`（已恢复双端配对态）；
-   - 大厅与设置：Presence 在线感知、SPA 切页复用 `room_ai_configs` 冷却（额外 404 为 0）、设置弹窗固定底部栏（1280×800 与 390×844 均完整可见）；
-   - `你画我猜`：选词不透题、画笔实时同步、整笔撤销同步（`(2321,2601) → (0,0)`）、清屏同步（`(1923,2175) → (0,0)`）、错/对竞猜结算、互换角色进入第二轮；
-   - `GuessWhat`：自定义出题不透题、提问/回答同步、认输揭晓、互换角色进入第二轮；
+   - 大厅与设置：Presence 在线感知、整页跳转跨页 `sessionStorage` 冷却（`room_ai_configs` / `get_sync_pending_count` / `get_fold_story_pending_info` 在 `/`→`/lobby`→`/food`→`/turtle-soup`→`/sync-match`→`/fold-story` 全链路仅首次各触发 1 次 404，零额外 4xx）、设置弹窗固定底部栏（1280×800 与 390×844 均完整可见）；
+   - `/food` 报错态：未建表报错时正确隐藏「添加第一道美食」空状态引导并展示 `migration_v11_food_map.sql` 提示与重试按钮；
+   - `你画我猜`：R6 选词态与三阶段徽章/揭晓、画笔实时同步、整笔撤销同步（`(2321,2601) → (0,0)`）、清屏同步（`(1923,2175) → (0,0)`）、错/对竞猜结算、互换角色进入下一轮；
+   - `GuessWhat`：自定义出题与 IME 防误提交、不透题、提问/回答同步、猜对与认输揭晓、互换角色进入下一轮；
    - `动态空间`：发帖实时同步、表情表态同步、引用回复条与消息同步、资产账本弹窗与涂鸦弹窗打开、测试数据删除清理（`deleted=2, leftover=false`）；
    - 移动端 `390×844` 全 8 路由零横向溢出；非缺失表/RPC 零意外 HTTP 错误与零 `pageerror`。
-2. **代码问题修复（含首轮 `4dd3751` 与本次复核加固）**：
+2. **代码问题修复（含首轮 `4dd3751`、复核加固 `a2053c5`/`b3f44b8` 与本轮审查修复）**：
    - [migration_v12_room_ai_security.sql](supabase/migration_v12_room_ai_security.sql)：修复旧 Key 迁移 SQL 在标准字符串下误用 `'\u200B-\u200D\uFEFF'` 正则 Bug；兼容 camelCase `updatedAt` 时间戳；将 `trg_cleanup_room_ai_config_on_leave` 改为 `DEFERRABLE INITIALLY DEFERRED` 约束触发器并复查提交时真实槽位，防止 `join_room_by_match_code` 同事务内临时置空槽位时误删共享 AI Key；
    - [client.ts](src/lib/supabase/client.ts) + [config.ts](src/lib/ai/config.ts) + [syncMatch/storage.ts](src/lib/syncMatch/storage.ts) + [foldStory/storage.ts](src/lib/foldStory/storage.ts)：新增 `isMissingSchemaError` 与基于内存 + `sessionStorage` 的 5 分钟缺失表/RPC 冷却辅助函数（解决首轮纯内存冷却在 Next.js 静态导出多页整页跳转时仍重复触发 6 次 `room_ai_configs` 404 的问题）；修复 `clearLocalRoomAIConfig` 在本地无缓存时仍无条件清空 Gemini 模型缓存的问题；主动保存/清除共享 Key 时重置冷却；
    - [food/page.tsx](src/app/food/page.tsx)：当加载报错（如未建表）且菜品为空时隐藏误导性的「还没有记录任何美食 / 添加第一道美食」空状态引导；
    - [draw/page.tsx](src/app/draw/page.tsx)：修复顶栏状态徽章在选词与结算阶段仍显示「作画中 / 竞猜中」的问题（改为 `选词中 / 等待选词 / 已结算`），并在 `settled` 阶段让猜词方顶栏揭晓正确答案；
-   - [guess/page.tsx](src/app/guess/page.tsx)：自定义词语输入框补齐回车键（`Enter`）直接出题，并拦截中文输入法合成期（`!e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229`）防止误提交；
+   - [guess/page.tsx](src/app/guess/page.tsx)：自定义词语输入框补齐回车键（`Enter`）直接出题并拦截中文输入法合成期（`!e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229`）；补充 `handleSelectWord` 阶段/角色防重入校验并清理跨回合残留输入（`customWord`、`questionInput`、`guessInput`）；
+   - [moments/page.tsx](src/app/moments/page.tsx)：聊天输入框 `onKeyDown` 回车发送补齐 `!e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229` 拦截，修复中文输入法确认候选词误发送问题；
    - [GlobalSettingsModal.tsx](src/components/common/GlobalSettingsModal.tsx)：将「清除 / 取消 / 保存」与 `saveError` 错误提示一并固定于底部栏（`form="global-settings-form"`），确保矮桌面与移动端任何滚动位置点击保存均能立即看到操作栏与报错信息；
    - [useFoodMap.ts](src/hooks/useFoodMap.ts) / [useTurtleSoup.ts](src/hooks/useTurtleSoup.ts) / [useSyncMatch.ts](src/hooks/useSyncMatch.ts) / [useFoldStory.ts](src/hooks/useFoldStory.ts)：统一改用 `isMissingSchemaError` 展示含 SQL 文件名的明确中文提示。
 

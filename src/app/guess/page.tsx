@@ -341,6 +341,9 @@ export default function GuessPage() {
       if (payload.reset) {
         setQuestions([]);
         setRecords([]);
+        setCustomWord('');
+        setQuestionInput('');
+        setGuessInput('');
         resetRoundAIState();
       }
       if (payload.deletedQuestionId) {
@@ -468,7 +471,7 @@ export default function GuessPage() {
   };
 
   const handleSelectWord = async (word: WordItem | { name: string; theme: string; note?: string }) => {
-    if (!session) return;
+    if (!session || session.status !== 'word_selection' || !isMaster) return;
     const updated: GuessSession = {
       ...session,
       status: 'playing',
@@ -479,6 +482,7 @@ export default function GuessPage() {
     };
 
     setSession(updated);
+    setCustomWord('');
 
     if (isSupabaseConfigured && isValidUuid(session.id)) {
       const { error } = await supabase
@@ -1008,6 +1012,9 @@ export default function GuessPage() {
     setSession(restartedSession);
     setQuestions([]);
     setRecords([]);
+    setCustomWord('');
+    setQuestionInput('');
+    setGuessInput('');
     resetRoundAIState();
     setCandidateWords(getRandomWords(4, selectedTheme));
     soundEffects.playDing();
@@ -1056,6 +1063,9 @@ export default function GuessPage() {
     setSession(updatedSession);
     setQuestions([]);
     setRecords([]);
+    setCustomWord('');
+    setQuestionInput('');
+    setGuessInput('');
     resetRoundAIState();
     soundEffects.playDing();
     broadcastDelta({ session: updatedSession, reset: true, sound: 'ding' });
@@ -1113,6 +1123,9 @@ export default function GuessPage() {
     setSession(nextSession);
     setQuestions([]);
     setRecords([]);
+    setCustomWord('');
+    setQuestionInput('');
+    setGuessInput('');
     resetRoundAIState();
     setCandidateWords(getRandomWords(4, selectedTheme));
     soundEffects.playDing();
