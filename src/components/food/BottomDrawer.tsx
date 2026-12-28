@@ -67,7 +67,9 @@ export function BottomDrawer({
       // 忽略点击在按钮或输入框上的事件，防止阻断正常交互
       const target = e.target as HTMLElement | null;
       if (target && target.closest('button, input, select, textarea, a')) return;
-      e.currentTarget.setPointerCapture(e.pointerId);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {}
       setIsDragging(true);
       dragStateRef.current = {
         startY: e.clientY,

@@ -103,6 +103,20 @@
    - **`3f13057`（`perf(food)`）**：[src/lib/food/storage.ts](src/lib/food/storage.ts) + [src/hooks/useFoodMap.ts](src/hooks/useFoodMap.ts) — 新增 `onPrepareEcho` 回调在发起 HTTP 写入**之前**预登记精确行 ID 与时间戳签名（同时保留并发合并锁与 350ms 防抖）；**线上 `221e677` 实测确认**：单次 `POST`（3 表写入）**`postGetCount: 0`**、单次 `PATCH`（状态切换 2 表写入）**`patchGetCount: 0`**、单次 `DELETE` **`delGetCount: 0`**，对端 `v2` 实时同步新菜品（`v2Dish: true`），测试数据已清零（`foodCleanZero: true`）；
    - **`221e677`（重大同步 Bug 修复）**：[src/context/PairAuthContext.tsx](src/context/PairAuthContext.tsx) 分发的事件名与 `draw/page.tsx`、`guess/page.tsx` 订阅的 `DB:DRAW_CHANGED` / `DB:GUESS_CHANGED` 不匹配（且漏订 `guess_records` 及 `guess_questions` 的 `UPDATE`/`DELETE`），导致 Postgres Realtime 兜底完全断链。已统一对齐事件名与 `{ table, change }` 负载，并补齐 `guess_questions` `DELETE` 同步；**线上 `221e677` 实测确认**：`v1` 选词 `PATCH 204` 后 `v2` 立即触发 `DB:GUESS_CHANGED` 进入竞猜态（`v1HasPanda: true`、`v2HasQBox: true`），`v2` 提问后 `v1` 实时收到（`v1SawQ: true`）。
 3. **当前已知未验证项**：
-   - `/draw` 在本轮最新 `221e677` 上线后因房间停留在 `settled` 状态未再重跑完整双端画笔/猜中结算（此前 `e835ba4` 已验证选词与 `inputGuess` 双端清空）；`/food` 详情弹窗内状态切换的对端 `v2` 展示未单独点开详情核验；`/guess` 在 `221e677` 下未补测撤回提问 `DELETE` 同步；
-   - 控制台偶发 1~4 条无 URL 细节的 `404`（Playwright `response` 事件未捕获到 >=400 请求，疑似浏览器自动请求的静态图标如 `favicon.ico`）；
-   - 上一轮临时 Google Key 不再使用，本轮未对真实大模型 API 发起调用。
+   - 本轮复审与线上补测已补充完成 `/draw` 双端全流程、`/guess` 回答「是」与猜中结算、`/fold-story` 重播展开及 `favicon.ico` 根因定位；详见第 7 节。
+
+## 7. 2026-12-28 第二轮独立复审、性能修复与线上补测
+1. **新发现并已在本地修复的真实问题（已通过 `tsc --noEmit` + `npm run build` 13/13，本地待网络恢复后推送 `origin main`）**：
+   - [src/components/food/FoodMapCanvas.tsx](src/components/food/FoodMapCanvas.tsx)（提交 `196ef7b`）：**线上实测证实**在 `221e677` 上点击「切换世界视角」按钮的 `280ms` 动画期间，`animateTransformTo` 逐帧调用 `sel.call(zoomBeh.transform, next)` 触发 `d3-zoom` 同步 `end` 事件，导致 **26~30 次全图 React SVG 重绘**（`path` `stroke-width` 连续变更），绕过了 `<g transform>` 直写优化且用户手势无法中断动画。已增加 `animRafRef` + `skipZoomCommitRef` + `cancelAnimation()`：中间帧保留 `d3-zoom` 内部 `__zoom` 同步但跳过 `setTransform`（跨中/外视角阈值仍即时切换），用户主动拖拽/滚轮时即时打断动画，末帧做唯一一次状态提交。
+   - [src/components/food/BottomDrawer.tsx](src/components/food/BottomDrawer.tsx)（`196ef7b` + 本轮补充提交）：① 拆分 `handlePointerCancel`，防止系统取消触控手势（未移动 >4px）被误判为轻点切换档位；② **线上实测捕获未捕获异常** `Failed to execute 'setPointerCapture' on 'Element': No active pointer with the given id is found.`，已将 `setPointerCapture` 补齐 `try/catch`。
+   - [src/components/foldStory/OrigamiRevealView.tsx](src/components/foldStory/OrigamiRevealView.tsx)（`196ef7b`）：修正 `willChange` 时机（展开播放期间 `revealedCount < lines.length` 保持 `'transform, opacity'`，全部展开后恢复 `'auto'`）。
+   - [public/favicon.ico](public/favicon.ico) + [src/app/icon.svg](src/app/icon.svg) + [src/components/Navbar.tsx](src/components/Navbar.tsx) + [src/app/layout.tsx](src/app/layout.tsx)（`196ef7b`）：**线上确认全部控制台 404 均来自缺失 `/favicon.ico`**；补齐离线 `favicon.ico`（4,286 字节）与 `icon.svg`（本地静态构建实测均返回 `200`、零控制台 404），为顶栏设置按钮补齐 `aria-label="设置"`，并更新页面简介涵盖全部 7 个模块。
+2. **线上 `221e677` 双账号（`visitor1`/`visitor2`）补测结论**：
+   - `/draw/` **完整双端全流程通过**：选词（`烤鸡腿`）、画笔同步（`0 → 356`）、整笔撤销同步（`→ 0`）、重画与清屏同步（`330 → 0`）、作画期间隐藏答案、错/对竞猜结算、揭晓答案、`互换再来一局` 角色互换；
+   - `/guess/` **主体通过**：`重新开始`（需确认 `dialog`）、自定义出题、严格隐藏秘密词、撤回自动回填草稿、提问 Q2 同步至房主、回答「是」实时同步至猜词端、错/对猜词结算均通过；Q1 在 1600ms 单次采样窗口内未先确认 `masterSawQ1: true`，撤回 `DELETE` 瞬态端到端未单独复核；
+   - `/food/`：抽屉拖拽松手 `240ms` 过渡动画正常（`521px → 605px → 707px`），`POST` `postGets: 0`，临时残留菜品 `__verify_dish__` 已使用 `dish-delete-trigger` + `confirm-dialog-ok` 彻底清理归零（`共 0 道`）；
+   - `/fold-story/`：双端加载与 `重播展开` 动画通过；`/sync-match/`：双端加载与选题界面正常；`/turtle-soup/`：`human_host` 房主见汤底、侦探端隔离正常；移动端 `390×844` 全 8 路由横向溢出全为 `0`。
+3. **当前待办 / 未验证项**：
+   - **推送阻断**：本轮 `git push origin main` 两次分别报 `Recv failure: Connection was reset` 与 `Failed to connect to github.com:443 after 21076 ms`，本地新提交待网络恢复后推送以触发 Cloudflare Workers 部署；
+   - **上线后待复测**：`196ef7b` + `BottomDrawer` 修复上线后需复测生产环境 `FoodMapCanvas` `世界视角` 动画 `paths` 变更次数（预期从 `26~30` 降至 `≤2`）、生产环境 `/favicon.ico` & `/icon.svg` `200`（零控制台 404）以及 `Navbar` `aria-label="设置"` 弹窗；
+   - **未覆盖双端链路**：`/food/` `v2` 打开详情弹窗时店铺三态实时更新及 `patchGets`/`delGets` 复核、`/guess/` 轮询确认 `masterSawQ1: true` 后再撤回 `DELETE`、`/turtle-soup/` 侦探端提问与判「是」同步、`/sync-match/` 本轮未重跑写入型锁定揭晓、未调用真实大模型 API。
