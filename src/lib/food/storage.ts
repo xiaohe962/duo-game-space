@@ -160,6 +160,12 @@ export async function fetchFoodDataset(roomId: string): Promise<FoodDataset> {
   };
 }
 
+export interface FoodEchoEntry {
+  table: 'food_overseas_regions' | 'food_dishes' | 'food_dish_regions' | 'food_shops';
+  id: string;
+  version: string;
+}
+
 export interface UpsertDishInput {
   id?: string;
   name: string;
@@ -181,7 +187,11 @@ export interface UpsertDishInput {
   } | null;
 }
 
-export async function saveDish(roomId: string, input: UpsertDishInput): Promise<{ dish: FoodDish; regions: FoodDishRegion[]; createdShop?: FoodShop }> {
+export async function saveDish(
+  roomId: string,
+  input: UpsertDishInput,
+  onPrepareEcho?: (entries: FoodEchoEntry[]) => void
+): Promise<{ dish: FoodDish; regions: FoodDishRegion[]; createdShop?: FoodShop }> {
   const now = new Date().toISOString();
   const isNew = !input.id;
   const dishId = input.id || createUuid();
@@ -263,6 +273,17 @@ export async function saveDish(roomId: string, input: UpsertDishInput): Promise<
     return { dish: dishRow, regions: regionRows, createdShop: firstShopRow };
   }
 
+  if (onPrepareEcho) {
+    const echoes: FoodEchoEntry[] = [
+      { table: 'food_dishes', id: dishId, version: String(Date.parse(now)) },
+      ...regionRows.map((r) => ({ table: 'food_dish_regions' as const, id: r.id, version: 'INSERT' })),
+    ];
+    if (firstShopRow) {
+      echoes.push({ table: 'food_shops', id: firstShopRow.id, version: String(Date.parse(now)) });
+    }
+    onPrepareEcho(echoes);
+  }
+
   let savedDish: FoodDish;
   if (isNew) {
     const { data, error } = await supabase.from('food_dishes').insert(dishRow).select('*').single();
@@ -324,7 +345,8 @@ export async function appendRegionsToDish(
   roomId: string,
   dishId: string,
   newRegionKeys: string[],
-  authorName: string
+  authorName: string,
+  onPrepareEcho?: (entries: FoodEchoEntry[]) => void
 ): Promise<FoodDishRegion[]> {
   const now = new Date().toISOString();
   const cleanKeys = Array.from(new Set(newRegionKeys.map((k) => k.trim()).filter(Boolean)));
@@ -365,6 +387,13 @@ export async function appendRegionsToDish(
     region_key: key,
     created_at: now,
   }));
+
+  if (onPrepareEcho) {
+    onPrepareEcho([
+      ...rows.map((r) => ({ table: 'food_dish_regions' as const, id: r.id, version: 'INSERT' })),
+      { table: 'food_dishes', id: dishId, version: String(Date.parse(now)) },
+    ]);
+  }
 
   const { data, error } = await supabase
     .from('food_dish_regions')
@@ -412,7 +441,11 @@ export interface UpsertShopInput {
   authorName: string;
 }
 
-export async function saveShop(roomId: string, input: UpsertShopInput): Promise<FoodShop> {
+export async function saveShop(
+  roomId: string,
+  input: UpsertShopInput,
+  onPrepareEcho?: (entries: FoodEchoEntry[]) => void
+): Promise<FoodShop> {
   const now = new Date().toISOString();
   const isNew = !input.id;
   const shopId = input.id || createUuid();
@@ -461,6 +494,14 @@ export async function saveShop(roomId: string, input: UpsertShopInput): Promise<
     return row;
   }
 
+  if (onPrepareEcho) {
+    const ver = String(Date.parse(now));
+    onPrepareEcho([
+      { table: 'food_shops', id: shopId, version: ver },
+      { table: 'food_dishes', id: input.dish_id, version: ver },
+    ]);
+  }
+
   let saved: FoodShop;
   if (isNew) {
     const { data, error } = await supabase.from('food_shops').insert(row).select('*').single();
@@ -507,7 +548,8 @@ export async function updateShopStatus(
   shopId: string,
   dishId: string,
   status: ShopStatus,
-  authorName: string
+  authorName: string,
+  onPrepareEcho?: (entries: FoodEchoEntry[]) => void
 ): Promise<FoodShop> {
   const now = new Date().toISOString();
   if (!isSupabaseConfigured) {
@@ -524,6 +566,14 @@ export async function updateShopStatus(
     }
     writeLocalDataset(roomId, ds);
     return s;
+  }
+
+  if (onPrepareEcho) {
+    const ver = String(Date.parse(now));
+    onPrepareEcho([
+      { table: 'food_shops', id: shopId, version: ver },
+      { table: 'food_dishes', id: dishId, version: ver },
+    ]);
   }
 
   const { data, error } = await supabase

@@ -14,6 +14,7 @@ import {
   saveOverseasRegionWithMigrations,
   saveShop,
   updateShopStatus,
+  type FoodEchoEntry,
   type UpsertDishInput,
   type UpsertShopInput,
 } from '@/lib/food/storage';
@@ -183,6 +184,13 @@ export function useFoodMap(roomId: string | null, authorName: string, reconnectT
     };
   }, []);
 
+  const markOwnEchoes = useCallback(
+    (entries: FoodEchoEntry[]) => {
+      entries.forEach((e) => markOwnEcho(e.table, e.id, e.version));
+    },
+    [markOwnEcho]
+  );
+
   const handleSaveDish = useCallback(
     async (input: UpsertDishInput) => {
       if (!roomId) return;
@@ -192,12 +200,7 @@ export function useFoodMap(roomId: string | null, authorName: string, reconnectT
         : [];
       oldRegionIds.forEach((rid) => markOwnEcho('food_dish_regions', rid, 'DELETE'));
 
-      const { dish, regions, createdShop } = await saveDish(roomId, input);
-      markOwnEcho('food_dishes', dish.id, normalizeTs(dish.updated_at || dish.created_at));
-      regions.forEach((r) => markOwnEcho('food_dish_regions', r.id, 'INSERT'));
-      if (createdShop) {
-        markOwnEcho('food_shops', createdShop.id, normalizeTs(createdShop.updated_at || createdShop.created_at));
-      }
+      const { dish, regions, createdShop } = await saveDish(roomId, input, markOwnEchoes);
 
       setDataset((prev) => ({
         ...prev,
@@ -212,15 +215,13 @@ export function useFoodMap(roomId: string | null, authorName: string, reconnectT
       }));
       showToast(input.id ? '已保存菜品修改' : '已添加菜品');
     },
-    [roomId, dataset.dishRegions, markOwnEcho, showToast]
+    [roomId, dataset.dishRegions, markOwnEcho, markOwnEchoes, showToast]
   );
 
   const handleAppendRegions = useCallback(
     async (dishId: string, regionKeys: string[]) => {
       if (!roomId) return;
-      const added = await appendRegionsToDish(roomId, dishId, regionKeys, authorName);
-      added.forEach((r) => markOwnEcho('food_dish_regions', r.id, 'INSERT'));
-      // appendRegionsToDish 同步更新了 food_dishes.updated_at，仅触发 1 次温和对账，直接合并已知行
+      const added = await appendRegionsToDish(roomId, dishId, regionKeys, authorName, markOwnEchoes);
       setDataset((prev) => {
         const existingIds = new Set(prev.dishRegions.map((r) => r.id));
         const uniqueAdded = added.filter((r) => !existingIds.has(r.id));
@@ -239,7 +240,7 @@ export function useFoodMap(roomId: string | null, authorName: string, reconnectT
       });
       showToast('已合并追加地区');
     },
-    [roomId, authorName, markOwnEcho, showToast]
+    [roomId, authorName, markOwnEchoes, showToast]
   );
 
   const handleDeleteDish = useCallback(
@@ -268,11 +269,7 @@ export function useFoodMap(roomId: string | null, authorName: string, reconnectT
   const handleSaveShop = useCallback(
     async (input: UpsertShopInput) => {
       if (!roomId) return;
-      const saved = await saveShop(roomId, input);
-      const shopVer = normalizeTs(saved.updated_at || saved.created_at);
-      markOwnEcho('food_shops', saved.id, shopVer);
-      // saveShop 同步将所属 dish.updated_at 设为同一时间戳 now
-      markOwnEcho('food_dishes', saved.dish_id, shopVer);
+      const saved = await saveShop(roomId, input, markOwnEchoes);
 
       setDataset((prev) => {
         const targetDish = prev.dishes.find((d) => d.id === saved.dish_id);
@@ -289,7 +286,7 @@ export function useFoodMap(roomId: string | null, authorName: string, reconnectT
       });
       showToast(input.id ? '已保存店铺修改' : '已添加推荐店铺');
     },
-    [roomId, authorName, markOwnEcho, showToast]
+    [roomId, authorName, markOwnEchoes, showToast]
   );
 
   const handleQuickShopStatus = useCallback(
@@ -304,14 +301,27 @@ export function useFoodMap(roomId: string | null, authorName: string, reconnectT
         ),
       }));
       try {
-        const saved = await updateShopStatus(roomId, shop.id, shop.dish_id, nextStatus, authorName);
-        const shopVer = normalizeTs(saved.updated_at || saved.created_at);
-        markOwnEcho('food_shops', saved.id, shopVer);
-        markOwnEcho('food_dishes', shop.dish_id, shopVer);
-        setDataset((prev) => ({
-          ...prev,
-          shops: prev.shops.map((s) => (s.id === saved.id ? saved : s)),
-        }));
+        const saved = await updateShopStatus(
+          roomId,
+          shop.id,
+          shop.dish_id,
+          nextStatus,
+          authorName,
+          markOwnEchoes
+        );
+        setDataset((prev) => {
+          const targetDish = prev.dishes.find((d) => d.id === shop.dish_id);
+          const updatedDish = targetDish
+            ? { ...targetDish, updated_by_name: authorName, updated_at: saved.updated_at }
+            : null;
+          return {
+            ...prev,
+            dishes: updatedDish
+              ? [updatedDish, ...prev.dishes.filter((d) => d.id !== shop.dish_id)]
+              : prev.dishes,
+            shops: prev.shops.map((s) => (s.id === saved.id ? saved : s)),
+          };
+        });
         showToast('已更新店铺状态');
       } catch (err: any) {
         // 回滚
@@ -322,7 +332,7 @@ export function useFoodMap(roomId: string | null, authorName: string, reconnectT
         showToast(err?.message || '状态更新失败');
       }
     },
-    [roomId, authorName, markOwnEcho, showToast]
+    [roomId, authorName, markOwnEchoes, showToast]
   );
 
   const handleDeleteShop = useCallback(
