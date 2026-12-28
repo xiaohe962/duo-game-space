@@ -45,17 +45,22 @@
 9. **目录迁移与可移植性检查**：
    - 本地项目已整体迁移至独立目录 `duospace`；全仓源码、`.bat` 脚本（均采用 `cd /d "%~dp0"`）与说明文档已清理完毕，零旧绝对路径硬编码依赖。
 
-## 3. 2026-12-28 双账号（`visitor1` / `visitor2`）线上全功能巡检与修复
-1. **已验证正常**：
-   - 双账号登录与 6 位匹配码配对（含从 `closed` 历史房间直接重配）、大厅 Presence 在线感知与规则弹窗、移动端 `390×844` 全 8 路由零横向溢出；
-   - `GlobalSettingsModal` 改昵称保留未保存 AI Key；`你画我猜`（选词、不透题、实时画笔同步 2318px、错误/正确竞猜与结算）；`GuessWhat`（自定义出题、不透题、提问/回答同步、直接猜中结算）；`动态空间`（发帖实时同步、涂鸦/打卡弹窗、删除清理）；
-   - 本地 `out/` 静态产物演示模式验证 `/food`、`/turtle-soup`、`/sync-match`、`/fold-story` 与固定页脚设置弹窗均零报错。
-2. **本次已修复代码问题**：
-   - [migration_v12_room_ai_security.sql](supabase/migration_v12_room_ai_security.sql)：修复旧 Key 迁移 SQL 在 PostgreSQL 标准字符串下使用 `'\u200B-\u200D\uFEFF'` 导致正则异常或误删字符的 Bug，改为 `translate(regexp_replace(..., '\s+', '', 'g'), chr(8203)||chr(8204)||chr(8205)||chr(65279), '')`；
-   - [config.ts](src/lib/ai/config.ts)：为缺失 `room_ai_configs` 表（`PGRST205`/`42P01`）增加 5 分钟内存冷却（根治每次登录/切页重复 21+ 次 404 请求风暴），主动保存时重置冷却；远端无配置时改为复用 `clearLocalRoomAIConfig(pairCode, true)` 避免无本地缓存也触发事件；
-   - [client.ts](src/lib/supabase/client.ts) + [useFoodMap.ts](src/hooks/useFoodMap.ts) / [useTurtleSoup.ts](src/hooks/useTurtleSoup.ts) / [useSyncMatch.ts](src/hooks/useSyncMatch.ts) / [useFoldStory.ts](src/hooks/useFoldStory.ts)：新增 `isMissingSchemaError` 识别 PostgREST `PGRST205`/`PGRST202` 与 `Could not find the table/function`，未建表时展示明确中文 SQL 执行提示而非英文 schema cache 报错；
-   - [syncMatch/storage.ts](src/lib/syncMatch/storage.ts) & [foldStory/storage.ts](src/lib/foldStory/storage.ts)：为大厅待办角标 RPC（`get_sync_pending_count` / `get_fold_story_pending_info`）增加 5 分钟缺失冷却，避免每次进大厅重复 404；
-   - [GlobalSettingsModal.tsx](src/components/common/GlobalSettingsModal.tsx)：将「清除 / 取消 / 保存」移出滚动区域改为固定底部栏（`form="global-settings-form"`），解决矮桌面视口（1280×800）按钮被裁切问题。
+## 3. 2026-12-28 双账号（`visitor1` / `visitor2`）线上全功能巡检与复核修复
+1. **线上实测已验证正常（`4dd3751` 已上线）**：
+   - 账号与配对：双账号登录、退出账号重登、`GlobalSettingsModal` 改昵称并实时同步至对端（已恢复原昵称）、退出房间、生成 6 位匹配码并重新配对回 `/lobby`（已恢复双端配对态）；
+   - 大厅与设置：Presence 在线感知、SPA 切页复用 `room_ai_configs` 冷却（额外 404 为 0）、设置弹窗固定底部栏（1280×800 与 390×844 均完整可见）；
+   - `你画我猜`：选词不透题、画笔实时同步、整笔撤销同步（`(2321,2601) → (0,0)`）、清屏同步（`(1923,2175) → (0,0)`）、错/对竞猜结算、互换角色进入第二轮；
+   - `GuessWhat`：自定义出题不透题、提问/回答同步、认输揭晓、互换角色进入第二轮；
+   - `动态空间`：发帖实时同步、表情表态同步、引用回复条与消息同步、资产账本弹窗与涂鸦弹窗打开、测试数据删除清理（`deleted=2, leftover=false`）；
+   - 移动端 `390×844` 全 8 路由零横向溢出；非缺失表/RPC 零意外 HTTP 错误与零 `pageerror`。
+2. **代码问题修复（含首轮 `4dd3751` 与本次复核加固）**：
+   - [migration_v12_room_ai_security.sql](supabase/migration_v12_room_ai_security.sql)：修复旧 Key 迁移 SQL 在标准字符串下误用 `'\u200B-\u200D\uFEFF'` 正则 Bug；兼容 camelCase `updatedAt` 时间戳；将 `trg_cleanup_room_ai_config_on_leave` 改为 `DEFERRABLE INITIALLY DEFERRED` 约束触发器并复查提交时真实槽位，防止 `join_room_by_match_code` 同事务内临时置空槽位时误删共享 AI Key；
+   - [client.ts](src/lib/supabase/client.ts) + [config.ts](src/lib/ai/config.ts) + [syncMatch/storage.ts](src/lib/syncMatch/storage.ts) + [foldStory/storage.ts](src/lib/foldStory/storage.ts)：新增 `isMissingSchemaError` 与基于内存 + `sessionStorage` 的 5 分钟缺失表/RPC 冷却辅助函数（解决首轮纯内存冷却在 Next.js 静态导出多页整页跳转时仍重复触发 6 次 `room_ai_configs` 404 的问题）；修复 `clearLocalRoomAIConfig` 在本地无缓存时仍无条件清空 Gemini 模型缓存的问题；主动保存/清除共享 Key 时重置冷却；
+   - [food/page.tsx](src/app/food/page.tsx)：当加载报错（如未建表）且菜品为空时隐藏误导性的「还没有记录任何美食 / 添加第一道美食」空状态引导；
+   - [draw/page.tsx](src/app/draw/page.tsx)：修复顶栏状态徽章在选词与结算阶段仍显示「作画中 / 竞猜中」的问题（改为 `选词中 / 等待选词 / 已结算`），并在 `settled` 阶段让猜词方顶栏揭晓正确答案；
+   - [guess/page.tsx](src/app/guess/page.tsx)：自定义词语输入框补齐回车键（`Enter`）直接出题；
+   - [GlobalSettingsModal.tsx](src/components/common/GlobalSettingsModal.tsx)：将「清除 / 取消 / 保存」与 `saveError` 错误提示一并固定于底部栏（`form="global-settings-form"`），确保矮桌面与移动端任何滚动位置点击保存均能立即看到操作栏与报错信息；
+   - [useFoodMap.ts](src/hooks/useFoodMap.ts) / [useTurtleSoup.ts](src/hooks/useTurtleSoup.ts) / [useSyncMatch.ts](src/hooks/useSyncMatch.ts) / [useFoldStory.ts](src/hooks/useFoldStory.ts)：统一改用 `isMissingSchemaError` 展示含 SQL 文件名的明确中文提示。
 
 ## 4. 待办 SQL（线上数据库实测尚未执行，需用户在 Supabase SQL Editor 依次运行）
 - **线上实测缺失（均返回 `PGRST205` / `PGRST202`）**：

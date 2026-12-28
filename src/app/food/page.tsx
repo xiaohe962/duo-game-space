@@ -478,7 +478,7 @@ export default function FoodMapPage() {
           {/* 列表内容 */}
           {loading ? (
             <div className="py-12 text-center text-xs text-[#64708F]">正在同步美食地图...</div>
-          ) : dataset.dishes.length === 0 ? (
+          ) : error && dataset.dishes.length === 0 ? null : dataset.dishes.length === 0 ? (
             <div
               className="py-10 px-5 rounded-2xl bg-white border border-dashed border-[#BDC6E3] text-center space-y-3"
               data-testid="food-empty-guide"

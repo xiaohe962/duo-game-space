@@ -88,7 +88,11 @@ BEGIN
         v_updated_by := NULLIF(left(trim(COALESCE(parsed->>'updatedBy', '')), 64), '');
 
         BEGIN
-          v_updated_at := COALESCE((parsed->>'updated_at')::timestamptz, rec.updated_at, now());
+          v_updated_at := COALESCE(
+            NULLIF(trim(COALESCE(parsed->>'updatedAt', parsed->>'updated_at', '')), '')::timestamptz,
+            rec.updated_at,
+            now()
+          );
         EXCEPTION WHEN OTHERS THEN
           v_updated_at := COALESCE(rec.updated_at, now());
         END;
@@ -128,21 +132,38 @@ END$$;
 ALTER TABLE IF EXISTS public.couple_rooms
   DROP COLUMN IF EXISTS ai_config;
 
--- 4. 退房自动清理本人上传的共享 Key（防孤儿 Key 泄露）
+-- 4. 退房自动清理本人上传的共享 Key（延迟约束触发器：避开同事务内角色互换重绑时的临时 NULL 误删）
 CREATE OR REPLACE FUNCTION public.cleanup_room_ai_config_on_leave()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
+DECLARE
+  v_cur_host UUID;
+  v_cur_guest UUID;
 BEGIN
-  IF OLD.host_account_id IS NOT NULL AND NEW.host_account_id IS NULL THEN
+  SELECT host_account_id, guest_account_id
+  INTO v_cur_host, v_cur_guest
+  FROM public.couple_rooms
+  WHERE code = NEW.code;
+
+  -- 若房间已删除，则外键级联已清理
+  IF NOT FOUND THEN
+    RETURN NEW;
+  END IF;
+
+  IF OLD.host_account_id IS NOT NULL
+     AND OLD.host_account_id IS DISTINCT FROM v_cur_host
+     AND OLD.host_account_id IS DISTINCT FROM v_cur_guest THEN
     DELETE FROM public.room_ai_configs
     WHERE pair_code = NEW.code
       AND owner_account_id = OLD.host_account_id;
   END IF;
 
-  IF OLD.guest_account_id IS NOT NULL AND NEW.guest_account_id IS NULL THEN
+  IF OLD.guest_account_id IS NOT NULL
+     AND OLD.guest_account_id IS DISTINCT FROM v_cur_host
+     AND OLD.guest_account_id IS DISTINCT FROM v_cur_guest THEN
     DELETE FROM public.room_ai_configs
     WHERE pair_code = NEW.code
       AND owner_account_id = OLD.guest_account_id;
@@ -153,8 +174,9 @@ END;
 $$;
 
 DROP TRIGGER IF EXISTS trg_cleanup_room_ai_config_on_leave ON public.couple_rooms;
-CREATE TRIGGER trg_cleanup_room_ai_config_on_leave
+CREATE CONSTRAINT TRIGGER trg_cleanup_room_ai_config_on_leave
   AFTER UPDATE OF host_account_id, guest_account_id ON public.couple_rooms
+  DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW
   EXECUTE FUNCTION public.cleanup_room_ai_config_on_leave();
 

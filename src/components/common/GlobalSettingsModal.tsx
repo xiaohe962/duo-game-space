@@ -857,18 +857,18 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
               )}
             </div>
 
-            {/* 保存内联错误提示 */}
-            {saveError && (
-              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] text-rose-700 flex items-start gap-1.5 break-words">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                <span>{saveError}</span>
-              </div>
-            )}
           </form>
         </div>
 
-        {/* 固定底部操作栏（避免在矮视口/移动端被裁切在滚动区外） */}
-        <div className="px-5 py-3 border-t border-[#BDC6E3]/60 bg-[#F5F8FE] shrink-0 flex items-center justify-between gap-2">
+        {/* 固定底部操作栏（避免在矮视口/移动端被裁切在滚动区外，并确保保存报错立即可见） */}
+        <div className="px-5 py-3 border-t border-[#BDC6E3]/60 bg-[#F5F8FE] shrink-0 space-y-2">
+          {saveError && (
+            <div className="p-2 rounded-xl bg-rose-50 border border-rose-200 text-[11px] text-rose-700 flex items-start gap-1.5 break-words">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{saveError}</span>
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-2">
           {currentScopeHasSavedKey || apiKey ? (
             <button
               type="button"
@@ -910,6 +910,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 '保存'
               )}
             </button>
+          </div>
           </div>
         </div>
       </div>

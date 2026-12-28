@@ -1314,6 +1314,16 @@ export default function GuessPage() {
                   placeholder="自定义词语..."
                   value={customWord}
                   onChange={(e) => setCustomWord(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && customWord.trim()) {
+                      e.preventDefault();
+                      handleSelectWord({
+                        name: customWord.trim(),
+                        theme: '自定义主题',
+                        note: '自定义词语',
+                      });
+                    }
+                  }}
                   className="flex-1 min-w-0 px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345]"
                 />
                 <button

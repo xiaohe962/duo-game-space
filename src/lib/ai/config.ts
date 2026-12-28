@@ -10,7 +10,13 @@
  * 6. 远端查询成功返回 null 时主动清理本地房间缓存，根治“僵尸 Key”回魂。
  */
 
-import { supabase, isSupabaseConfigured } from '@/lib/supabase/client';
+import {
+  supabase,
+  isSupabaseConfigured,
+  isSchemaMissingCooldownActive,
+  markSchemaMissingCooldown,
+  clearSchemaMissingCooldown,
+} from '@/lib/supabase/client';
 import {
   AIConfig,
   AIConfigScope,
@@ -45,9 +51,7 @@ export function dispatchAIConfigUpdated(detail?: AIConfig | null): void {
   window.dispatchEvent(new CustomEvent(AI_CONFIG_UPDATED_EVENT, { detail: detail ?? null }));
 }
 
-const ROOM_AI_TABLE_MISSING_TTL_MS = 5 * 60 * 1000;
-let roomAITableMissingUntil = 0;
-let warnedRoomAITableMissing = false;
+const ROOM_AI_MISSING_KEY = 'room_ai_configs';
 
 function isRoomAIConfigsTableMissingError(error: any): boolean {
   const code = String(error?.code || '');
@@ -60,13 +64,12 @@ function isRoomAIConfigsTableMissingError(error: any): boolean {
 }
 
 function shouldSkipRoomAIConfigsTable(): boolean {
-  return Date.now() < roomAITableMissingUntil;
+  return isSchemaMissingCooldownActive(ROOM_AI_MISSING_KEY);
 }
 
 function markRoomAIConfigsTableMissing(): void {
-  roomAITableMissingUntil = Date.now() + ROOM_AI_TABLE_MISSING_TTL_MS;
-  if (!warnedRoomAITableMissing) {
-    warnedRoomAITableMissing = true;
+  const isFirst = markSchemaMissingCooldown(ROOM_AI_MISSING_KEY);
+  if (isFirst) {
     console.warn(
       '[AI Config] 尚未检测到 room_ai_configs 表，临时回退使用旧表 user_status（5 分钟内不再重复探测）。请尽快执行 supabase/migration_v12_room_ai_security.sql'
     );
@@ -74,8 +77,7 @@ function markRoomAIConfigsTableMissing(): void {
 }
 
 function clearRoomAIConfigsTableMissing(): void {
-  roomAITableMissingUntil = 0;
-  warnedRoomAITableMissing = false;
+  clearSchemaMissingCooldown(ROOM_AI_MISSING_KEY);
 }
 
 function normalizeLoadedConfig(
@@ -267,8 +269,8 @@ export function clearLocalRoomAIConfig(pairCode: string, emitIfChanged = false):
   const storageKey = getRoomAIConfigStorageKey(pairCode);
   const existed = localStorage.getItem(storageKey) !== null;
   localStorage.removeItem(storageKey);
-  clearGeminiModelCaches();
   if (!emitIfChanged || existed) {
+    clearGeminiModelCaches();
     dispatchAIConfigUpdated(null);
   }
   return existed;
@@ -513,21 +515,20 @@ export async function clearRoomAIConfig(
       }
     };
 
-    if (shouldSkipRoomAIConfigsTable()) {
-      await deleteLegacy();
-    } else {
-      const { error } = await supabase
-        .from('room_ai_configs')
-        .delete()
-        .eq('pair_code', pairCode);
+    // 用户主动清除时重置冷却，确保执行迁移脚本后立即可清理新表
+    clearRoomAIConfigsTableMissing();
 
-      if (error) {
-        if (isRoomAIConfigsTableMissingError(error)) {
-          markRoomAIConfigsTableMissing();
-          await deleteLegacy();
-        } else {
-          throw new Error(`清除房间共享 AI 配置失败：${error.message}`);
-        }
+    const { error } = await supabase
+      .from('room_ai_configs')
+      .delete()
+      .eq('pair_code', pairCode);
+
+    if (error) {
+      if (isRoomAIConfigsTableMissingError(error)) {
+        markRoomAIConfigsTableMissing();
+        await deleteLegacy();
+      } else {
+        throw new Error(`清除房间共享 AI 配置失败：${error.message}`);
       }
     }
   }

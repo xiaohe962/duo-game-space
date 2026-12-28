@@ -1590,6 +1590,7 @@ export default function DrawPage() {
 
   const getGuesserWordMask = () => {
     if (!session?.word) return '选词中...';
+    if (session.status === 'settled') return session.word;
     const len = session.word.length;
     if (remainingTime > 60) {
       // 刚开始的时候只告诉字数
@@ -1618,7 +1619,15 @@ export default function DrawPage() {
             R{session?.round_number || 1}
           </span>
           <span className="text-xs font-semibold text-[#2C3345] flex items-center gap-1">
-            {isPainter ? (
+            {session?.status === 'settled' ? (
+              <span className="text-[#545E79] flex items-center gap-1 font-bold">
+                🏁 已结算
+              </span>
+            ) : session?.status === 'word_selection' ? (
+              <span className="text-[#545E79] flex items-center gap-1 font-bold">
+                {isPainter ? '📝 选词中' : '⏳ 等待选词'}
+              </span>
+            ) : isPainter ? (
               <span className="text-[#545E79] flex items-center gap-1 font-bold">
                 <Palette className="w-3.5 h-3.5 text-[#545E79]" /> 作画中
               </span>

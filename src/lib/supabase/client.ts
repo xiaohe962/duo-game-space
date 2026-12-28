@@ -74,6 +74,64 @@ export function isMissingSchemaError(err: any): boolean {
   );
 }
 
+const DEFAULT_SCHEMA_MISSING_TTL_MS = 5 * 60 * 1000;
+const schemaMissingMemoryMap = new Map<string, number>();
+
+function getSchemaCooldownStorageKey(key: string): string {
+  return `duo_schema_missing_${key}`;
+}
+
+export function isSchemaMissingCooldownActive(key: string): boolean {
+  const now = Date.now();
+  const memUntil = schemaMissingMemoryMap.get(key) || 0;
+  if (now < memUntil) return true;
+  if (memUntil > 0 && now >= memUntil) {
+    schemaMissingMemoryMap.delete(key);
+  }
+  if (typeof window === 'undefined') return false;
+  try {
+    const raw = window.sessionStorage.getItem(getSchemaCooldownStorageKey(key));
+    if (!raw) return false;
+    const until = Number(raw);
+    if (Number.isFinite(until) && now < until) {
+      schemaMissingMemoryMap.set(key, until);
+      return true;
+    }
+    window.sessionStorage.removeItem(getSchemaCooldownStorageKey(key));
+  } catch {
+    // 忽略隐私模式或禁用 storage 异常
+  }
+  return false;
+}
+
+export function markSchemaMissingCooldown(
+  key: string,
+  ttlMs: number = DEFAULT_SCHEMA_MISSING_TTL_MS
+): boolean {
+  const alreadyActive = isSchemaMissingCooldownActive(key);
+  const until = Date.now() + ttlMs;
+  schemaMissingMemoryMap.set(key, until);
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(getSchemaCooldownStorageKey(key), String(until));
+    } catch {
+      // 忽略 storage 异常
+    }
+  }
+  return !alreadyActive;
+}
+
+export function clearSchemaMissingCooldown(key: string): void {
+  schemaMissingMemoryMap.delete(key);
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.removeItem(getSchemaCooldownStorageKey(key));
+    } catch {
+      // 忽略 storage 异常
+    }
+  }
+}
+
 /**
  * 生成客户端标准 UUID v4（优先使用 crypto.randomUUID，兼容低版本 WebView / 非 HTTPS 局域网）
  */
