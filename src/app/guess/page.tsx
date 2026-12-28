@@ -1315,7 +1315,12 @@ export default function GuessPage() {
                   value={customWord}
                   onChange={(e) => setCustomWord(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && customWord.trim()) {
+                    if (
+                      e.key === 'Enter' &&
+                      !e.nativeEvent.isComposing &&
+                      e.nativeEvent.keyCode !== 229 &&
+                      customWord.trim()
+                    ) {
                       e.preventDefault();
                       handleSelectWord({
                         name: customWord.trim(),

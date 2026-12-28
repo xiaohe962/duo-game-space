@@ -58,7 +58,7 @@
    - [client.ts](src/lib/supabase/client.ts) + [config.ts](src/lib/ai/config.ts) + [syncMatch/storage.ts](src/lib/syncMatch/storage.ts) + [foldStory/storage.ts](src/lib/foldStory/storage.ts)：新增 `isMissingSchemaError` 与基于内存 + `sessionStorage` 的 5 分钟缺失表/RPC 冷却辅助函数（解决首轮纯内存冷却在 Next.js 静态导出多页整页跳转时仍重复触发 6 次 `room_ai_configs` 404 的问题）；修复 `clearLocalRoomAIConfig` 在本地无缓存时仍无条件清空 Gemini 模型缓存的问题；主动保存/清除共享 Key 时重置冷却；
    - [food/page.tsx](src/app/food/page.tsx)：当加载报错（如未建表）且菜品为空时隐藏误导性的「还没有记录任何美食 / 添加第一道美食」空状态引导；
    - [draw/page.tsx](src/app/draw/page.tsx)：修复顶栏状态徽章在选词与结算阶段仍显示「作画中 / 竞猜中」的问题（改为 `选词中 / 等待选词 / 已结算`），并在 `settled` 阶段让猜词方顶栏揭晓正确答案；
-   - [guess/page.tsx](src/app/guess/page.tsx)：自定义词语输入框补齐回车键（`Enter`）直接出题；
+   - [guess/page.tsx](src/app/guess/page.tsx)：自定义词语输入框补齐回车键（`Enter`）直接出题，并拦截中文输入法合成期（`!e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229`）防止误提交；
    - [GlobalSettingsModal.tsx](src/components/common/GlobalSettingsModal.tsx)：将「清除 / 取消 / 保存」与 `saveError` 错误提示一并固定于底部栏（`form="global-settings-form"`），确保矮桌面与移动端任何滚动位置点击保存均能立即看到操作栏与报错信息；
    - [useFoodMap.ts](src/hooks/useFoodMap.ts) / [useTurtleSoup.ts](src/hooks/useTurtleSoup.ts) / [useSyncMatch.ts](src/hooks/useSyncMatch.ts) / [useFoldStory.ts](src/hooks/useFoldStory.ts)：统一改用 `isMissingSchemaError` 展示含 SQL 文件名的明确中文提示。
 
