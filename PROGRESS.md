@@ -88,3 +88,21 @@
   - [guessAI.ts](src/lib/ai/guessAI.ts) & [turtleSoupAI.ts](src/lib/ai/turtleSoupAI.ts)：加固 `generateStageHint`（禁脑补类别）、`generateWordCandidates`（禁照搬示例词）、`generateTurtleSoupPuzzle`（清汤/恋爱禁凶杀死亡恐怖）、`judgeTurtleSoupGuessBottom`（`missing_nudge` 禁剧透未命中名词/道具）；
   - [GlobalSettingsModal.tsx](src/components/common/GlobalSettingsModal.tsx)：密钥占位符更新为 `AIza... 或 AQ....`，推荐模型提示更新为 `gemini-3.1-flash-lite` / `gemini-3.5-flash-lite`。
 - **优化后验证**：`tsc --noEmit` 退出码 `0`；`npm run build` 12/12 静态页面导出成功；AI 单测 **10/10 通过**；真实 `AQ.` 密钥在 `GlobalSettingsModal` 实测获取 22 个纯文本模型、首选 `gemini-flash-lite-latest`、**「测试连接」`1288ms` 一次通过**；`GuessWhat` 真实 UI 灵感题库、`stageHint`（无脑补）、`judgeGuessNoSpoiler`（无剧透）均已实测通过；未向云端写入任何测试密钥。
+
+## 6. 2026-12-28 全模块复测与流畅度/同步深度修复
+1. **已推送上线并实测（`e835ba4`，含 `bbea011`，已推至 `origin main`）**：
+   - [src/app/page.tsx](src/app/page.tsx)：未配对首页底部预览卡片补齐全部 7 个互动模块，桌面 `1280×800` 与移动 `390×844` 均零溢出；
+   - [src/app/draw/page.tsx](src/app/draw/page.tsx)：在 `handleRestartGame`、`handleTakeOverPainter`、`handleSelectWord`、`handleStartNextRound` 及远端重置帧中主动清空 `inputGuess`（线上双端实测 `both_cleared`）；
+   - [src/components/food/FoodMapCanvas.tsx](src/components/food/FoodMapCanvas.tsx)：缩放/拖拽改为直接通过 `rAF` / DOM `ref` 更新 `<g transform>`，仅在跨视角阈值或手势结束时提交 React 状态；修复 `d3Zoom` 因窗口尺寸变化反复卸载重绑（线上缩放 `131` 帧、最大帧间隔 `22ms`，本地验证中国/世界视角平滑切换）；
+   - [src/components/food/BottomDrawer.tsx](src/components/food/BottomDrawer.tsx)：拖拽期间直接通过 `rAF` 更新容器 DOM `height`（`willChange` + `contain: layout style`），仅在松手时提交吸附档位；
+   - [src/components/foldStory/OrigamiRevealView.tsx](src/components/foldStory/OrigamiRevealView.tsx)：过渡属性收敛为 `transition-[transform,opacity,max-height]` 并加 GPU 合成提示；
+   - [src/hooks/useTurtleSoup.ts](src/hooks/useTurtleSoup.ts)：为 `loadAll` 增加并发合并锁，防 `TURTLE:SYNC` 与 `postgres_changes` 叠加重复查询；
+   - [src/app/guess/page.tsx](src/app/guess/page.tsx)：增加 `recentLocalSelectRef` 本地选词保护（并在重置/接管/新一轮时清空）与 `playing` 态局部空词防覆盖；
+   - 线上复测：`e835ba4` 已部署；`lobby`（7 卡 + Header）、`GlobalSettingsModal`（桌面/移动底部栏均可见）、`draw`（选词 + `inputGuess` 双端清空）、`moments`（发帖与对端实时同步）、`turtle-soup`、`sync-match`、`fold-story`（5 句完成态展开）全部正常加载；移动 `390×844` 全 8 路由零横向溢出；测试数据（`__sync_ok__` 等菜品与 `__live_moment_check__` 动态）已清理归零。
+2. **线上复测新发现并已本地修复（待推送 `origin main` 后再上线复测）**：
+   - **`3f13057`（`perf(food)`）**：[src/lib/food/storage.ts](src/lib/food/storage.ts) + [src/hooks/useFoodMap.ts](src/hooks/useFoodMap.ts) — 复测发现 `handleQuickShopStatus` 因 `markOwnEcho` 写在 `await updateShopStatus` 返回之后，自身 `PATCH` 回声抢先到达仍触发 2 轮共 8 次 `GET`。已新增 `onPrepareEcho` 回调在发起 HTTP 写入**之前**预登记精确行 ID 与时间戳签名（同时保留并发合并锁与 350ms 防抖）；
+   - **`PairAuthContext.tsx` + `guess/page.tsx`（重大同步 Bug 修复）**：线上复测捕获 `v1` 选词 `PATCH 204` 后 `v2` 仍停留在「正在选词」且双方问答偶发失步；排查定位 [src/context/PairAuthContext.tsx](src/context/PairAuthContext.tsx) 分发的事件名为 `DB:DRAW_SESSION_CHANGED` / `DB:DRAW_MESSAGE_INSERTED` / `DB:GUESS_SESSION_CHANGED` / `DB:GUESS_QUESTION_INSERTED`，而 `draw/page.tsx` 与 `guess/page.tsx` 订阅的却是 `DB:DRAW_CHANGED` 与 `DB:GUESS_CHANGED`（且未订阅 `guess_records` 与 `guess_questions` 的 `UPDATE`/`DELETE`），导致两款游戏的 Postgres Realtime 兜底链路完全断链。已统一对齐事件名与 `{ table, change }` 负载，并补齐 `guess_questions` `DELETE` 同步。
+3. **当前已知未验证项**：
+   - 本轮新修复的 `onPrepareEcho` 预登记（验证 `/food` 单次 `PATCH` 后 `GET=0`）与 `DB:DRAW_CHANGED` / `DB:GUESS_CHANGED` 对齐（验证 `draw` 与 `guess` 双端实时问答/撤回/重连兜底）尚需推送并待 Cloudflare Workers 部署后做线上双端复测；
+   - 控制台偶发 1~4 条无 URL 细节的 `404`（Playwright `response` 事件未捕获到 >=400 请求，疑似浏览器自动请求的静态图标如 `favicon.ico`）；
+   - 上一轮临时 Google Key 不再使用，本轮未对真实大模型 API 发起调用。

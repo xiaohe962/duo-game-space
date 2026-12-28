@@ -422,16 +422,25 @@ export default function GuessPage() {
       const row = change?.new;
       const curSession = sessionRef.current;
 
-      if (table === 'guess_questions' && row?.id && curSession?.id === row.session_id) {
-        setQuestions((prev) => {
-          const idx = prev.findIndex((q) => q.id === row.id);
-          if (idx >= 0) {
-            const next = [...prev];
-            next[idx] = { ...next[idx], ...row };
-            return next;
+      if (table === 'guess_questions') {
+        if (change.eventType === 'DELETE') {
+          const delId = change?.old?.id;
+          if (delId) {
+            setQuestions((prev) => prev.filter((q) => q.id !== delId));
           }
-          return [...prev, row as GuessQuestion].sort((a, b) => a.question_number - b.question_number);
-        });
+          return;
+        }
+        if (row?.id && curSession?.id === row.session_id) {
+          setQuestions((prev) => {
+            const idx = prev.findIndex((q) => q.id === row.id);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = { ...next[idx], ...row };
+              return next;
+            }
+            return [...prev, row as GuessQuestion].sort((a, b) => a.question_number - b.question_number);
+          });
+        }
         return;
       }
 

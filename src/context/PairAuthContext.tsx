@@ -1184,22 +1184,27 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'draw_sessions', filter: roomFilter },
-        (change: any) => emitLocalEvent('DB:DRAW_SESSION_CHANGED', change)
+        (change: any) => emitLocalEvent('DB:DRAW_CHANGED', { table: 'draw_sessions', change })
       )
       .on(
         'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'draw_messages', filter: roomFilter },
-        (change: any) => emitLocalEvent('DB:DRAW_MESSAGE_INSERTED', change?.new)
+        { event: '*', schema: 'public', table: 'draw_messages', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:DRAW_CHANGED', { table: 'draw_messages', change })
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'guess_sessions', filter: roomFilter },
-        (change: any) => emitLocalEvent('DB:GUESS_SESSION_CHANGED', change)
+        (change: any) => emitLocalEvent('DB:GUESS_CHANGED', { table: 'guess_sessions', change })
       )
       .on(
         'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'guess_questions', filter: roomFilter },
-        (change: any) => emitLocalEvent('DB:GUESS_QUESTION_INSERTED', change?.new)
+        { event: '*', schema: 'public', table: 'guess_questions', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:GUESS_CHANGED', { table: 'guess_questions', change })
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'guess_records', filter: roomFilter },
+        (change: any) => emitLocalEvent('DB:GUESS_CHANGED', { table: 'guess_records', change })
       )
       .on(
         'postgres_changes',
