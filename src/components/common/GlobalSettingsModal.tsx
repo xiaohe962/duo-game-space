@@ -531,7 +531,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
             </div>
           </div>
 
-          <form onSubmit={handleSave} className="p-5 space-y-4">
+          <form id="global-settings-form" onSubmit={handleSave} className="p-5 space-y-4">
             {/* 保存范围选择与说明 */}
             {pairCode ? (
               <div className="space-y-2">
@@ -864,52 +864,53 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 <span>{saveError}</span>
               </div>
             )}
-
-            {/* 操作按钮 */}
-            <div className="pt-2 flex items-center justify-between gap-2">
-              {currentScopeHasSavedKey || apiKey ? (
-                <button
-                  type="button"
-                  onClick={handleClear}
-                  disabled={saving}
-                  className="px-3 py-2 rounded-xl text-rose-600 hover:bg-rose-50 disabled:opacity-50 text-xs font-medium flex items-center gap-1 transition-colors"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  清除
-                </button>
-              ) : (
-                <div />
-              )}
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  disabled={saving}
-                  className="px-4 py-2 rounded-xl border border-[#BDC6E3] text-[#545E79] hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold transition-colors"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="px-5 py-2 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#9AA5C2] text-white text-xs font-semibold shadow-xs flex items-center gap-1.5 transition-all active:scale-95"
-                >
-                  {saving ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" /> 保存中...
-                    </>
-                  ) : savedSuccess ? (
-                    <>
-                      <Check className="w-3.5 h-3.5" /> 已保存
-                    </>
-                  ) : (
-                    '保存'
-                  )}
-                </button>
-              </div>
-            </div>
           </form>
+        </div>
+
+        {/* 固定底部操作栏（避免在矮视口/移动端被裁切在滚动区外） */}
+        <div className="px-5 py-3 border-t border-[#BDC6E3]/60 bg-[#F5F8FE] shrink-0 flex items-center justify-between gap-2">
+          {currentScopeHasSavedKey || apiKey ? (
+            <button
+              type="button"
+              onClick={handleClear}
+              disabled={saving}
+              className="px-3 py-2 rounded-xl text-rose-600 hover:bg-rose-50 disabled:opacity-50 text-xs font-medium flex items-center gap-1 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              清除
+            </button>
+          ) : (
+            <div />
+          )}
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              className="px-4 py-2 rounded-xl border border-[#BDC6E3] bg-white text-[#545E79] hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold transition-colors"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              form="global-settings-form"
+              disabled={saving}
+              className="px-5 py-2 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#9AA5C2] text-white text-xs font-semibold shadow-xs flex items-center gap-1.5 transition-all active:scale-95"
+            >
+              {saving ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" /> 保存中...
+                </>
+              ) : savedSuccess ? (
+                <>
+                  <Check className="w-3.5 h-3.5" /> 已保存
+                </>
+              ) : (
+                '保存'
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>

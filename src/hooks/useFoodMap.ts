@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase/client';
+import { isMissingSchemaError, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
 import {
   appendRegionsToDish,
   createEmptyDataset,
@@ -47,8 +47,8 @@ export function useFoodMap(roomId: string | null, authorName: string, reconnectT
         setDataset(next);
       } catch (err: any) {
         const raw = err?.message || '加载美食地图数据失败';
-        if (/relation .* does not exist/i.test(raw)) {
-          setError('尚未初始化美食地图数据表，请在 Supabase SQL Editor 中执行 migration_v11_food_map.sql。');
+        if (isMissingSchemaError(err)) {
+          setError('尚未初始化美食地图数据表，请在 Supabase SQL Editor 中执行 supabase/migration_v11_food_map.sql。');
         } else {
           setError(raw);
         }

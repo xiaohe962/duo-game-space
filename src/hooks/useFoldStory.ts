@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase/client';
+import { isMissingSchemaError, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
 import { pickRandomTwistCard } from '@/lib/data/foldStoryData';
 import {
   abandonFoldStorySession,
@@ -71,8 +71,8 @@ export function useFoldStory({
         setState(next);
       } catch (err: any) {
         const raw = err?.message || '加载盲写折纸故事失败';
-        if (/relation .* does not exist|function .* does not exist/i.test(raw)) {
-          setError('尚未初始化折纸故事数据表或 RPC，请在 Supabase SQL Editor 执行 migration_v14_fold_story.sql。');
+        if (isMissingSchemaError(err)) {
+          setError('尚未初始化折纸故事数据表或 RPC，请在 Supabase SQL Editor 执行 supabase/migration_v14_fold_story.sql。');
         } else {
           setError(raw);
         }

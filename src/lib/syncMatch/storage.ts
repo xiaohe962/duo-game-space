@@ -1,4 +1,4 @@
-import { createUuid, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
+import { createUuid, isMissingSchemaError, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
 import type { CouplePost } from '@/lib/types';
 import { BUILTIN_SYNC_PROMPTS } from '@/lib/data/syncMatchPrompts';
 import {
@@ -160,6 +160,8 @@ export async function fetchSyncSessionState(
   };
 }
 
+let syncPendingRpcMissingUntil = 0;
+
 export async function fetchSyncPendingCount(roomCode: string, mySlot?: PlayerSlot): Promise<number> {
   if (!roomCode) return 0;
   if (!isSupabaseConfigured) {
@@ -179,8 +181,14 @@ export async function fetchSyncPendingCount(roomCode: string, mySlot?: PlayerSlo
     return count;
   }
 
+  if (Date.now() < syncPendingRpcMissingUntil) return 0;
   const { data, error } = await supabase.rpc('get_sync_pending_count', { p_room_code: roomCode });
-  if (error) return 0;
+  if (error) {
+    if (isMissingSchemaError(error)) {
+      syncPendingRpcMissingUntil = Date.now() + 5 * 60 * 1000;
+    }
+    return 0;
+  }
   return Number(data || 0);
 }
 

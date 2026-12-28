@@ -1,4 +1,4 @@
-import { createUuid, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
+import { createUuid, isMissingSchemaError, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
 import type { CouplePost } from '@/lib/types';
 import {
   CLASSIC_SLOT_LABELS,
@@ -167,6 +167,8 @@ export async function fetchActiveOrLatestFoldStory(
   return fetchFoldStoryState(roomCode, chosen.id, mySlot);
 }
 
+let foldPendingRpcMissingUntil = 0;
+
 export async function fetchFoldStoryPendingInfo(
   roomCode: string,
   mySlot?: PlayerSlot
@@ -187,10 +189,17 @@ export async function fetchFoldStoryPendingInfo(
       is_my_turn: s.current_turn_slot === slot,
     };
   }
+  if (Date.now() < foldPendingRpcMissingUntil) return null;
   const { data, error } = await supabase.rpc('get_fold_story_pending_info', {
     p_room_code: roomCode,
   });
-  if (error || !data) return null;
+  if (error) {
+    if (isMissingSchemaError(error)) {
+      foldPendingRpcMissingUntil = Date.now() + 5 * 60 * 1000;
+    }
+    return null;
+  }
+  if (!data) return null;
   return data as FoldStoryPendingInfo;
 }
 

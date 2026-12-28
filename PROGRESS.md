@@ -45,5 +45,24 @@
 9. **目录迁移与可移植性检查**：
    - 本地项目已整体迁移至独立目录 `duospace`；全仓源码、`.bat` 脚本（均采用 `cd /d "%~dp0"`）与说明文档已清理完毕，零旧绝对路径硬编码依赖。
 
-## 3. 待办 SQL（首次部署需确认）
-- 在 Supabase SQL Editor 按需确认已执行 `supabase/migration_v5_perf_indexes.sql`、`supabase/migration_v6_atomic_perf.sql`、`supabase/migration_v7_replica_identity.sql`、`supabase/migration_v8_accounts_and_match_codes.sql`、`supabase/migration_v10_fix_session_rejoin_and_remove_legacy.sql`、`supabase/migration_v11_food_map.sql`、`supabase/migration_v12_turtle_soup.sql`、`supabase/migration_v13_sync_match.sql`、`supabase/migration_v14_fold_story.sql`，以及本次安全加固新增的 **`supabase/migration_v12_room_ai_security.sql`**。
+## 3. 2026-12-28 双账号（`visitor1` / `visitor2`）线上全功能巡检与修复
+1. **已验证正常**：
+   - 双账号登录与 6 位匹配码配对（含从 `closed` 历史房间直接重配）、大厅 Presence 在线感知与规则弹窗、移动端 `390×844` 全 8 路由零横向溢出；
+   - `GlobalSettingsModal` 改昵称保留未保存 AI Key；`你画我猜`（选词、不透题、实时画笔同步 2318px、错误/正确竞猜与结算）；`GuessWhat`（自定义出题、不透题、提问/回答同步、直接猜中结算）；`动态空间`（发帖实时同步、涂鸦/打卡弹窗、删除清理）；
+   - 本地 `out/` 静态产物演示模式验证 `/food`、`/turtle-soup`、`/sync-match`、`/fold-story` 与固定页脚设置弹窗均零报错。
+2. **本次已修复代码问题**：
+   - [migration_v12_room_ai_security.sql](supabase/migration_v12_room_ai_security.sql)：修复旧 Key 迁移 SQL 在 PostgreSQL 标准字符串下使用 `'\u200B-\u200D\uFEFF'` 导致正则异常或误删字符的 Bug，改为 `translate(regexp_replace(..., '\s+', '', 'g'), chr(8203)||chr(8204)||chr(8205)||chr(65279), '')`；
+   - [config.ts](src/lib/ai/config.ts)：为缺失 `room_ai_configs` 表（`PGRST205`/`42P01`）增加 5 分钟内存冷却（根治每次登录/切页重复 21+ 次 404 请求风暴），主动保存时重置冷却；远端无配置时改为复用 `clearLocalRoomAIConfig(pairCode, true)` 避免无本地缓存也触发事件；
+   - [client.ts](src/lib/supabase/client.ts) + [useFoodMap.ts](src/hooks/useFoodMap.ts) / [useTurtleSoup.ts](src/hooks/useTurtleSoup.ts) / [useSyncMatch.ts](src/hooks/useSyncMatch.ts) / [useFoldStory.ts](src/hooks/useFoldStory.ts)：新增 `isMissingSchemaError` 识别 PostgREST `PGRST205`/`PGRST202` 与 `Could not find the table/function`，未建表时展示明确中文 SQL 执行提示而非英文 schema cache 报错；
+   - [syncMatch/storage.ts](src/lib/syncMatch/storage.ts) & [foldStory/storage.ts](src/lib/foldStory/storage.ts)：为大厅待办角标 RPC（`get_sync_pending_count` / `get_fold_story_pending_info`）增加 5 分钟缺失冷却，避免每次进大厅重复 404；
+   - [GlobalSettingsModal.tsx](src/components/common/GlobalSettingsModal.tsx)：将「清除 / 取消 / 保存」移出滚动区域改为固定底部栏（`form="global-settings-form"`），解决矮桌面视口（1280×800）按钮被裁切问题。
+
+## 4. 待办 SQL（线上数据库实测尚未执行，需用户在 Supabase SQL Editor 依次运行）
+- **线上实测缺失（均返回 `PGRST205` / `PGRST202`）**：
+  1. `supabase/migration_v11_food_map.sql`（缺失 `food_overseas_regions`、`food_dishes`、`food_dish_regions`、`food_shops`）
+  2. `supabase/migration_v12_turtle_soup.sql`（缺失 `turtle_soup_sessions`、`turtle_soup_custom_puzzles` 等）
+  3. `supabase/migration_v13_sync_match.sql`（缺失 `sync_match_sessions`、`sync_match_custom_prompts` 及 RPC `get_sync_pending_count` 等）
+  4. `supabase/migration_v14_fold_story.sql`（缺失 `fold_story_sessions` 及 RPC `get_fold_story_pending_info` 等）
+  5. `supabase/migration_v12_room_ai_security.sql`（缺失 `room_ai_configs`，已修复迁移正则 Bug）
+- **前置脚本（按需确认）**：`migration_v5_perf_indexes.sql`、`migration_v6_atomic_perf.sql`、`migration_v7_replica_identity.sql`、`migration_v8_accounts_and_match_codes.sql`、`migration_v10_fix_session_rejoin_and_remove_legacy.sql`。
+- **执行 SQL 后的下一步**：重新对 `visitor1` / `visitor2` 执行 `/food`、`/turtle-soup`、`/sync-match`、`/fold-story` 与房间共享 AI Key 的线上双端联机回归测试（以及 Cloudflare 重新部署后的 `room_ai_configs` 冷却与设置弹窗实测）。

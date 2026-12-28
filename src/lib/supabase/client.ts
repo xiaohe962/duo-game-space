@@ -58,6 +58,23 @@ export function isValidUuid(str: string | null | undefined): boolean {
 }
 
 /**
+ * 判断错误是否为数据库表/视图或 RPC 函数尚未创建（兼容 PostgreSQL 与 PostgREST schema cache 错误码）
+ */
+export function isMissingSchemaError(err: any): boolean {
+  const code = String(err?.code || '');
+  const message = String(err?.message || '');
+  return (
+    code === '42P01' ||
+    code === '42883' ||
+    code === 'PGRST205' ||
+    code === 'PGRST202' ||
+    /relation .* does not exist|function .* does not exist|could not find the table|could not find the function/i.test(
+      message
+    )
+  );
+}
+
+/**
  * 生成客户端标准 UUID v4（优先使用 crypto.randomUUID，兼容低版本 WebView / 非 HTTPS 局域网）
  */
 export function createUuid(): string {

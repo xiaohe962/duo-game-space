@@ -69,7 +69,11 @@ BEGIN
 
         parsed := rec.status_text::jsonb;
         v_provider := lower(trim(COALESCE(parsed->>'provider', '')));
-        v_api_key := regexp_replace(COALESCE(parsed->>'apiKey', ''), '[\s\u200B-\u200D\uFEFF]+', '', 'g');
+        v_api_key := translate(
+          regexp_replace(COALESCE(parsed->>'apiKey', ''), '\s+', '', 'g'),
+          chr(8203) || chr(8204) || chr(8205) || chr(65279),
+          ''
+        );
 
         IF v_provider = '' AND v_api_key LIKE 'sk-%' THEN
           v_provider := 'openai';

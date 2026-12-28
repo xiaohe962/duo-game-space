@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase/client';
+import { isMissingSchemaError, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
 import {
   appendSyncRound,
   createSyncSession,
@@ -161,8 +161,8 @@ export function useSyncMatch({
         }
       } catch (err: any) {
         const raw = err?.message || '加载默契同频数据失败';
-        if (/relation .* does not exist|function .* does not exist/i.test(raw)) {
-          setError('尚未初始化默契同频数据表或 RPC，请在 Supabase SQL Editor 执行 migration_v13_sync_match.sql。');
+        if (isMissingSchemaError(err)) {
+          setError('尚未初始化默契同频数据表或 RPC，请在 Supabase SQL Editor 执行 supabase/migration_v13_sync_match.sql。');
         } else {
           setError(raw);
         }
