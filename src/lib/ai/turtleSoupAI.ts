@@ -104,6 +104,8 @@ export async function generateTurtleSoupPuzzle(params: {
   const safetyNote =
     params.soupType === 'black'
       ? '题材偏悬疑暗黑但请控制在文学推理尺度内，避免血腥细节描写，确保推理严谨自洽。'
+      : params.soupType === 'clear' || params.soupType === 'couple'
+      ? '风格必须轻松、温馨、搞笑或充满日常脑洞，严禁出现凶杀、死亡、尸体、犯罪、暴力或恐怖元素。确保逻辑完全自洽、恍然大悟。'
       : '请确保逻辑完全自洽、无漏洞，汤面短小精悍吊胃口，汤底恍然大悟。';
 
   const systemPrompt = `你是资深海龟汤（情境猜谜）出题作家。
@@ -292,7 +294,7 @@ export async function judgeTurtleSoupGuessBottom(params: {
   const questionCount = params.history.filter((m) => m.msg_type === 'question').length;
   const systemPrompt = `你是严谨但友好的海龟汤裁判。
 请判定玩家提交的「汤底猜测」是否完整还原了全部核心真相点（意思一致即可，不必逐字相同）。
-- 若未完全还原：passed 为 false，更新已命中的 matched_point_ids，missing_nudge 给一句不超过 35 字且绝对不剧透的模糊引导，recap 为 null。
+- 若未完全还原：passed 为 false，更新已命中的 matched_point_ids，missing_nudge 给一句不超过 35 字且绝对不剧透的模糊引导（严禁提及汤底或未命中真相点中的任何具体名词、道具或原因，例如不要说出钥匙/雨伞/矮小/凶器等答案词，只能指向抽象的排查维度如“再想想天气或随身条件带来了什么差异”），recap 为 null。
 - 若已完整还原：passed 为 true，matched_point_ids 填入所有核心点 id，missing_nudge 为 ""，recap 给一段 40~90 字的简短复盘（点出历史提问中最关键的一问与总提问数 ${questionCount} 次）。
 严格只返回 JSON。`;
 

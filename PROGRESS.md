@@ -73,5 +73,18 @@
   5. `supabase/migration_v12_room_ai_security.sql`：实测 `room_ai_configs` 写入、双端实时同步、清除及刷新后无僵尸 Key 全部通过。
 - **待后续按需优化的小项（非阻断）**：
   - `/food` 单次 `POST`/`PATCH` 会触发多次 `postgres_changes` 引起的重复全量 `GET` 刷新（可后续对 `loadDataset` 做轻防抖）；
-  - 真实 AI API Key 的模型拉取/连接测试/海龟汤 AI 裁判/默契同频 AI 出题尚未用真实 Key 实测；
   - `src/app/draw/page.tsx` 的 `inputGuess` 在重开/下一轮可考虑顺手清空。
+
+## 5. 真实 Google 测试 Key（`AQ.` 新格式）全量 AI 功能实测与优化（2026-12-28）
+- **实测发现（浏览器直连 Edge 27 模型基准 + 全部 13 项 AI 功能实测）**：
+  - `AQ.` 新格式密钥在浏览器 `v1beta ?key=` 直连可用；`gemini-2.5-flash` / `2.5-flash-lite` / `2.5-pro` / `4-argon` 对新用户已 `404` 下线；
+  - `gemini-3.8/3.7/3.5-flash` 普遍 `503` 或 15s 超时，而 `flash-lite` 系列极速稳定（`gemini-flash-lite-latest` 2.2s、`gemini-3.1-flash-lite` 1.4s、`gemini-3.5-flash-lite` 2.3s、`gemini-3-flash-preview` 1.1s）；
+  - 原 `scoreGeminiModel` 把重型 `flash` 排在 `flash-lite` 前导致自动匹配容易耗尽总预算；
+  - `gemini-3.5-flash-lite` 与 `gemini-flash-lite-latest` 拒绝 `thinkingBudget: 0`（返回通用 `400 invalid argument`），必须用 `thinkingLevel: 'minimal'`；`gemini-3.1-flash-lite` 用 `thinkingBudget: 0` 更快（1.5s vs 5.0s）；
+  - `EXCLUDED_GEMINI_MODEL_RE` 漏排了 `transcribe`（400）与 `omni`（429）；`gemini-3-flash-preview` 在 `finish=MAX_TOKENS` 时返回截断文本 `"Here is the JSON"` 绕过空文本检查；
+  - Prompt 实战问题：`guess.stageHint` 易脑补具体类别；`turtle.judgeGuess` 的 `missing_nudge` 易剧透未命中道具；`turtle.genClear`（清汤）易跑偏到凶杀题材；`guess.words` 易照搬示例词。
+- **已落地优化**：
+  - [geminiAdapter.ts](src/lib/ai/geminiAdapter.ts)：排除 `transcribe|omni`；升级 `thinkingMode`（`budget_zero` / `level_minimal` / `none`）与 `duo_gemini_model_cache_v3`，按模型选默认模式并支持 `400 invalid argument` 自动逐级降级；`scoreGeminiModel` 提升 `flash-lite`/`flash-8b` 优先级；JSON 模式下检测 `finishReason=MAX_TOKENS` 截断非 JSON 并触发自动降级；
+  - [guessAI.ts](src/lib/ai/guessAI.ts) & [turtleSoupAI.ts](src/lib/ai/turtleSoupAI.ts)：加固 `generateStageHint`（禁脑补类别）、`generateWordCandidates`（禁照搬示例词）、`generateTurtleSoupPuzzle`（清汤/恋爱禁凶杀死亡恐怖）、`judgeTurtleSoupGuessBottom`（`missing_nudge` 禁剧透未命中名词/道具）；
+  - [GlobalSettingsModal.tsx](src/components/common/GlobalSettingsModal.tsx)：密钥占位符更新为 `AIza... 或 AQ....`，推荐模型提示更新为 `gemini-3.1-flash-lite` / `gemini-3.5-flash-lite`。
+- **优化后验证**：`tsc --noEmit` 退出码 `0`；`npm run build` 12/12 静态页面导出成功；AI 单测 **10/10 通过**；真实 `AQ.` 密钥在 `GlobalSettingsModal` 实测获取 22 个纯文本模型、首选 `gemini-flash-lite-latest`、**「测试连接」`1288ms` 一次通过**；`GuessWhat` 真实 UI 灵感题库、`stageHint`（无脑补）、`judgeGuessNoSpoiler`（无剧透）均已实测通过；未向云端写入任何测试密钥。

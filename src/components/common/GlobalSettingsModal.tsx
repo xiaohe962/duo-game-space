@@ -685,7 +685,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
               </div>
               <input
                 type="password"
-                placeholder={provider === 'openai' ? 'sk-...' : 'AIza...'}
+                placeholder={provider === 'openai' ? 'sk-...' : 'AIza... 或 AQ....'}
                 value={apiKey}
                 onChange={(e) => {
                   dirtyRef.current = true;
@@ -791,7 +791,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                   <p className="mt-1 text-[11px] text-rose-600 break-words">{modelsError}</p>
                 )}
                 <p className="mt-1.5 text-[10px] text-[#64708F] leading-relaxed">
-                  提示：实时互动推荐优先使用非思考快速模型（如 <code className="font-mono">deepseek-chat</code>、<code className="font-mono">gemini-2.5-flash</code>）。
+                  提示：实时互动推荐优先使用非思考快速模型（如 <code className="font-mono">deepseek-chat</code>、<code className="font-mono">gemini-3.1-flash-lite</code> 或 <code className="font-mono">gemini-3.5-flash-lite</code>，Gemini 也可留空自动匹配）。
                 </p>
               </div>
             </div>

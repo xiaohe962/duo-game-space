@@ -170,7 +170,8 @@ export async function generateStageHint(params: {
 }): Promise<AIStageHint> {
   const qaHistory = formatPublicQA(params.questions);
   const systemPrompt = `你是一款双人猜词游戏的启发式助手。
-猜词方正在寻找突破方向。请从宏观属性（如用途、出现场景、材质、年代等）给出一句启发。不得泄露具体词语。`;
+你不知道秘密词语是什么，只能根据已公开的问答历史给出宏观提问方向（如用途、出现场景、材质、年代、大小、交互方式等）。
+严禁猜测、编造或断言秘密词语属于某个未证实的具体类别（例如不要说“它是家具的一种”），也不要泄露具体词语。`;
 
   const userPrompt = `主题: ${params.theme}
 历史记录:
@@ -329,7 +330,8 @@ export async function generateWordCandidates(params: {
 
 要求：
 1. 词条贴合分类，具有趣味性与辨识度；
-2. 每个词条附带 10~25 字生动的提示/注释 (note)。
+2. 每个词条附带 10~25 字生动的提示/注释 (note)；
+3. 不要照搬下方 JSON 示例中的词条。
 
 请返回严格 JSON：
 {

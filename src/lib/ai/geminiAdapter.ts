@@ -27,12 +27,14 @@ import {
 } from './types';
 
 const EXCLUDED_GEMINI_MODEL_RE =
-  /(embedding|embed|aqa|imagen|veo|lyria|tts|audio|whisper|speech|realtime|live|native-audio|robotics|computer-use|deep-research|learnlm|nano-banana|-image|image-gen|image-preview|tuning)/i;
+  /(embedding|embed|aqa|imagen|veo|lyria|tts|audio|whisper|speech|transcribe|omni|realtime|live|native-audio|robotics|computer-use|deep-research|learnlm|nano-banana|-image|image-gen|image-preview|tuning)/i;
+
+type GeminiThinkingMode = 'budget_zero' | 'level_minimal' | 'none';
 
 interface GeminiModelCaps {
   useJsonMime: boolean;
   useGenerationConfig: boolean;
-  useThinkingZero: boolean;
+  thinkingMode: GeminiThinkingMode;
   useSystemInstruction: boolean;
   expiresAt?: number;
 }
@@ -48,7 +50,7 @@ interface DiscoveredGeminiCacheEntry {
   expiresAt: number;
 }
 
-const GEMINI_CACHE_STORAGE_KEY = 'duo_gemini_model_cache_v2';
+const GEMINI_CACHE_STORAGE_KEY = 'duo_gemini_model_cache_v3';
 const LLM_FALLBACK_ATTEMPT_TIMEOUT_MS = 10000;
 const LLM_GEMINI_OVERALL_TIMEOUT_MS = 28000;
 const GEMINI_DISCOVERY_TTL_MS = 10 * 60 * 1000;
@@ -149,10 +151,14 @@ function hydrateGeminiCaches(): void {
     if (parsed?.caps && typeof parsed.caps === 'object') {
       for (const [k, v] of Object.entries(parsed.caps)) {
         const c = v as Partial<GeminiModelCaps>;
+        const validThinking =
+          c?.thinkingMode === 'budget_zero' ||
+          c?.thinkingMode === 'level_minimal' ||
+          c?.thinkingMode === 'none';
         if (
           typeof c?.useJsonMime === 'boolean' &&
           typeof c?.useGenerationConfig === 'boolean' &&
-          typeof c?.useThinkingZero === 'boolean' &&
+          validThinking &&
           typeof c?.useSystemInstruction === 'boolean' &&
           typeof c?.expiresAt === 'number' &&
           c.expiresAt > now
@@ -160,7 +166,7 @@ function hydrateGeminiCaches(): void {
           geminiModelCapsCache.set(k, {
             useJsonMime: c.useJsonMime,
             useGenerationConfig: c.useGenerationConfig,
-            useThinkingZero: c.useThinkingZero,
+            thinkingMode: c.thinkingMode!,
             useSystemInstruction: c.useSystemInstruction,
             expiresAt: c.expiresAt,
           });
@@ -215,15 +221,28 @@ export function clearGeminiModelCaches(): void {
   if (typeof window !== 'undefined') {
     try {
       localStorage.removeItem(GEMINI_CACHE_STORAGE_KEY);
+      localStorage.removeItem('duo_gemini_model_cache_v2');
       localStorage.removeItem('duo_gemini_model_cache_v1');
     } catch {}
   }
 }
 
-function supportsZeroThinkingBudget(modelId: string): boolean {
+function getDefaultThinkingMode(modelId: string): GeminiThinkingMode {
   const lower = modelId.toLowerCase();
-  if (lower.includes('thinking') || lower.includes('pro')) return false;
-  return /^gemini-(?:2\.5-flash|flash-latest|flash-lite-latest)/.test(lower);
+  if (lower.includes('thinking') || lower.includes('pro')) return 'none';
+  // 实测：2.5-flash 与 3.1-flash-lite 用 thinkingBudget:0 更快（1.5s vs 5.0s）
+  if (/^gemini-(?:2\.5-flash|3\.1-flash-lite)(?:$|[-_])/.test(lower)) {
+    return 'budget_zero';
+  }
+  // 实测：3.5-flash-lite / flash-lite-latest / 3-flash-preview 需用 thinkingLevel:'minimal'（budget:0 会报 400 invalid argument）
+  if (
+    lower === 'gemini-flash-lite-latest' ||
+    lower === 'gemini-flash-latest' ||
+    /^gemini-3(?:\.\d+)?-flash(?:-lite)?(?:$|[-_])/.test(lower)
+  ) {
+    return 'level_minimal';
+  }
+  return 'none';
 }
 
 function getGeminiCacheKey(origin: string, apiVersion: string, apiKey: string): string {
@@ -237,18 +256,23 @@ function getGeminiCacheKey(origin: string, apiVersion: string, apiKey: string): 
 function scoreGeminiModel(id: string): number {
   const lower = id.toLowerCase();
   let score = lower.startsWith('gemini-') ? 1000 : 0;
-  if (lower.includes('flash') && !lower.includes('flash-lite') && !lower.includes('flash-8b')) score += 300;
-  else if (lower.includes('flash-lite') || lower.includes('flash-8b')) score += 270;
+  // 实时双人互动优先选择极速低配额压力的 flash-lite / flash-8b 系列
+  if (lower.includes('flash-lite') || lower.includes('flash-8b')) score += 340;
+  else if (lower.includes('flash')) score += 290;
   else if (lower.includes('pro')) score += 180;
+  else if (/(helium|argon|carbon|hydrogen|neon)/.test(lower)) score += 120;
   else score += 100;
+
   const ver = lower.match(/^gemini-(\d+(?:\.\d+)?)/);
   if (ver) score += parseFloat(ver[1]) * 10;
-  else if (lower === 'gemini-flash-latest') score += 35;
-  else if (lower === 'gemini-flash-lite-latest') score += 25;
+  else if (lower === 'gemini-flash-lite-latest') score += 45;
+  else if (lower === 'gemini-flash-latest') score += 20;
+
   if (lower.includes('exp')) score += 10;
-  else if (lower.includes('preview')) score += 30;
+  else if (lower.includes('preview')) score += 25;
   else if (lower.includes('alpha') || lower.includes('beta')) score += 15;
   else score += 70;
+
   if (lower.includes('thinking')) score -= 50;
   if (/-\d{2}-\d{2}$/.test(lower) || /-\d{4}$/.test(lower)) score -= 5;
   return score;
@@ -558,12 +582,14 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
     if (opts.useGenerationConfig) {
       const genConfig: Record<string, any> = { temperature };
       if (wantJson && opts.useJsonMime) genConfig.responseMimeType = 'application/json';
-      if (opts.useThinkingZero) {
+      if (opts.thinkingMode === 'budget_zero') {
         genConfig.thinkingConfig = { thinkingBudget: 0 };
+      } else if (opts.thinkingMode === 'level_minimal') {
+        genConfig.thinkingConfig = { thinkingLevel: 'minimal' };
       }
       if (maxTokens) {
-        // 兼容可能开启思考的模型，避免思考 token 占用导致输出截断
-        genConfig.maxOutputTokens = opts.useThinkingZero ? maxTokens : Math.max(maxTokens * 4, 2048);
+        // 未关闭思考时放大输出上限，防止思考 token 占用导致 JSON 截断
+        genConfig.maxOutputTokens = opts.thinkingMode === 'none' ? Math.max(maxTokens * 4, 2048) : maxTokens;
       }
       body.generationConfig = genConfig;
     }
@@ -601,17 +627,30 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
     }
 
     const text = extractGeminiText(data);
+    const finishReason = data?.candidates?.[0]?.finishReason;
     if (!text) {
       const blockReason = data?.promptFeedback?.blockReason;
-      const finishReason = data?.candidates?.[0]?.finishReason;
       const detail = [blockReason && `block=${blockReason}`, finishReason && `finish=${finishReason}`]
         .filter(Boolean)
         .join(', ');
       return { ok: false, err: makeEmptyResponseGeminiError(modelId, detail) };
     }
 
-    return { ok: true, text: wantJson ? cleanJsonOutput(text) : text };
+    const finalOutput = wantJson ? cleanJsonOutput(text) : text;
+    if (wantJson && finishReason === 'MAX_TOKENS') {
+      try {
+        JSON.parse(finalOutput);
+      } catch {
+        return { ok: false, err: makeEmptyResponseGeminiError(modelId, 'finish=MAX_TOKENS_TRUNCATED') };
+      }
+    }
+
+    return { ok: true, text: finalOutput };
   };
+
+  const isInvalidArgForThinking = (err: ParsedGeminiError): boolean =>
+    err.isThinkingConfigUnsupported ||
+    (err.status === 400 && /invalid argument/i.test(err.rawMessage));
 
   const invokeWithConfigFallback = async (
     modelId: string,
@@ -632,7 +671,7 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
       : {
           useJsonMime: wantJson,
           useGenerationConfig: true,
-          useThinkingZero: supportsZeroThinkingBudget(modelId),
+          thinkingMode: getDefaultThinkingMode(modelId),
           useSystemInstruction: true,
         };
     let changed = false;
@@ -646,9 +685,15 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
       changed = true;
       res = await invokeGenerate(modelId, opts, computeRemainingTimeout());
     }
-    if (!res.ok && opts.useThinkingZero && res.err.isThinkingConfigUnsupported) {
+    if (!res.ok && opts.thinkingMode === 'budget_zero' && isInvalidArgForThinking(res.err)) {
       if (overallDeadline - Date.now() < MIN_REMAINING_MS_FOR_RETRY) return res;
-      opts = { ...opts, useThinkingZero: false };
+      opts = { ...opts, thinkingMode: 'level_minimal' };
+      changed = true;
+      res = await invokeGenerate(modelId, opts, computeRemainingTimeout());
+    }
+    if (!res.ok && opts.thinkingMode === 'level_minimal' && isInvalidArgForThinking(res.err)) {
+      if (overallDeadline - Date.now() < MIN_REMAINING_MS_FOR_RETRY) return res;
+      opts = { ...opts, thinkingMode: 'none' };
       changed = true;
       res = await invokeGenerate(modelId, opts, computeRemainingTimeout());
     }
@@ -664,7 +709,7 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
         ...opts,
         useJsonMime: false,
         useGenerationConfig: false,
-        useThinkingZero: false,
+        thinkingMode: 'none',
       };
       changed = true;
       res = await invokeGenerate(modelId, opts, computeRemainingTimeout());
