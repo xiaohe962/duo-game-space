@@ -120,3 +120,13 @@
    - **推送阻断**：本轮 `git push origin main` 两次分别报 `Recv failure: Connection was reset` 与 `Failed to connect to github.com:443 after 21076 ms`，本地新提交待网络恢复后推送以触发 Cloudflare Workers 部署；
    - **上线后待复测**：`196ef7b` + `BottomDrawer` 修复上线后需复测生产环境 `FoodMapCanvas` `世界视角` 动画 `paths` 变更次数（预期从 `26~30` 降至 `≤2`）、生产环境 `/favicon.ico` & `/icon.svg` `200`（零控制台 404）以及 `Navbar` `aria-label="设置"` 弹窗；
    - **未覆盖双端链路**：`/food/` `v2` 打开详情弹窗时店铺三态实时更新及 `patchGets`/`delGets` 复核、`/guess/` 轮询确认 `masterSawQ1: true` 后再撤回 `DELETE`、`/turtle-soup/` 侦探端提问与判「是」同步、`/sync-match/` 本轮未重跑写入型锁定揭晓、未调用真实大模型 API。
+
+## 8. 2026-12-28 `34d6036` 部署后线上全量专项复测结论（全绿）
+- **推送与部署**：`475b2e7..34d6036` 已成功推送至 `origin main` 并部署上线 `https://duo-game-space.a8425w.workers.dev/`。
+- **专项复测结果（`visitor1` / `visitor2` 双账号，零 `HTTP_ERRORS`、零 `CONSOLE_ERRORS`、零 `PAGE_ERRORS`）**：
+  - 静态资源与无障碍：`/favicon.ico` `200`、`/icon.svg` `200`、`meta[name="description"]` 涵盖全部 7 大模块、`header button[aria-label="设置"]` 可见且正常打开设置弹窗；
+  - `FoodMapCanvas` 动画：`世界视角` 280ms 过渡期间 `gTransformMut: 33`、`pathStrokeMut: 418`（约 `209 paths × 2` 次 React 提交：跨视角阈值 1 次 + 动画结束 1 次，由每帧全量重绘降至 2 次）；
+  - `BottomDrawer` 安全：失效 `pointerId: 999` 触发 `pointerdown` + `pointercancel` 零 `pageerror`，且抽屉档位未误切换；
+  - `/food/` 实时与去重：`food_patch_gets: 0`、`food_del_gets: 0`；独立复测 `visitor2` 打开详情弹窗期间 `visitor1` 切换店铺状态（`已吃过 → 想吃`）在 **`1522ms`** 内实时同步更新，测试菜品已清理归零（`共 0 道`）；
+  - `/guess/` 撤回同步：确认房主已见 Q1 后猜词端点击「撤回」，草稿成功回填且房主端 Q1 同步删除；
+  - `/turtle-soup/` 判定闭环：`visitor2` 提问 → `visitor1` 判「是」→ `visitor2` 实时显示「是」徽章 → 结算干净。
