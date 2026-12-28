@@ -5,7 +5,7 @@ import { Navbar } from '@/components/Navbar';
 
 export const metadata: Metadata = {
   title: 'DUOSPACE · 双人极简互动空间',
-  description: '专为双人打造的账号联机互动平台，支持跨设备账号密码登录与两分钟临时匹配码连接，包含 GuessWhat、你画我猜与动态空间。',
+  description: '专为双人打造的账号联机互动平台，支持跨设备账号密码登录与两分钟临时匹配码连接，包含 GuessWhat、你画我猜、动态空间、美食地图、海龟汤、默契同频与盲写折纸故事。',
 };
 
 export const viewport: Viewport = {

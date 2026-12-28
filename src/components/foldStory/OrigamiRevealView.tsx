@@ -143,7 +143,7 @@ export function OrigamiRevealView({
                 opacity: isOpen ? 1 : 0.25,
                 maxHeight: isOpen ? '320px' : '16px',
                 overflow: 'hidden',
-                willChange: isOpen ? 'auto' : 'transform, opacity',
+                willChange: revealedCount < lines.length ? 'transform, opacity' : 'auto',
               }}
               data-testid={`fold-line-${line.line_index}`}
               data-open={isOpen ? 'true' : 'false'}

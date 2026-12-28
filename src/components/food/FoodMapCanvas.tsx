@@ -137,6 +137,8 @@ export function FoodMapCanvas({
   const panZoomGRef = useRef<SVGGElement | null>(null);
   const zoomBehaviorRef = useRef<ZoomBehavior<SVGSVGElement, unknown> | null>(null);
   const zoomCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const animRafRef = useRef<number | null>(null);
+  const skipZoomCommitRef = useRef(false);
   const chinaFitKRef = useRef<number>(2.6);
   const chinaFitTransformRef = useRef<ZoomTransform>(zoomIdentity);
   const viewModeRef = useRef<'china' | 'world'>('china');
@@ -321,8 +323,16 @@ export function FoodMapCanvas({
     return map;
   }, [overseasRegions, renderedPaths, projection]);
 
+  const cancelAnimation = useCallback(() => {
+    if (animRafRef.current !== null) {
+      cancelAnimationFrame(animRafRef.current);
+      animRafRef.current = null;
+    }
+    skipZoomCommitRef.current = false;
+  }, []);
+
   // 初始化 d3-zoom，并在首次加载完成后平滑聚焦中国
-  // 缩放/拖拽期间直接操作 <g> transform，零 React 重绘；仅在跨阈值切换视角或手势结束时提交状态
+  // 缩放/拖拽及视角切换动画期间直接操作 <g> transform，零多余 React 重绘；仅在跨阈值或手势/动画结束时提交状态
   useEffect(() => {
     const svgEl = svgRef.current;
     if (!svgEl || !geo) return;
@@ -333,6 +343,11 @@ export function FoodMapCanvas({
         [-BASE_W * 0.8, -BASE_H * 0.8],
         [BASE_W * 1.8, BASE_H * 1.8],
       ])
+      .on('start', (event) => {
+        if (event.sourceEvent) {
+          cancelAnimation();
+        }
+      })
       .on('zoom', (event) => {
         const nextT: ZoomTransform = event.transform;
         if (panZoomGRef.current) {
@@ -348,6 +363,7 @@ export function FoodMapCanvas({
           viewModeRef.current = nextMode;
           setTransform(nextT);
         }
+        if (skipZoomCommitRef.current) return;
         if (zoomCommitTimerRef.current) clearTimeout(zoomCommitTimerRef.current);
         zoomCommitTimerRef.current = setTimeout(() => {
           zoomCommitTimerRef.current = null;
@@ -355,6 +371,7 @@ export function FoodMapCanvas({
         }, 110);
       })
       .on('end', (event) => {
+        if (skipZoomCommitRef.current) return;
         if (zoomCommitTimerRef.current) {
           clearTimeout(zoomCommitTimerRef.current);
           zoomCommitTimerRef.current = null;
@@ -372,32 +389,49 @@ export function FoodMapCanvas({
     }
 
     return () => {
+      cancelAnimation();
       if (zoomCommitTimerRef.current) {
         clearTimeout(zoomCommitTimerRef.current);
         zoomCommitTimerRef.current = null;
       }
       sel.on('.zoom', null);
     };
-  }, [geo, sizeReady]);
+  }, [geo, sizeReady, cancelAnimation]);
 
-  const animateTransformTo = useCallback((target: ZoomTransform, durationMs = 280) => {
-    const svgEl = svgRef.current;
-    const zoomBeh = zoomBehaviorRef.current;
-    if (!svgEl || !zoomBeh) return;
-    const sel = select(svgEl);
-    const start = getZoomTransform(svgEl);
-    const t0 = performance.now();
-    const tick = (now: number) => {
-      const p = Math.min(1, (now - t0) / durationMs);
-      const ease = 1 - Math.pow(1 - p, 3);
-      const next = zoomIdentity
-        .translate(start.x + (target.x - start.x) * ease, start.y + (target.y - start.y) * ease)
-        .scale(start.k + (target.k - start.k) * ease);
-      sel.call(zoomBeh.transform, next);
-      if (p < 1) requestAnimationFrame(tick);
-    };
-    requestAnimationFrame(tick);
-  }, []);
+  const animateTransformTo = useCallback(
+    (target: ZoomTransform, durationMs = 280) => {
+      const svgEl = svgRef.current;
+      const zoomBeh = zoomBehaviorRef.current;
+      if (!svgEl || !zoomBeh) return;
+      cancelAnimation();
+      if (zoomCommitTimerRef.current) {
+        clearTimeout(zoomCommitTimerRef.current);
+        zoomCommitTimerRef.current = null;
+      }
+      const sel = select(svgEl);
+      const start = getZoomTransform(svgEl);
+      const t0 = performance.now();
+      const tick = (now: number) => {
+        const p = Math.min(1, (now - t0) / durationMs);
+        const ease = 1 - Math.pow(1 - p, 3);
+        const next = zoomIdentity
+          .translate(start.x + (target.x - start.x) * ease, start.y + (target.y - start.y) * ease)
+          .scale(start.k + (target.k - start.k) * ease);
+        if (p < 1) {
+          skipZoomCommitRef.current = true;
+          sel.call(zoomBeh.transform, next);
+          skipZoomCommitRef.current = false;
+          animRafRef.current = requestAnimationFrame(tick);
+        } else {
+          animRafRef.current = null;
+          skipZoomCommitRef.current = false;
+          sel.call(zoomBeh.transform, target);
+        }
+      };
+      animRafRef.current = requestAnimationFrame(tick);
+    },
+    [cancelAnimation]
+  );
 
   const handleResetToChina = useCallback(() => {
     animateTransformTo(chinaFitTransform);

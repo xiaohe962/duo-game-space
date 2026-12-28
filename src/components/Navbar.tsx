@@ -146,6 +146,7 @@ export function Navbar() {
               type="button"
               onClick={() => setShowGlobalSettings(true)}
               title="设置"
+            aria-label="设置"
               className="flex items-center gap-1 px-2 py-1 rounded-md bg-[#3D465C] hover:bg-[#545E79] text-slate-100 text-[11px] font-mono border border-[#545E79] transition-colors max-w-[128px] sm:max-w-[172px]"
             >
               <AtSign className="w-3 h-3 text-[#BDC6E3] shrink-0" />

@@ -167,6 +167,28 @@ export function BottomDrawer({
     [snap, snapHeights.collapsed, snapHeights.half, snapHeights.full, onSnapChange]
   );
 
+  const handlePointerCancel = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const st = dragStateRef.current;
+      if (!st || st.pointerId !== e.pointerId) return;
+      dragStateRef.current = null;
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      pendingHeightRef.current = null;
+      setIsDragging(false);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {}
+      if (drawerRef.current) {
+        drawerRef.current.style.height = `${snapHeights[snap]}px`;
+        drawerRef.current.dataset.drawerHeight = String(Math.round(snapHeights[snap]));
+      }
+    },
+    [snap, snapHeights.collapsed, snapHeights.half, snapHeights.full]
+  );
+
   return (
     <section
       ref={drawerRef}
@@ -187,7 +209,7 @@ export function BottomDrawer({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishDrag}
-        onPointerCancel={finishDrag}
+        onPointerCancel={handlePointerCancel}
         data-testid="food-drawer-handle"
       >
         <div className="pt-2 pb-1 flex items-center justify-center">
