@@ -393,7 +393,7 @@ export function SyncRoundCard({
               <button
                 type="button"
                 disabled={busy}
-                onClick={onNextReady}
+                onClick={hasMoreUnanswered ? onForceNext : onNextReady}
                 data-testid="sync-next-ready-btn"
                 className={`flex-[2] py-2.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors ${
                   myNextReady

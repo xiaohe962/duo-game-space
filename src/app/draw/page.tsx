@@ -6,7 +6,8 @@ import { useRouter } from 'next/navigation';
 import { usePairAuth } from '@/context/PairAuthContext';
 import { THEMES, getRandomWords, WordItem } from '@/lib/data/wordBank';
 import { DrawSession, DrawMessage, DrawStrokePayload, DrawStrokePoint } from '@/lib/types';
-import { supabase, isSupabaseConfigured, createUuid, isValidUuid } from '@/lib/supabase/client';
+import { supabase, isSupabaseConfigured, createUuid } from '@/lib/supabase/client';
+import { olderRound, playGame, type GameAction, type DrawState } from '@/lib/wordGames';
 import { soundEffects } from '@/lib/audio/sound';
 import confetti from 'canvas-confetti';
 import CustomColorPicker from '@/components/draw/CustomColorPicker';
@@ -42,8 +43,7 @@ function encodeCompactStroke(s: DrawStrokePayload): CompactStrokeTuple | null {
 }
 
 const SYNC_RETRY_DELAYS_MS = [0, 600, 1500, 3000];
-const SNAPSHOT_INTERVAL_MS = 1200;
-const getStrokeDedupeKey = (s: DrawStrokePayload): string => `${s.strokeId || ''}:${s.from?.x ?? ''},${s.from?.y ?? ''}:${s.to?.x ?? ''},${s.to?.y ?? ''}`;
+const SNAPSHOT_INTERVAL_MS = 4500;
 
 function decodeCompactStroke(t: CompactStrokeTuple): DrawStrokePayload {
   const from = { x: t[3], y: t[4] };
@@ -163,9 +163,7 @@ export default function DrawPage() {
   const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const snapshotLastSavedAtRef = useRef<number>(0);
   const snapshotDirtyRef = useRef<boolean>(false);
-  const syncStagingRef = useRef<DrawStrokePayload[]>([]);
-  const syncStagingRequestIdRef = useRef<string | null>(null);
-  const syncStagingEpochRef = useRef<number>(0);
+
   const syncEpochRef = useRef<number>(0);
   const syncAwaitingRef = useRef<boolean>(false);
   const syncActiveRequestIdRef = useRef<string | null>(null);
@@ -204,8 +202,8 @@ export default function DrawPage() {
 
   const resetSyncState = useCallback(() => {
     syncEpochRef.current += 1;
-    syncStagingRef.current = [];
-    syncStagingRequestIdRef.current = null;
+    chunkBuffer.current.clear();
+    chunkVersion.current = -1;
     syncRequestedRoundRef.current = null;
     if (syncRedrawTimerRef.current) {
       clearTimeout(syncRedrawTimerRef.current);
@@ -221,6 +219,8 @@ export default function DrawPage() {
     const reqEpoch = syncEpochRef.current;
     const targetRound = cur.round_number;
     const requestId = `sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    chunkBuffer.current.clear();
+    chunkVersion.current = -1;
     syncAwaitingRef.current = true;
     syncActiveRequestIdRef.current = requestId;
     syncRequestedRoundRef.current = targetRound;
@@ -234,9 +234,12 @@ export default function DrawPage() {
           clearSyncRetryTimers();
           return;
         }
-        sendBroadcast('DRAW:SYNC_REQ', { requestId, requesterId: userId, roundNumber: targetRound });
+        sendBroadcast('DRAW:SYNC_REQ', {requestId, requesterId:userId, sessionId:cur.id});
       }, delay)
     );
+    syncRetryTimersRef.current.push(setTimeout(() => {
+      if (syncActiveRequestIdRef.current === requestId) clearSyncRetryTimers();
+    },10000));
   }, [pairCode, userId, sendBroadcast, clearSyncRetryTimers]);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -341,105 +344,106 @@ export default function DrawPage() {
   }, [session?.status, updateCanvasDimensions, calibrateCanvasResolution]);
 
   // 初始化或拉取现有对局
+  const triggerVictoryConfetti = useCallback(() => {
+    soundEffects.playVictory();
+    try {
+      const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+      confetti({
+        particleCount: isMobile ? 28 : 55,
+        spread: 60,
+        origin: { y: 0.5 },
+        ticks: isMobile ? 65 : 120,
+        disableForReducedMotion: true,
+      });
+    } catch (_) {}
+  }, []);
+  const [syncError, setSyncError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const inFlight = useRef(false);
+  const offset = useRef(0);
+  const roomCode = useRef(pairCode);
+  roomCode.current = pairCode;
+  const loadSeq = useRef(0);
+  const activePointer = useRef<number | null>(null);
+  const boardSeq = useRef(0);
+  const chunkBuffer = useRef(new Map<number, CompactStrokeTuple[]>());
+  const chunkVersion = useRef(-1);
+  const retryPending = useRef(false);
+
+  const appendMessages = useCallback((incoming: DrawMessage[]) => {
+    setMessages(prev => {
+      const seen = new Set(prev.map(m => m.id));
+      const extra = incoming.filter(m => !seen.has(m.id));
+      return extra.length ? [...prev, ...extra].sort((a,b) => a.created_at.localeCompare(b.created_at)) : prev;
+    });
+  }, []);
+
+  const applyState = useCallback((state: DrawState) => {
+    const next = state.session;
+    const previous = sessionRef.current;
+    if (roomCode.current !== next.pair_code || olderRound(next, previous)) return;
+    const switched = previous?.id !== next.id;
+    const start = switched || previous?.status === 'word_selection' && next.status === 'drawing';
+    if (start || next.status !== 'drawing') {
+      if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
+      if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
+      snapshotTimerRef.current = flushTimerRef.current = null;
+      snapshotDirtyRef.current = false;
+      snapshotLastSavedAtRef.current = 0;
+      strokeBufferRef.current = [];
+      resetSyncState();
+      activePointer.current = null;
+      isDrawingRef.current = false;
+      if (start) {
+        boardSeq.current = 0;
+        strokeHistoryRef.current = [];
+        setInputGuess('');
+        aiWordsAbortRef.current?.abort();
+        setAiWordsLoading(false);
+        setAiWordsError(null);
+        if (next.status === 'word_selection') setCandidateWords([]);
+        redrawAll();
+      }
+    }
+    if (!switched && previous?.status === 'drawing' && next.status === 'settled' && next.winner_id) {
+      (document.activeElement as HTMLElement | null)?.blur();
+      triggerVictoryConfetti();
+    }
+    if (state.now) offset.current = state.now - Date.now();
+    sessionRef.current = next;
+    isPainterRef.current = next.painter_id === userId;
+    setSession(next);
+    if (switched) setMessages(state.messages);
+    else appendMessages(state.messages);
+    if (Array.isArray(state.board) && state.seq != null &&
+      (start || state.seq > boardSeq.current) && !snapshotDirtyRef.current) {
+      boardSeq.current = state.seq;
+      strokeHistoryRef.current = state.board.map(decodeCompactStroke);
+      redrawAll();
+    }
+  }, [resetSyncState, userId, triggerVictoryConfetti, appendMessages]);
+
   const initOrFetchSession = useCallback(async () => {
     if (!pairCode) return;
-
+    const seq = ++loadSeq.current;
     if (!isSupabaseConfigured) {
-      const words = getRandomWords(4);
-      setCandidateWords(words);
-      const mockSession: DrawSession = {
-        id: 'mock-draw-' + Date.now(),
-        pair_code: pairCode,
-        round_number: 1,
-        status: 'word_selection',
-        painter_id: userId,
-        guesser_id: 'guest_user',
-        word: '',
-        category: '',
-        hint: '',
-        remaining_seconds: 120,
-        winner_id: null,
-        scores: { host: 0, guest: 0 },
-        created_at: new Date().toISOString(),
-        ended_at: null,
-      };
-      setSession(mockSession);
+      if (sessionRef.current?.pair_code === pairCode) return;
+      applyState({session:{
+        id: createUuid(), pair_code: pairCode, round_number: 1,
+        status: 'word_selection', painter_id: userId, guesser_id: isHost ? guestId : hostId,
+        word:'', category:'', hint:'', remaining_seconds:120, winner_id:null,
+        scores:{host:0,guest:0},created_at:new Date().toISOString(),ended_at:null,
+      }, messages:[], now:Date.now()});
       return;
     }
-
     try {
-      const { data: activeSession } = await supabase
-        .from('draw_sessions')
-        .select('*')
-        .eq('pair_code', pairCode)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      if (activeSession) {
-        // 自愈检测：若数据库中的旧画师身份无法匹配任何一端（旧版本残留），自动自愈将画师重置给房主
-        const isRecognizedPainter =
-          activeSession.painter_id === hostId ||
-          activeSession.painter_id === guestId ||
-          activeSession.painter_id.includes('host') ||
-          activeSession.painter_id.includes('guest');
-
-        let sessionObj = activeSession as DrawSession;
-        if (!isRecognizedPainter && activeSession.status === 'word_selection') {
-          sessionObj = {
-            ...sessionObj,
-            painter_id: hostId,
-            guesser_id: guestId,
-          };
-          supabase
-            .from('draw_sessions')
-            .update({ painter_id: hostId, guesser_id: guestId })
-            .eq('id', activeSession.id);
-        }
-
-        setSession(sessionObj);
-
-        // 若当前处于作画中且数据库存有防刷新快照，直接本地预恢复画布
-        if (
-          sessionObj.status === 'drawing' &&
-          Array.isArray(sessionObj.strokes_snapshot) &&
-          sessionObj.strokes_snapshot.length > 0 &&
-          strokeHistoryRef.current.length === 0
-        ) {
-          strokeHistoryRef.current = (sessionObj.strokes_snapshot as CompactStrokeTuple[]).map(
-            decodeCompactStroke
-          );
-          setTimeout(() => redrawAll(), 90);
-        }
-
-        const { data: msgList } = await supabase
-          .from('draw_messages')
-          .select('*')
-          .eq('session_id', activeSession.id)
-          .order('created_at', { ascending: true });
-        setMessages((msgList as DrawMessage[]) || []);
-      } else {
-        const partnerId = isHost
-          ? (roomRef.current?.guest_user_id || guestId)
-          : (roomRef.current?.host_user_id || hostId);
-        const { data: newSession } = await supabase
-          .from('draw_sessions')
-          .insert({
-            pair_code: pairCode,
-            round_number: 1,
-            status: 'word_selection',
-            painter_id: userId,
-            guesser_id: partnerId,
-          })
-          .select()
-          .single();
-
-        if (newSession) setSession(newSession as DrawSession);
-      }
-    } catch (e) {
-      console.error('初始化你画我猜失败:', e);
+      const state = await playGame('draw',pairCode,null,'load');
+      if (seq === loadSeq.current) applyState(state);
+    } catch (err) {
+      if (seq === loadSeq.current) setSyncError(err instanceof Error ? err.message : '读取对局失败');
     }
-  }, [pairCode, userId, isHost, hostId, guestId]);
+  }, [pairCode, userId, isHost, hostId, guestId, applyState]);
+
 
   useEffect(() => {
     initOrFetchSession();
@@ -468,20 +472,6 @@ export default function DrawPage() {
   }, [requestSyncWithRetry]);
 
   // 胜利彩蛋轻量粒子动画（移动端专属调优：控制粒子数与生存周期，杜绝手机端 GPU 复合图层过载与闪烁）
-  const triggerVictoryConfetti = useCallback(() => {
-    soundEffects.playVictory();
-    try {
-      const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
-      confetti({
-        particleCount: isMobile ? 28 : 55,
-        spread: 60,
-        origin: { y: 0.5 },
-        ticks: isMobile ? 65 : 120,
-        disableForReducedMotion: true,
-      });
-    } catch (_) {}
-  }, []);
-
   const refreshAIStatus = useCallback(() => {
     setAiModelName(getAIModelDisplayName(pairCode || undefined));
   }, [pairCode]);
@@ -499,10 +489,11 @@ export default function DrawPage() {
     if (candidateWords.length === 0) {
       const themeArg = selectedThemeRef.current === '全部' ? undefined : selectedThemeRef.current;
       const initial = getRandomWords(4, themeArg, usedWordNames);
+      if (!initial.length) return;
       setCandidateWords(initial);
       setUsedWordNames((prev) => [...prev, ...initial.map((w) => w.name)]);
     }
-  }, [candidateWords.length, usedWordNames]);
+  }, [candidateWords.length, selectedTheme]);
 
   const handleSelectTheme = (theme: string) => {
     if (theme === selectedTheme) return;
@@ -578,187 +569,93 @@ export default function DrawPage() {
   useEffect(() => {
     if (!pairCode) return;
 
-    const unsubStroke = onBroadcast('DRAW:STROKE', (payload: any) => {
-      if (payload) handleRemoteStroke(payload);
+    const unsubStroke = onBroadcast('DRAW:STROKE', payload => {
+      const cur = sessionRef.current;
+      if (!cur || isPainterRef.current || cur.status !== 'drawing' || payload?.sessionId !== cur.id
+        || !Number.isSafeInteger(payload.seq) || payload.seq <= boardSeq.current) return;
+      if (payload.seq !== boardSeq.current + 1 && payload.type !== 'clear') {
+        if (!syncAwaitingRef.current) requestSyncWithRetry();
+        return;
+      }
+      boardSeq.current = payload.seq;
+      handleRemoteStroke(payload);
     });
 
-    const unsubGameState = onBroadcast('DRAW:GAME_STATE', (payload: any) => {
-      if (!payload) return;
-      if (payload.session) {
-        const curSession = sessionRef.current;
-        if (payload.session.status === 'settled') {
-          if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
-          snapshotDirtyRef.current = false;
-          clearSyncRetryTimers();
-        }
-        if (
-          payload.session.status === 'word_selection' ||
-          payload.clearCanvas ||
-          (curSession && payload.session.round_number !== curSession.round_number)
-        ) {
-          if (flushTimerRef.current) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
-          if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
-          snapshotDirtyRef.current = false;
-          snapshotLastSavedAtRef.current = 0;
-          strokeHistoryRef.current = [];
-          strokeBufferRef.current = [];
-          resetSyncState();
-          setInputGuess('');
-          const canvas = canvasRef.current;
-          if (canvas) {
-            const ctx = canvas.getContext('2d');
-            const rect = canvas.getBoundingClientRect();
-            if (ctx) ctx.clearRect(0, 0, rect.width, rect.height);
-          }
-        }
-        setSession(payload.session);
-      }
-      if (payload.messages) setMessages(payload.messages);
-      if (payload.event === 'CORRECT') {
-        triggerVictoryConfetti();
-      } else if (payload.event === 'DING') {
+    const refreshIfChanged = (row?: Pick<DrawSession,'id'|'revision'>) => {
+      if (!row?.id) return;
+      if (dbSyncTimerRef.current) clearTimeout(dbSyncTimerRef.current);
+      dbSyncTimerRef.current = setTimeout(() => {
+        const current = sessionRef.current;
+        if (current?.id !== row.id || (current.revision ?? -1) < (row.revision ?? 0)) void initOrFetchSession();
+      }, 90);
+    };
+    const unsubGameState = onBroadcast('DRAW:GAME_STATE', event => {
+      refreshIfChanged(event);
+      if (event?.message?.id && event.message.session_id === sessionRef.current?.id) {
+        appendMessages([event.message]);
         soundEffects.playDing();
       }
     });
-
-    // 仅画师响应 DRAW:SYNC_REQ 分片回传
-    const unsubSyncReq = onBroadcast('DRAW:SYNC_REQ', async (payload: any) => {
-      if (!isPainterRef.current) return;
-      const cur = sessionRef.current;
-      if (!cur || cur.status !== 'drawing') return;
-      if (payload?.roundNumber && payload.roundNumber !== cur.round_number) return;
-      const reqEpoch = syncEpochRef.current;
-      const targetRound = cur.round_number;
-      const requestId = typeof payload?.requestId === 'string' ? payload.requestId : undefined;
-      const compactAll: CompactStrokeTuple[] = [];
-      strokeHistoryRef.current.forEach((s) => {
-        const t = encodeCompactStroke(s);
-        if (t) compactAll.push(t);
-      });
-      if (compactAll.length === 0) {
-        sendBroadcast('DRAW:SYNC_RES', { requestId, roundNumber: targetRound, chunkIndex: 0, totalChunks: 1, items: [] });
-        return;
+    const unsubDb = onBroadcast('DB:DRAW_CHANGED', event => {
+      const row = event?.change?.new;
+      if (event?.table === 'draw_sessions') refreshIfChanged(row);
+      if (event?.table === 'draw_messages' && row?.id && row.session_id === sessionRef.current?.id) {
+        appendMessages([row]);
       }
-      const CHUNK_SIZE = 80;
-      const totalChunks = Math.ceil(compactAll.length / CHUNK_SIZE);
+    });
+
+    let responding = 0;
+    const unsubSyncReq = onBroadcast('DRAW:SYNC_REQ', async payload => {
+      const cur = sessionRef.current;
+      if (!isPainterRef.current || !cur || cur.status !== 'drawing' || payload?.sessionId !== cur.id ||
+        !payload.requestId) return;
+      flushStrokes();
+      const ticket = ++responding;
+      const seq = boardSeq.current;
+      const compact = strokeHistoryRef.current.map(encodeCompactStroke).filter((s): s is CompactStrokeTuple => !!s);
+      const totalChunks = Math.max(1, Math.ceil(compact.length / 320));
       for (let i = 0; i < totalChunks; i++) {
-        if (!isPainterRef.current || syncEpochRef.current !== reqEpoch || sessionRef.current?.status !== 'drawing' || sessionRef.current?.round_number !== targetRound) return;
-        sendBroadcast('DRAW:SYNC_RES', { requestId, roundNumber: targetRound, chunkIndex: i, totalChunks, items: compactAll.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE) });
-        if (i < totalChunks - 1) await new Promise((r) => setTimeout(r, 50));
+        if (ticket !== responding || sessionRef.current?.id !== cur.id || sessionRef.current.status !== 'drawing') return;
+        sendBroadcast('DRAW:SYNC_RES', { requestId: payload.requestId, sessionId: cur.id, seq,
+          chunkIndex:i, totalChunks, items:compact.slice(i*320,(i+1)*320) });
+        if (i + 1 < totalChunks) await new Promise(resolve => setTimeout(resolve, 60));
       }
     });
 
-    const flushSyncRedraw = (expectedEpoch: number) => {
-      if (syncRedrawTimerRef.current) { clearTimeout(syncRedrawTimerRef.current); syncRedrawTimerRef.current = null; }
-      if (expectedEpoch !== syncEpochRef.current || syncStagingRef.current.length === 0) return;
-      const seen = new Set<string>();
-      const merged: DrawStrokePayload[] = [];
-      const pushUnique = (s: DrawStrokePayload) => {
-        const k = getStrokeDedupeKey(s);
-        if (seen.has(k)) return;
-        seen.add(k);
-        merged.push(s);
-      };
-      syncStagingRef.current.forEach(pushUnique);
-      strokeHistoryRef.current.forEach(pushUnique);
-      syncStagingRef.current = [];
-      syncStagingRequestIdRef.current = null;
-      strokeHistoryRef.current = merged;
-      redrawAll();
-    };
-
-    const unsubSyncRes = onBroadcast('DRAW:SYNC_RES', (payload: any) => {
+    const unsubSyncRes = onBroadcast('DRAW:SYNC_RES', payload => {
       const cur = sessionRef.current;
-      if (!cur || cur.status !== 'drawing') return;
-      if (payload?.roundNumber && payload.roundNumber !== cur.round_number) return;
-      if (!Array.isArray(payload?.items)) return;
-      const reqId: string | null = typeof payload.requestId === 'string' ? payload.requestId : null;
-      if (syncActiveRequestIdRef.current && reqId && reqId !== syncActiveRequestIdRef.current) return;
-      if (syncAwaitingRef.current) clearSyncRetryTimers();
-      if (payload.items.length === 0) return;
-      const curEpoch = syncEpochRef.current;
-      if ((payload.chunkIndex === 0 && (!reqId || reqId !== syncStagingRequestIdRef.current)) || syncStagingEpochRef.current !== curEpoch) {
-        syncStagingRef.current = [];
-        syncStagingRequestIdRef.current = reqId;
-        syncStagingEpochRef.current = curEpoch;
+      if (isPainterRef.current || !cur || cur.status !== 'drawing' || !syncAwaitingRef.current ||
+        payload?.sessionId !== cur.id || payload.requestId !== syncActiveRequestIdRef.current) return;
+      const {seq,chunkIndex,totalChunks,items} = payload;
+      if (!Number.isSafeInteger(seq) || seq < boardSeq.current || seq < chunkVersion.current ||
+          !Number.isInteger(chunkIndex) || !Number.isInteger(totalChunks) || chunkIndex < 0 ||
+          chunkIndex >= totalChunks || !Array.isArray(items)) return;
+      if (chunkVersion.current !== seq) {
+        chunkBuffer.current.clear();
+        chunkVersion.current = seq;
       }
-      const existing = new Set<string>([
-        ...strokeHistoryRef.current.map(getStrokeDedupeKey),
-        ...syncStagingRef.current.map(getStrokeDedupeKey),
-      ]);
-      const decoded = (payload.items as CompactStrokeTuple[])
-        .filter((t) => {
-          const k = `${t[0] || ''}:${t[3]},${t[4]}:${t[5]},${t[6]}`;
-          if (existing.has(k)) return false;
-          existing.add(k);
-          return true;
-        })
-        .map(decodeCompactStroke);
-      if (decoded.length > 0) syncStagingRef.current = [...syncStagingRef.current, ...decoded];
-      const totalChunks = typeof payload.totalChunks === 'number' ? payload.totalChunks : 1;
-      if (payload.chunkIndex >= totalChunks - 1) {
-        flushSyncRedraw(curEpoch);
-      } else {
-        if (syncRedrawTimerRef.current) clearTimeout(syncRedrawTimerRef.current);
-        syncRedrawTimerRef.current = setTimeout(() => flushSyncRedraw(curEpoch), 600);
+      chunkBuffer.current.set(chunkIndex, items);
+      if (chunkBuffer.current.size !== totalChunks) return;
+      const full: DrawStrokePayload[] = [];
+      for (let i=0; i<totalChunks; i++) {
+        const part = chunkBuffer.current.get(i);
+        if (!part) return;
+        for (const item of part) full.push(decodeCompactStroke(item));
       }
-    });
-
-    const unsubDb = onBroadcast('DB:DRAW_CHANGED', (evt: { table?: string; change?: any }) => {
-      if (!evt?.table || !evt?.change) return;
-      const { table, change } = evt;
-      const row = change?.new;
-      const curSession = sessionRef.current;
-
-      if (table === 'draw_messages' && row?.id && curSession?.id === row.session_id) {
-        setMessages((prev) => {
-          if (prev.some((m) => m.id === row.id)) return prev;
-          return [...prev, row as DrawMessage];
-        });
-        return;
-      }
-
-      if (table === 'draw_sessions' && row?.id) {
-        const curScores = (curSession?.scores || {}) as any;
-        const nextScores = (row.scores || {}) as any;
-        const changed =
-          !curSession ||
-          curSession.id !== row.id ||
-          curSession.status !== row.status ||
-          curSession.painter_id !== row.painter_id ||
-          curSession.guesser_id !== row.guesser_id ||
-          curSession.word !== row.word ||
-          curSession.winner_id !== row.winner_id ||
-          curSession.round_number !== row.round_number ||
-          curScores.host !== nextScores.host ||
-          curScores.guest !== nextScores.guest ||
-          curScores.round_start_time !== nextScores.round_start_time;
-        if (!changed) return;
-
-        if (dbSyncTimerRef.current) clearTimeout(dbSyncTimerRef.current);
-        dbSyncTimerRef.current = setTimeout(() => {
-          dbSyncTimerRef.current = null;
-          initOrFetchSession();
-        }, 450);
-      }
+      clearSyncRetryTimers();
+      chunkBuffer.current.clear();
+      boardSeq.current = seq;
+      strokeHistoryRef.current = full; // Empty is authoritative after clear/undo.
+      redrawAll();
     });
 
     return () => {
-      if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
-      if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
-      if (syncRedrawTimerRef.current) clearTimeout(syncRedrawTimerRef.current);
+      responding++;
       clearSyncRetryTimers();
-      if (dbSyncTimerRef.current) {
-        clearTimeout(dbSyncTimerRef.current);
-        dbSyncTimerRef.current = null;
-      }
-      unsubStroke();
-      unsubGameState();
-      unsubSyncReq();
-      unsubSyncRes();
-      unsubDb();
+      if (dbSyncTimerRef.current) clearTimeout(dbSyncTimerRef.current);
+      unsubStroke(); unsubGameState(); unsubSyncReq(); unsubSyncRes(); unsubDb();
     };
-  }, [pairCode, onBroadcast, sendBroadcast, triggerVictoryConfetti, initOrFetchSession, clearSyncRetryTimers, resetSyncState]);
+  }, [pairCode,onBroadcast,sendBroadcast,initOrFetchSession,clearSyncRetryTimers,requestSyncWithRetry,appendMessages]);
 
   // 笔迹微批次聚合发射：将 35ms 内的高频笔迹压缩为紧凑元组数组 c_batch，体积减小约 65%~70%
   const flushStrokes = useCallback(() => {
@@ -781,13 +678,13 @@ export default function DrawPage() {
 
     if (compactItems.length > 0) {
       sendBroadcast('DRAW:STROKE', {
-        type: 'c_batch',
+        type: 'c_batch', sessionId:sessionRef.current?.id, seq:++boardSeq.current,
         items: compactItems,
       });
     }
 
     nonDrawItems.forEach((item) => {
-      sendBroadcast('DRAW:STROKE', item);
+      sendBroadcast('DRAW:STROKE', {...item,sessionId:sessionRef.current?.id,seq:++boardSeq.current});
     });
   }, [pairCode, sendBroadcast]);
 
@@ -802,29 +699,55 @@ export default function DrawPage() {
         flushTimerRef.current = setTimeout(() => {
           flushTimerRef.current = null;
           flushStrokes();
-        }, 45);
+      }, 85);
       }
     },
     [flushStrokes, pairCode]
   );
 
+  const saving = useRef(false);
   const persistSnapshotNow = useCallback(async () => {
-    if (!isSupabaseConfigured || !pairCode || !isPainterRef.current) return;
     const cur = sessionRef.current;
-    if (!cur || cur.status !== 'drawing' || !isValidUuid(cur.id)) return;
+    if (!isSupabaseConfigured || !pairCode || !cur || cur.pair_code !== pairCode ||
+        !isPainterRef.current || !snapshotDirtyRef.current || cur.status !== 'drawing') return;
+    if (saving.current) { retryPending.current = true; return; }
+    flushStrokes();
+    const seq = boardSeq.current;
+    const strokes = strokeHistoryRef.current.map(encodeCompactStroke).filter(Boolean);
     snapshotLastSavedAtRef.current = Date.now();
-    snapshotDirtyRef.current = false;
-    const compactAll: CompactStrokeTuple[] = [];
-    strokeHistoryRef.current.forEach((s) => {
-      const t = encodeCompactStroke(s);
-      if (t) compactAll.push(t);
-    });
+    saving.current = true;
     try {
-      await supabase.from('draw_sessions').update({ strokes_snapshot: compactAll }).eq('id', cur.id);
-    } catch (err) {
-      console.warn('保存画布快照异常:', err);
+      const { data, error } = await supabase.rpc('duo_draw', {
+        p_room:pairCode,p_id:cur.id,p_action:'snapshot',p_args:{seq,strokes},
+      });
+      if (sessionRef.current?.id !== cur.id) return;
+      if (error) throw error;
+      if (data?.session) applyState(data);
+      else if (seq === boardSeq.current && !strokeBufferRef.current.length) snapshotDirtyRef.current = false;
+    } catch {
+      if (sessionRef.current?.id === cur.id && sessionRef.current.status === 'drawing')
+        setSyncError('画布未保存，联网后请重试');
+    } finally {
+      saving.current = false;
+      if (retryPending.current) { retryPending.current=false; void persistSnapshotNow(); }
     }
-  }, [pairCode]);
+  }, [pairCode,flushStrokes,applyState]);
+
+  useEffect(() => {
+    const save = () => { if (document.hidden) void persistSnapshotNow(); };
+    const retry = () => { void persistSnapshotNow(); };
+    document.addEventListener('visibilitychange',save);
+    window.addEventListener('online',retry);
+    window.addEventListener('pagehide',retry);
+    return () => {
+      document.removeEventListener('visibilitychange',save);
+      window.removeEventListener('online',retry);
+      window.removeEventListener('pagehide',retry);
+      if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
+      if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
+      void persistSnapshotNow();
+    };
+  }, [persistSnapshotNow]);
 
   // 1.2s 节流 + 防抖持久化快照（连续作画至少每 1.2s 落库一次）
   const scheduleSnapshotSave = useCallback(() => {
@@ -851,25 +774,11 @@ export default function DrawPage() {
         flushTimerRef.current = null;
       }
       flushStrokes();
-      sendBroadcast('DRAW:STROKE', stroke);
+      sendBroadcast('DRAW:STROKE', {...stroke,sessionId:sessionRef.current?.id,seq:++boardSeq.current});
     },
     [flushStrokes, pairCode, sendBroadcast]
   );
 
-  const broadcastState = (
-    nextSession: DrawSession,
-    nextMessages: DrawMessage[],
-    event?: 'CORRECT' | 'DING',
-    clearCanvas?: boolean
-  ) => {
-    if (!pairCode) return;
-    sendBroadcast('DRAW:GAME_STATE', {
-      session: nextSession,
-      messages: nextMessages,
-      event,
-      clearCanvas,
-    });
-  };
 
   // 画布坐标重放（0~10000 整型归一化坐标映射回真实画布尺寸）
   const drawSegmentOnCtx = (
@@ -884,7 +793,7 @@ export default function DrawPage() {
     const x1 = toX(stroke.from.x), y1 = toY(stroke.from.y);
     const x2 = toX(stroke.to.x), y2 = toY(stroke.to.y);
     const color = stroke.color || '#0f172a';
-    const lw = Math.max(1, stroke.size || 4);
+    const lw = Math.max(0.75, (stroke.size || 4) * rect.width / 480);
     const nearZero = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1) < 0.25;
     const curved = stroke.control
       ? (toX(stroke.control.x) - x1) ** 2 + (toY(stroke.control.y) - y1) ** 2 >= 0.25
@@ -1009,7 +918,7 @@ export default function DrawPage() {
   // Pointer Events 平板触控笔与防误触处理
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!isPainter || session?.status !== 'drawing') return;
-    if (e.isPrimary === false) return;
+    if (!e.isPrimary || activePointer.current !== null) return;
 
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -1022,6 +931,7 @@ export default function DrawPage() {
     const point = getNormalizedPoint(e);
     if (!point) return;
 
+    activePointer.current = e.pointerId;
     const strokeId = 's_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
     currentStrokeIdRef.current = strokeId;
     isDrawingRef.current = true;
@@ -1030,7 +940,7 @@ export default function DrawPage() {
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!isDrawingRef.current || !isPainter || session?.status !== 'drawing') return;
-    if (e.isPrimary === false) return;
+    if (e.pointerId !== activePointer.current) return;
     const currentPoint = getNormalizedPoint(e);
     if (!currentPoint || !lastPointRef.current) return;
 
@@ -1072,6 +982,8 @@ export default function DrawPage() {
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerId !== activePointer.current) return;
+    activePointer.current = null;
     // 处理单击点按画点情况
     if (isDrawingRef.current && lastPointRef.current && currentStrokeIdRef.current) {
       const canvas = canvasRef.current;
@@ -1086,7 +998,7 @@ export default function DrawPage() {
           ctx.arc(
             (lastPointRef.current.x / 10000) * rect.width,
             (lastPointRef.current.y / 10000) * rect.height,
-            Math.max(0.75, currentSize / 2),
+            Math.max(0.75, currentSize * rect.width / 960),
             0,
             Math.PI * 2
           );
@@ -1173,430 +1085,102 @@ export default function DrawPage() {
   };
 
   // 120 秒高精度绝对时间同步倒计时（彻底解决退出重进重置为 120 秒及双端时间不同步的问题）
-  const getRemainingSeconds = useCallback((currSession: DrawSession | null): number => {
-    if (!currSession || currSession.status !== 'drawing') return 120;
-    const start =
-      (currSession.scores as any)?.round_start_time ||
-      (currSession.created_at ? new Date(currSession.created_at).getTime() : Date.now());
-    const elapsed = Math.floor((Date.now() - start) / 1000);
-    return Math.max(0, 120 - elapsed);
-  }, []);
+  const act = useCallback(async (action: GameAction, args: {text?:string;theme?:string;hint?:string;aliases?:string[];swap?:boolean} = {}) => {
+    const cur = sessionRef.current;
+    if (!cur || !pairCode || cur.pair_code !== pairCode || inFlight.current) return false;
+    inFlight.current = true;
+    setSubmitting(true);
+    setSyncError('');
+    try {
+      if (isSupabaseConfigured) {
+        const result = await playGame('draw',pairCode,cur.id,action,args);
+        if (roomCode.current !== pairCode) return false;
+        applyState(result);
+        const row = result.session;
+        sendBroadcast('DRAW:GAME_STATE', {id:row.id, revision:row.revision,
+          message: action === 'message' && row.status === 'drawing' ? result.messages[0] : undefined});
+      } else {
+        const next = {...cur};
+        const local: DrawMessage[] = [];
+        const now = Date.now();
+        if (action === 'restart' || action === 'next') {
+          const painter = action === 'restart' ? hostId : args.swap ? cur.guesser_id : cur.painter_id;
+          Object.assign(next, {id:createUuid(), status:'word_selection', round_number:action === 'restart'?1:cur.round_number+1,
+            word:'',hint:'',category:'',winner_id:null,ended_at:null,painter_id:painter,
+            guesser_id:painter===hostId?guestId:hostId,created_at:new Date(now).toISOString(),
+            scores:action==='restart'?{host:0,guest:0}:cur.scores});
+        } else if (action === 'take') {
+          next.painter_id = userId; next.guesser_id = userId===hostId?guestId:hostId;
+        } else if (action === 'select') {
+          next.status='drawing'; next.word=args.text!; next.category=args.theme!;
+          next.scores={...next.scores, round_start_time:now};
+        } else if (action==='timeout') {
+          next.status='settled'; next.ended_at=new Date(now).toISOString();
+        } else if (action==='message') {
+          const correct = !isPainterRef.current && args.text===cur.word;
+          local.push({id:createUuid(),pair_code:pairCode,session_id:cur.id,sender_id:userId,
+            sender_nickname:nickname,message:args.text!,is_system:false,is_correct:correct,created_at:new Date(now).toISOString()});
+          if (correct) {
+            next.status='settled'; next.winner_id=userId; next.ended_at=new Date(now).toISOString();
+            const role = userId === hostId ? 'host':'guest';
+            next.scores = {...cur.scores,[role]:cur.scores[role]+10};
+          }
+        }
+        applyState({session:next,messages:local,now});
+      }
+      return true;
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : '提交失败，请重新同步');
+      if (action !== 'timeout') void initOrFetchSession();
+      return false;
+    } finally {
+      inFlight.current = false;
+      setSubmitting(false);
+    }
+  }, [pairCode,applyState,sendBroadcast,initOrFetchSession,hostId,guestId,nickname,userId]);
 
+  const secondsLeft = (s: DrawSession) => {
+    const start = s.scores?.round_start_time ?? Date.parse(s.created_at);
+    return Math.min(120, Math.max(0, Math.ceil((start + 120000 - Date.now() - offset.current) / 1000)));
+  };
   useEffect(() => {
     if (session?.status !== 'drawing') return;
-    setRemainingTime(getRemainingSeconds(session));
-
-    const timer = setInterval(() => {
-      const left = getRemainingSeconds(session);
+    let active = true;
+    let pending = false;
+    let attempts = 0;
+    const tick = async () => {
+      const cur = sessionRef.current;
+      if (!active || cur?.id !== session.id || cur.status !== 'drawing') return;
+      const left = secondsLeft(cur);
       setRemainingTime(left);
-      if (left <= 0) {
-        clearInterval(timer);
-        if (isPainter) {
-          handleTimeUp();
-        }
-      }
-    }, 1000);
-
-    return () => clearInterval(timer);
-  }, [session?.status, (session?.scores as any)?.round_start_time, getRemainingSeconds, isPainter]);
-
-  const handleTimeUp = async () => {
-    const cur = sessionRef.current || session;
-    if (!cur || cur.status === 'settled') return;
-    if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
-    snapshotDirtyRef.current = false;
-    clearSyncRetryTimers();
-    const endedAt = new Date().toISOString();
-    const nextSession: DrawSession = {
-      ...cur,
-      status: 'settled',
-      ended_at: endedAt,
+      if (left || pending || inFlight.current || attempts >= 3) return;
+      attempts++;
+      pending = true;
+      await act('timeout');
+      pending = false;
     };
-    setSession(nextSession);
-    broadcastState(nextSession, messages);
+    const resume = () => { if (!document.hidden) { attempts = 0; void tick(); } };
+    void tick();
+    const timer = setInterval(tick,1000);
+    document.addEventListener('visibilitychange',resume);
+    return () => {active=false; clearInterval(timer); document.removeEventListener('visibilitychange',resume);};
+  }, [session?.id,session?.status,act]);
 
-    if (isSupabaseConfigured && isValidUuid(cur.id)) {
-      const { error } = await supabase
-        .from('draw_sessions')
-        .update({
-          status: 'settled',
-          ended_at: endedAt,
-          strokes_snapshot: null,
-        })
-        .eq('id', cur.id);
-      if (error) console.warn('超时结算写入失败:', error.message);
-    }
-  };
-
-  // 重新开始第 1 局对决
-  const handleRestartGame = async () => {
-    if (!pairCode) return;
-    const restartedSession: DrawSession = {
-      id: createUuid(),
-      pair_code: pairCode,
-      round_number: 1,
-      status: 'word_selection',
-      painter_id: hostId,
-      guesser_id: guestId,
-      word: '',
-      category: '',
-      hint: '',
-      remaining_seconds: 120,
-      winner_id: null,
-      scores: { host: 0, guest: 0 },
-      created_at: new Date().toISOString(),
-      ended_at: null,
-    };
-
-    if (flushTimerRef.current) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
-    if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
-    snapshotDirtyRef.current = false;
-    snapshotLastSavedAtRef.current = 0;
-    strokeHistoryRef.current = [];
-    strokeBufferRef.current = [];
-    resetSyncState();
-    const canvas = canvasRef.current;
-    if (canvas) {
-      const ctx = canvas.getContext('2d');
-      const rect = canvas.getBoundingClientRect();
-      if (ctx) ctx.clearRect(0, 0, rect.width, rect.height);
-    }
-
-    aiWordsAbortRef.current?.abort();
-    aiWordsAbortRef.current = null;
-    setAiWordsLoading(false);
-    setAiWordsError(null);
-    const restartedWords = getRandomWords(
-      4,
-      selectedTheme === '全部' ? undefined : selectedTheme,
-      usedWordNames
-    );
-    setSession(restartedSession);
-    setMessages([]);
-    setInputGuess('');
-    setCandidateWords(restartedWords);
-    setUsedWordNames((prev) => [...prev, ...restartedWords.map((w) => w.name)]);
-    soundEffects.playPop();
-
-    broadcastState(restartedSession, [], 'DING', true);
-
-    if (isSupabaseConfigured) {
-      const { error } = await supabase.from('draw_sessions').insert({
-        id: restartedSession.id,
-        pair_code: pairCode,
-        round_number: 1,
-        status: 'word_selection',
-        painter_id: hostId,
-        guesser_id: guestId,
-        scores: { host: 0, guest: 0 },
-      });
-      if (error) console.warn('重开你画我猜失败:', error.message);
-    }
-  };
-
-  // 强制切换画师身份（彻底解决两端互相等待死锁，给用户一键脱困能力）
-  const handleTakeOverPainter = async () => {
-    if (!session || !pairCode) return;
-    const newPainterId = userId;
-    const newGuesserId = isHost ? guestId : hostId;
-    const nextSession: DrawSession = {
-      ...session,
-      status: 'word_selection',
-      painter_id: newPainterId,
-      guesser_id: newGuesserId,
-      word: '',
-      category: '',
-      hint: '',
-    };
-    aiWordsAbortRef.current?.abort();
-    aiWordsAbortRef.current = null;
-    setAiWordsLoading(false);
-    setAiWordsError(null);
-    const takeoverWords = getRandomWords(
-      4,
-      selectedTheme === '全部' ? undefined : selectedTheme,
-      usedWordNames
-    );
-    resetSyncState();
-    setSession(nextSession);
-    setInputGuess('');
-    setCandidateWords(takeoverWords);
-    setUsedWordNames((prev) => [...prev, ...takeoverWords.map((w) => w.name)]);
-    soundEffects.playDing();
-    broadcastState(nextSession, messages, 'DING');
-
-    if (isSupabaseConfigured && isValidUuid(session.id)) {
-      const { error } = await supabase
-        .from('draw_sessions')
-        .update({
-          status: 'word_selection',
-          painter_id: newPainterId,
-          guesser_id: newGuesserId,
-          word: '',
-          category: '',
-          hint: '',
-        })
-        .eq('id', session.id);
-      if (error) console.warn('切换画师写入失败:', error.message);
-    }
-  };
-
-  // 画师选题
-  const handleSelectWord = async (word: WordItem) => {
-    if (!session) return;
-    const roundStartTime = Date.now();
-    const nextSession: DrawSession = {
-      ...session,
-      status: 'drawing',
-      word: word.name,
-      category: word.theme,
-      hint: word.drawHint || `一种常见的${word.theme}`,
-      remaining_seconds: 120,
-      scores: {
-        ...(session.scores || { host: 0, guest: 0 }),
-        round_start_time: roundStartTime,
-      },
-    };
-
-    if (flushTimerRef.current) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
-    if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
-    snapshotDirtyRef.current = false;
-    snapshotLastSavedAtRef.current = 0;
-    strokeHistoryRef.current = [];
-    strokeBufferRef.current = [];
-    resetSyncState();
-    const canvas = canvasRef.current;
-    if (canvas) {
-      const ctx = canvas.getContext('2d');
-      const rect = canvas.getBoundingClientRect();
-      if (ctx) ctx.clearRect(0, 0, rect.width, rect.height);
-    }
-
-    setSession(nextSession);
-    setInputGuess('');
-    setRemainingTime(120);
-
-    const startMsg: DrawMessage = {
-      id: createUuid(),
-      pair_code: pairCode || '',
-      session_id: session.id,
-      sender_id: 'system',
-      sender_nickname: '系统',
-      message: '竞猜开始（120s）',
-      is_system: true,
-      is_correct: false,
-      created_at: new Date().toISOString(),
-    };
-    const nextMsgs = [...messages, startMsg];
-    setMessages(nextMsgs);
-
-    broadcastState(nextSession, nextMsgs, 'DING', true);
-
-    if (isSupabaseConfigured && isValidUuid(session.id)) {
-      const { error: sErr } = await supabase
-        .from('draw_sessions')
-        .update({
-          status: 'drawing',
-          word: word.name,
-          category: word.theme,
-          hint: word.drawHint || `一种常见的${word.theme}`,
-          remaining_seconds: 120,
-          scores: nextSession.scores,
-          strokes_snapshot: [],
-        })
-        .eq('id', session.id);
-      if (sErr) console.warn('选词更新失败:', sErr.message);
-      const { error: mErr } = await supabase.from('draw_messages').insert({
-        id: startMsg.id,
-        pair_code: pairCode,
-        session_id: session.id,
-        sender_id: 'system',
-        sender_nickname: '系统',
-        message: startMsg.message,
-        is_system: true,
-      });
-      if (mErr) console.warn('写入系统开局消息失败:', mErr.message);
-    }
-  };
-
-  // 发送消息或竞猜
+  const handleRestartGame = () => { if (window.confirm('确定重新开始？本局积分将重置。')) void act('restart'); };
+  const handleTakeOverPainter = () => act('take');
+  const handleSelectWord = (word: WordItem) => act('select', {text:word.name,theme:word.theme,hint:word.drawHint,aliases:word.aliases});
+  const handleStartNextRound = (swap:boolean) => act('next',{swap});
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    const text = inputGuess.trim();
-    if (!text || !session) return;
-
-    const isCorrect = text === session.word && !isPainter;
-    const newMsg: DrawMessage = {
-      id: createUuid(),
-      pair_code: pairCode || '',
-      session_id: session.id,
-      sender_id: userId,
-      sender_nickname: nickname,
-      message: text,
-      is_system: false,
-      is_correct: isCorrect,
-      created_at: new Date().toISOString(),
-    };
-
-    const nextMsgs = [...messages, newMsg];
-    let nextSession = { ...session };
-
-    if (isCorrect) {
-      if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
-      snapshotDirtyRef.current = false;
-      clearSyncRetryTimers();
-      // 1. 立即失焦手机端软键盘，杜绝键盘收起动画与 fixed 结算浮层冲突引起卡顿与视口跳动
-      if (typeof document !== 'undefined') {
-        (document.activeElement as HTMLElement)?.blur();
-      }
-
-      nextSession.status = 'settled';
-      nextSession.winner_id = userId;
-      nextSession.ended_at = new Date().toISOString();
-      const currentHostScore = session.scores?.host || 0;
-      const currentGuestScore = session.scores?.guest || 0;
-      nextSession.scores = {
-        ...session.scores,
-        host: isHost ? currentHostScore + 10 : currentHostScore,
-        guest: !isHost ? currentGuestScore + 10 : currentGuestScore,
-      };
-
-      const systemWinMsg: DrawMessage = {
-        id: createUuid(),
-        pair_code: pairCode || '',
-        session_id: session.id,
-        sender_id: 'system',
-        sender_nickname: '系统',
-        message: `${nickname} 猜中「${session.word}」+10`,
-        is_system: true,
-        is_correct: true,
-        created_at: new Date().toISOString(),
-      };
-      nextMsgs.push(systemWinMsg);
-
-      triggerVictoryConfetti();
-    }
-
-    setMessages(nextMsgs);
-    setSession(nextSession);
-    setInputGuess('');
-
-    broadcastState(nextSession, nextMsgs, isCorrect ? 'CORRECT' : 'DING');
-
-    if (isSupabaseConfigured && isValidUuid(session.id)) {
-      const { error: mErr } = await supabase.from('draw_messages').insert({
-        id: newMsg.id,
-        pair_code: pairCode,
-        session_id: session.id,
-        sender_id: userId,
-        sender_nickname: nickname,
-        message: text,
-        is_correct: isCorrect,
-      });
-      if (mErr) console.warn('写入竞猜消息失败:', mErr.message);
-
-      if (isCorrect) {
-        const { error: sErr } = await supabase
-          .from('draw_sessions')
-          .update({
-            status: 'settled',
-            winner_id: userId,
-            scores: nextSession.scores,
-            ended_at: nextSession.ended_at,
-            strokes_snapshot: null,
-          })
-          .eq('id', session.id);
-        if (sErr) console.warn('更新猜中结算失败:', sErr.message);
-      }
-    }
-  };
-
-  // 下一轮对决（彻底修复身份互换后两端均卡在“等待对方挑选题目”的严重 bug）
-  const handleStartNextRound = async (swapRoles: boolean) => {
-    if (!session || !pairCode) return;
-
-    // 严谨计算上一轮画师究竟是房主还是队员
-    const lastPainterIsHost =
-      session.painter_id.includes('host') ||
-      (session.painter_id === userId ? isHost : !isHost);
-
-    const nextPainter = swapRoles
-      ? (lastPainterIsHost ? guestId : hostId)
-      : (lastPainterIsHost ? hostId : guestId);
-    const nextGuesser = nextPainter === hostId ? guestId : hostId;
-
-    const nextRound = (session.round_number || 1) + 1;
-    const nextSession: DrawSession = {
-      id: createUuid(),
-      pair_code: pairCode,
-      round_number: nextRound,
-      status: 'word_selection',
-      painter_id: nextPainter,
-      guesser_id: nextGuesser,
-      word: '',
-      category: '',
-      hint: '',
-      remaining_seconds: 120,
-      winner_id: null,
-      scores: session.scores || { host: 0, guest: 0 },
-      created_at: new Date().toISOString(),
-      ended_at: null,
-    };
-
-    if (flushTimerRef.current) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
-    if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
-    snapshotDirtyRef.current = false;
-    snapshotLastSavedAtRef.current = 0;
-    strokeHistoryRef.current = [];
-    strokeBufferRef.current = [];
-    resetSyncState();
-    const canvas = canvasRef.current;
-    if (canvas) {
-      const ctx = canvas.getContext('2d');
-      const rect = canvas.getBoundingClientRect();
-      if (ctx) ctx.clearRect(0, 0, rect.width, rect.height);
-    }
-
-    aiWordsAbortRef.current?.abort();
-    aiWordsAbortRef.current = null;
-    setAiWordsLoading(false);
-    setAiWordsError(null);
-    const nextRoundWords = getRandomWords(
-      4,
-      selectedTheme === '全部' ? undefined : selectedTheme,
-      usedWordNames
-    );
-    setSession(nextSession);
-    setMessages([]);
-    setInputGuess('');
-    setCandidateWords(nextRoundWords);
-    setUsedWordNames((prev) => [...prev, ...nextRoundWords.map((w) => w.name)]);
-
-    broadcastState(nextSession, [], 'DING', true);
-
-    if (isSupabaseConfigured) {
-      const { data, error } = await supabase
-        .from('draw_sessions')
-        .insert({
-          id: nextSession.id,
-          pair_code: pairCode,
-          round_number: nextRound,
-          status: 'word_selection',
-          painter_id: nextPainter,
-          guesser_id: nextGuesser,
-          scores: session.scores || { host: 0, guest: 0 },
-        })
-        .select()
-        .single();
-      if (error) console.warn('开启下一轮你画我猜失败:', error.message);
-      if (data) setSession(data as DrawSession);
-    }
+    if (!session || session.status !== 'drawing' || !inputGuess.trim()) return;
+    if (!secondsLeft(session)) { void act('timeout'); return; }
+    if (await act('message',{text:inputGuess.trim()})) setInputGuess(prev => prev === inputGuess ? '' : prev);
   };
 
   const getGuesserWordMask = () => {
-    if (!session?.word) return '选词中...';
+    if (!session || session.status === 'word_selection') return '选词中...';
     if (session.status === 'settled') return session.word;
-    const len = session.word.length;
+    const len = session.word_length || Array.from(session.word || '').length;
     if (remainingTime > 60) {
       // 刚开始的时候只告诉字数
       return `${Array(len).fill('_').join(' ')} (${len}字)`;
@@ -1605,7 +1189,16 @@ export default function DrawPage() {
     return `${session.category || '日常'} · ${Array(len).fill('_').join(' ')} (${len}字)`;
   };
 
-  if (isLoading || !pairCode) {
+  const errorBanner = syncError && (
+    <div role="alert" className="fixed top-14 z-[70] inset-x-2 mx-auto max-w-md text-sm rounded-xl bg-rose-50 p-3 text-rose-800">
+      {syncError}
+      <button className="ml-2 underline" onClick={() => {
+        setSyncError(''); void persistSnapshotNow(); void initOrFetchSession();
+      }}>重新同步</button>
+    </div>
+  );
+  if (!session && syncError) return errorBanner;
+  if (isLoading || !pairCode || !session || session.pair_code !== pairCode) {
     return (
       <div className="min-h-dvh flex flex-col items-center justify-center gap-3">
         <div className="w-8 h-8 rounded-full border-2 border-slate-300 border-t-blue-600 animate-spin" />
@@ -1615,7 +1208,9 @@ export default function DrawPage() {
   }
 
   return (
-    <div className="h-[calc(100dvh-2.75rem-env(safe-area-inset-top))] sm:h-[calc(100dvh-3rem-env(safe-area-inset-top))] w-full min-w-0 max-w-6xl mx-auto px-2 sm:px-4 py-1.5 flex flex-col justify-between space-y-1.5 overflow-hidden">
+    <div className="h-[calc(100dvh-2.75rem-env(safe-area-inset-top))] sm:h-[calc(100dvh-3rem-env(safe-area-inset-top))] w-full min-w-0 max-w-6xl mx-auto px-2 sm:px-4 py-1.5 flex flex-col justify-between space-y-1.5 overflow-y-auto">
+      {errorBanner}
+      {submitting && <span role="status" className="fixed top-14 right-3 z-[60] bg-white p-1 text-xs rounded">提交中…</span>}
       {/* 极简紧凑顶部栏：支持手机两行自适应，防止内容拥挤 */}
       <div className="bg-white rounded-xl px-2.5 sm:px-3 py-1.5 border border-[#BDC6E3] shadow-xs flex flex-wrap items-center justify-between gap-y-1.5 gap-x-2 shrink-0">
         {/* 左侧：局数徽章 + 角色状态 */}
@@ -1853,7 +1448,7 @@ export default function DrawPage() {
 
       {/* 阶段 2：作画与竞猜主面板（全平台统一上下布局：上方画板最大化撑满屏幕，下方放置紧凑竞猜聊天框，彻底释放 Pad 与大屏空间利用率） */}
       {(session?.status === 'drawing' || session?.status === 'settled') && (
-        <div className="flex-1 flex flex-col gap-1.5 min-h-0 h-full overflow-hidden">
+        <div className="flex-1 flex flex-col gap-1.5 min-h-[390px] h-full overflow-hidden">
           {/* 上半部：画板与工具条区域（占据全宽，自适应伸缩占据绝大部分屏幕） */}
           <div className="flex-1 min-h-0 flex flex-col space-y-1.5 overflow-hidden">
             {/* Canvas 画板容器（固定 4:3 比例容器，绝对消除不同设备屏幕比例导致的图形拉伸变形） */}
@@ -2084,13 +1679,13 @@ export default function DrawPage() {
               <input
                 type="text"
                 placeholder={isPainter ? '发消息...' : '输入答案...'}
-                value={inputGuess}
+                value={inputGuess} maxLength={1000} disabled={session.status !== 'drawing' || remainingTime <= 0}
                 onChange={(e) => setInputGuess(e.target.value)}
                 className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345]"
               />
               <button
                 type="submit"
-                disabled={!inputGuess.trim()}
+                disabled={submitting || !inputGuess.trim() || session.status !== 'drawing' || remainingTime <= 0}
                 className="px-3.5 py-1.5 rounded-lg bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-xs font-semibold shadow-xs transition-all flex items-center gap-1 font-mono shrink-0 active:scale-95"
               >
                 <Send className="w-3 h-3" />

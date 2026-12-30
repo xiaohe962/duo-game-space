@@ -1,3 +1,4 @@
+import { turtleAI } from '@/lib/ai/turtleWorker';
 import { createUuid, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
 import type { CouplePost } from '@/lib/types';
 import {
@@ -58,7 +59,8 @@ function normalizeSession(row: any): TurtleSoupSession {
       ? row.reveal_votes.filter((x: any) => x === 'host' || x === 'guest')
       : [],
     hint_count: Number.isFinite(Number(row.hint_count)) ? Number(row.hint_count) : 0,
-    puzzle_snapshot: row.puzzle_snapshot || { title: '', surface: '', bottom: '', key_points: [] },
+    puzzle_snapshot: { title: '', surface: '', bottom: '', ...row.puzzle_snapshot,
+      key_points: Array.isArray(row.puzzle_snapshot?.key_points) ? row.puzzle_snapshot.key_points : [] },
   };
 }
 
@@ -76,7 +78,8 @@ function normalizeCustomPuzzle(row: any): TurtleSoupCustomPuzzle {
 
 export async function fetchLatestTurtleSoupSession(
   roomCode: string,
-  userId?: string | null
+  userId?: string | null,
+  preferredId?: string,
 ): Promise<{ session: TurtleSoupSession | null; messages: TurtleSoupMessage[] }> {
   if (!roomCode) return { session: null, messages: [] };
 
@@ -87,7 +90,7 @@ export async function fetchLatestTurtleSoupSession(
     const playing = sessions
       .filter((s) => s.status === 'playing' && (s.mode !== 'solo_ai' || !userId || !s.created_by || s.created_by === userId))
       .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
-    const chosen = playing[0] || sessions.sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))[0] || null;
+    const chosen = playing[0] || sessions.find(s => s.mode !== 'solo_ai' || s.created_by === userId);
     if (!chosen) return { session: null, messages: [] };
     return {
       session: normalizeSession(chosen),
@@ -97,32 +100,22 @@ export async function fetchLatestTurtleSoupSession(
     };
   }
 
-  const { data: sessionRows, error: sErr } = await supabase
-    .from('turtle_soup_sessions')
-    .select('*')
-    .eq('room_code', roomCode)
-    .order('updated_at', { ascending: false })
-    .limit(10);
+  const { data: row, error: sErr } = await supabase.rpc('turtle_current', {
+    p_room_code: roomCode, p_session_id: preferredId || null,
+  });
   if (sErr) throw sErr;
-
-  const list = ((sessionRows || []) as any[]).map(normalizeSession);
-  const playing = list.find(
-    (s) => s.status === 'playing' && (s.mode !== 'solo_ai' || !userId || !s.created_by || s.created_by === userId)
-  );
-  const session = playing || list[0] || null;
+  const session = row ? normalizeSession(row) : null;
   if (!session) return { session: null, messages: [] };
 
-  const { data: msgRows, error: mErr } = await supabase
-    .from('turtle_soup_messages')
-    .select('*')
-    .eq('session_id', session.id)
-    .order('created_at', { ascending: true });
-  if (mErr) throw mErr;
-
-  return {
-    session,
-    messages: (msgRows || []) as TurtleSoupMessage[],
-  };
+  const messages: TurtleSoupMessage[] = [];
+  for (;;) {
+    const {data, error} = await supabase.from('turtle_soup_messages').select('*')
+      .eq('session_id', session.id).order('created_at').order('id').range(messages.length, messages.length+199);
+    if (error) throw error;
+    messages.push(...(data || []));
+    if (!data || data.length < 200) break;
+  }
+  return { session, messages };
 }
 
 export async function createTurtleSoupSession(params: {
@@ -134,8 +127,19 @@ export async function createTurtleSoupSession(params: {
   puzzleSource: TurtleSoupSource;
   puzzleId: string | null;
   soupType: TurtleSoupType;
-  snapshot: TurtleSoupSnapshot;
+  snapshot?: TurtleSoupSnapshot;
+  previousSessionId?: string;
+  difficulty: 1 | 2 | 3;
+  signal?: AbortSignal;
 }): Promise<TurtleSoupSession> {
+  if (isSupabaseConfigured) {
+    const { snapshot, signal, ...options } = params;
+    if (params.puzzleSource === 'ai') return normalizeSession(await turtleAI(params.roomCode, 'start', options, signal));
+    const {data, error} = await supabase.rpc('turtle_start', {p_options: options});
+    if (error) throw error;
+    return normalizeSession(data);
+  }
+  if (!params.snapshot) throw new Error('演示模式请选择自定义题目');
   const now = new Date().toISOString();
   const row: TurtleSoupSession = {
     id: createUuid(),
@@ -161,24 +165,13 @@ export async function createTurtleSoupSession(params: {
     updated_at: now,
   };
 
-  if (!isSupabaseConfigured) {
-    const prev = readJson<TurtleSoupSession[]>(lsKeySessions(params.roomCode), []);
-    writeJson(lsKeySessions(params.roomCode), [row, ...prev].slice(0, 20));
-    return row;
-  }
+  const prev = readJson<TurtleSoupSession[]>(lsKeySessions(params.roomCode), []);
+  writeJson(lsKeySessions(params.roomCode), [row, ...prev.filter(s => s.id !== params.previousSessionId)].slice(0,20));
+  return row;
+}
 
-  const { data, error } = await supabase
-    .from('turtle_soup_sessions')
-    .insert({
-      ...row,
-      // created_by 为 auth.users 外键，非 UUID 演示 ID 置空防报错
-      created_by:
-        row.created_by && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.created_by)
-          ? row.created_by
-          : null,
-    })
-    .select('*')
-    .single();
+export async function turtleAction(sessionId: string, action: string, payload: object = {}) {
+  const {data,error} = await supabase.rpc('turtle_action',{ p_session_id: sessionId, p_action: action, p_data: payload });
   if (error) throw error;
   return normalizeSession(data);
 }
@@ -293,11 +286,7 @@ export async function fetchCustomTurtleSoupPuzzles(roomCode: string): Promise<Tu
   if (!isSupabaseConfigured) {
     return readJson<TurtleSoupCustomPuzzle[]>(lsKeyCustomPuzzles(roomCode), []).map(normalizeCustomPuzzle);
   }
-  const { data, error } = await supabase
-    .from('turtle_soup_custom_puzzles')
-    .select('*')
-    .eq('room_code', roomCode)
-    .order('created_at', { ascending: false });
+  const {data,error} = await supabase.rpc('turtle_puzzle_catalog',{p_room_code:roomCode});
   if (error) throw error;
   return ((data || []) as any[]).map(normalizeCustomPuzzle);
 }
@@ -414,7 +403,7 @@ export async function publishTurtleSoupResultPost(params: {
   const soupLabel = SOUP_TYPE_META[session.soup_type].label;
   const modeLabel = MODE_META[session.mode].shortLabel;
   const outcomeLabel = session.status === 'solved' ? '成功还原' : '揭晓汤底';
-  const totalPoints = session.puzzle_snapshot.key_points.length;
+  const totalPoints = session.puzzle_snapshot.point_count ?? session.puzzle_snapshot.key_points.length;
   const matchedCount = session.matched_point_ids.length;
   const elapsed = formatElapsedTime(session.started_at, session.ended_at);
 
@@ -439,31 +428,17 @@ export async function publishTurtleSoupResultPost(params: {
     created_at: new Date().toISOString(),
   };
 
-  if (broadcastFn) {
-    try {
-      broadcastFn('MOMENTS:NEW_POST', post);
-    } catch {}
-  }
-
   if (!isSupabaseConfigured) {
     // 本地演示模式下也写入 session 的 moment_post_id 防重复提交
     await patchTurtleSoupSession(session.room_code, session.id, { moment_post_id: newId });
+    broadcastFn?.('MOMENTS:NEW_POST', post);
     return post;
   }
 
-  const { error } = await supabase.from('couple_posts').insert({
-    id: newId,
-    pair_code: session.room_code,
-    author_id: authorId,
-    author_nickname: authorNickname,
-    content,
-    image_url: null,
-    mood: '🐢',
-    parent_id: null,
-    post_type: 'normal',
+  const { data, error } = await supabase.rpc('duo_publish_report', {
+    p_room:session.room_code, p_session:session.id, p_game:'turtle', p_content:content, p_meta:post.meta ?? {},
   });
-  if (error) throw error;
-
-  await patchTurtleSoupSession(session.room_code, session.id, { moment_post_id: newId });
-  return post;
+  if (error || !data?.id) throw new Error(error?.message || '战报发布失败');
+  broadcastFn?.('MOMENTS:NEW_POST', data);
+  return data as CouplePost;
 }

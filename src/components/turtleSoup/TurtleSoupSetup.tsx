@@ -14,6 +14,7 @@ import {
   User,
 } from 'lucide-react';
 import { isAIConfigured, getAIModelDisplayName } from '@/lib/ai/guessAI';
+import { isSupabaseConfigured } from '@/lib/supabase/client';
 import { generateTurtleSoupPuzzle } from '@/lib/ai/turtleSoupAI';
 import { getBuiltinPuzzlesByType } from '@/lib/data/turtleSoupPuzzles';
 import {
@@ -40,7 +41,8 @@ interface TurtleSoupSetupProps {
     puzzleSource: TurtleSoupSource;
     puzzleId: string | null;
     soupType: TurtleSoupType;
-    snapshot: TurtleSoupSnapshot;
+    snapshot?: TurtleSoupSnapshot;
+    difficulty: 1 | 2 | 3;
   }) => Promise<void>;
 }
 
@@ -54,7 +56,7 @@ export function TurtleSoupSetup({
 }: TurtleSoupSetupProps) {
   const [mode, setMode] = useState<TurtleSoupMode>('coop_ai');
   const [humanHostIsMe, setHumanHostIsMe] = useState(true);
-  const [source, setSource] = useState<TurtleSoupSource>('builtin');
+  const [source, setSource] = useState<TurtleSoupSource>(isSupabaseConfigured ? 'builtin' : 'custom');
   const [soupType, setSoupType] = useState<TurtleSoupType>('clear');
   const [difficulty, setDifficulty] = useState<1 | 2 | 3>(2);
   const [selectedBuiltinId, setSelectedBuiltinId] = useState<string>('');
@@ -84,56 +86,16 @@ export function TurtleSoupSetup({
 
     setStarting(true);
     try {
-      if (source === 'builtin') {
-        const chosen =
-          builtinList.find((p) => p.id === selectedBuiltinId) ||
-          builtinList[Math.floor(Math.random() * builtinList.length)];
-        if (!chosen) throw new Error('暂无该汤种的内置题目');
-        await onStart({
-          mode,
-          hostSlot,
-          puzzleSource: 'builtin',
-          puzzleId: chosen.id,
-          soupType: chosen.soup_type,
-          snapshot: {
-            title: chosen.title,
-            surface: chosen.surface,
-            bottom: chosen.bottom,
-            key_points: chosen.key_points,
-          },
-        });
-      } else if (source === 'custom') {
-        const chosen =
-          filteredCustomList.find((p) => p.id === selectedCustomId) || filteredCustomList[0];
-        if (!chosen) throw new Error('当前汤种下暂无自定义题目，请先新建或切换汤种');
-        await onStart({
-          mode,
-          hostSlot,
-          puzzleSource: 'custom',
-          puzzleId: chosen.id,
-          soupType: chosen.soup_type,
-          snapshot: {
-            title: chosen.title,
-            surface: chosen.surface,
-            bottom: chosen.bottom,
-            key_points: chosen.key_points,
-          },
-        });
-      } else {
-        const generated = await generateTurtleSoupPuzzle({
-          soupType,
-          difficulty,
-          pairCode: pairCode || undefined,
-        });
-        await onStart({
-          mode,
-          hostSlot,
-          puzzleSource: 'ai',
-          puzzleId: null,
-          soupType,
-          snapshot: generated,
-        });
-      }
+      const last = sessionStorage.getItem('duo_last_turtle_' + pairCode);
+      const pool = builtinList.filter(p => p.id !== last);
+      const chosen = builtinList.find(p => p.id === selectedBuiltinId) || pool[Math.floor(Math.random()*pool.length)] || builtinList[0];
+      const custom = filteredCustomList.find(p => p.id === selectedCustomId) || filteredCustomList[0];
+      if (source === 'custom' && !custom) throw new Error('请先添加自定义题');
+      const snapshot = isSupabaseConfigured ? undefined : source === 'ai'
+        ? await generateTurtleSoupPuzzle({ soupType, difficulty, pairCode }) : custom;
+      await onStart({ mode, hostSlot, puzzleSource: source, soupType, difficulty, snapshot,
+        puzzleId: source === 'builtin' ? chosen.id : source === 'custom' ? custom.id : null });
+      if (source === 'builtin') sessionStorage.setItem('duo_last_turtle_' + pairCode,chosen.id);
     } catch (err: any) {
       setError(err?.message || '开局失败，请重试');
     } finally {
@@ -272,6 +234,8 @@ export function TurtleSoupSetup({
           <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
+              disabled={!isSupabaseConfigured}
+              title={!isSupabaseConfigured ? '联网后可用内置题库' : undefined}
               onClick={() => setSource('builtin')}
               data-soup-source="builtin"
               className={`py-2 px-2 rounded-xl text-xs font-semibold border inline-flex items-center justify-center gap-1 ${
@@ -366,7 +330,7 @@ export function TurtleSoupSetup({
               >
                 {filteredCustomList.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.title}（{p.key_points.length} 个真相点）
+                  {p.title}（{p.point_count ?? p.key_points.length} 个真相点）
                   </option>
                 ))}
               </select>

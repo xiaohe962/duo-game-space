@@ -1,15 +1,4 @@
-/**
- * AI 配置读写、作用域隔离（房间共享 vs 个人本机）与 Supabase 云端同步
- *
- * 原则：
- * 1. 房间共享配置仅读写 `duo_room_ai_config_${pairCode}`，个人配置仅读写 `duo_guess_ai_config`；
- * 2. saveRoomSharedAIConfig / clearRoomAIConfig / 房间同步事件严禁覆写或误删个人配置；
- * 3. 切换至独立表 `room_ai_configs`（表未创建时平滑降级到旧 `user_status` 并 warn）；
- * 4. 所有写/删操作显式检查 Supabase 返回 error，失败抛出中文错误，不静默吞错；
- * 5. Broadcast 仅发送无密钥变更通知，杜绝 apiKey 经广播泄露；
- * 6. 远端查询成功返回 null 时主动清理本地房间缓存，根治“僵尸 Key”回魂。
- */
-
+/** 房间密钥仅在当前页面会话内缓存。本机个人密钥保留原有存储位置。 */
 import {
   supabase,
   isSupabaseConfigured,
@@ -24,6 +13,7 @@ import {
   DEFAULT_OPENAI_MODEL,
   normalizeGeminiModel,
   sanitizeApiKey,
+  validateAIBaseUrl,
 } from './types';
 import { clearGeminiModelCaches } from './geminiAdapter';
 
@@ -46,45 +36,50 @@ export function getAIConfigFingerprint(cfg: AIConfig | null | undefined): string
   ].join('|');
 }
 
-export function dispatchAIConfigUpdated(detail?: AIConfig | null): void {
-  if (typeof window === 'undefined') return;
-  window.dispatchEvent(new CustomEvent(AI_CONFIG_UPDATED_EVENT, { detail: detail ?? null }));
+export function dispatchAIConfigUpdated(): void {
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(AI_CONFIG_UPDATED_EVENT));
 }
 
 const ROOM_AI_MISSING_KEY = 'room_ai_configs';
+const roomCache = new Map<string, AIConfig>();
+const roomReads = new Map<string, Promise<AIConfig | null>>();
+const roomWrites = new Map<string, AbortController>();
+const missingTableMessage = '房间共享配置尚未初始化，请先完成数据库升级。可切到「仅存本机」使用。';
 
-function isRoomAIConfigsTableMissingError(error: any): boolean {
-  const code = String(error?.code || '');
-  const message = String(error?.message || '');
-  return (
-    code === '42P01' ||
-    code === 'PGRST205' ||
-    /room_ai_configs.*does not exist|could not find the table.*room_ai_configs/i.test(message)
-  );
-}
-
-function shouldSkipRoomAIConfigsTable(): boolean {
-  return isSchemaMissingCooldownActive(ROOM_AI_MISSING_KEY);
-}
-
-function markRoomAIConfigsTableMissing(): void {
-  const isFirst = markSchemaMissingCooldown(ROOM_AI_MISSING_KEY);
-  if (isFirst) {
-    console.warn(
-      '[AI Config] 尚未检测到 room_ai_configs 表，临时回退使用旧表 user_status（5 分钟内不再重复探测）。请尽快执行 supabase/migration_v12_room_ai_security.sql'
-    );
+export function invalidateRoomAIRequests(pairCode?: string | null): void {
+  const codes = pairCode ? [pairCode] : Array.from(new Set([
+    ...roomReads.keys(), ...roomWrites.keys(), ...roomCache.keys(),
+  ]));
+  for (const code of codes) {
+    roomReads.delete(code);
+    roomWrites.get(code)?.abort();
+    roomWrites.delete(code);
+    roomCache.delete(code);
+  }
+  if (isSupabaseConfigured && typeof window !== 'undefined') {
+    try {
+      for (const k of Object.keys(localStorage)) {
+        if (k.startsWith('duo_room_ai_config_')) localStorage.removeItem(k);
+      }
+    } catch { /* 禁用本地存储时仍允许使用当前会话 */ }
   }
 }
 
-function clearRoomAIConfigsTableMissing(): void {
-  clearSchemaMissingCooldown(ROOM_AI_MISSING_KEY);
+function checkRoomError(error: { code?: string; message?: string } | null): void {
+  if (!error) return;
+  if (error.code === '42P01' || error.code === 'PGRST205') {
+    markSchemaMissingCooldown(ROOM_AI_MISSING_KEY);
+    throw new Error(missingTableMessage);
+  }
+  throw new Error('房间共享配置同步失败，请检查登录状态与网络后重试');
 }
 
 function normalizeLoadedConfig(
   parsed: Partial<AIConfig> | null | undefined,
   scope: AIConfigScope
 ): AIConfig | null {
-  if (!parsed) return null;
+  if (!parsed || typeof parsed.apiKey !== 'string') return null;
+  try { validateAIBaseUrl(parsed.baseUrl); } catch { return null; }
   const key = sanitizeApiKey(parsed.apiKey);
   if (!key) return null;
   const rawProvider = parsed.provider;
@@ -115,7 +110,7 @@ function normalizeLoadedConfig(
 }
 
 function mapRoomConfigRow(row: any): AIConfig | null {
-  if (!row) return null;
+  if (!row || !row.owner_account_id) return null;
   return normalizeLoadedConfig(
     {
       provider: row.provider,
@@ -132,6 +127,7 @@ function mapRoomConfigRow(row: any): AIConfig | null {
 
 export function getRoomAIConfig(pairCode?: string): AIConfig | null {
   if (typeof window === 'undefined' || !pairCode) return null;
+  if (isSupabaseConfigured) return roomCache.get(pairCode) ?? null;
   try {
     const raw = localStorage.getItem(getRoomAIConfigStorageKey(pairCode));
     if (!raw) return null;
@@ -154,7 +150,7 @@ export function getPersonalAIConfig(): AIConfig | null {
 
 /**
  * 获取当前有效的 AI 配置（不再隐式读取 localStorage 中的 duo_pair_code）
- * 优先级：显式传入 pairCode 的房间共享配置 > 个人本机配置 > 环境变量
+ * 优先级：显式传入 pairCode 的房间共享配置 > 个人本机配置
  */
 export function getAIConfig(pairCode?: string): AIConfig {
   if (typeof window !== 'undefined') {
@@ -165,35 +161,6 @@ export function getAIConfig(pairCode?: string): AIConfig {
 
     const personalCfg = getPersonalAIConfig();
     if (personalCfg) return personalCfg;
-  }
-
-  const geminiEnv = sanitizeApiKey(process.env.NEXT_PUBLIC_GEMINI_API_KEY);
-  const openaiEnv = sanitizeApiKey(
-    process.env.NEXT_PUBLIC_OPENAI_API_KEY || process.env.NEXT_PUBLIC_DEEPSEEK_API_KEY
-  );
-
-  if (openaiEnv) {
-    const baseUrl = process.env.NEXT_PUBLIC_OPENAI_BASE_URL?.trim() || 'https://api.deepseek.com';
-    const isDeepSeek = baseUrl.includes('deepseek');
-    return {
-      provider: 'openai',
-      apiKey: openaiEnv,
-      baseUrl,
-      model:
-        process.env.NEXT_PUBLIC_OPENAI_MODEL?.trim() ||
-        (isDeepSeek ? 'deepseek-chat' : 'gpt-4o-mini'),
-      scope: 'personal',
-    };
-  }
-
-  if (geminiEnv) {
-    return {
-      provider: 'gemini',
-      apiKey: geminiEnv,
-      baseUrl: process.env.NEXT_PUBLIC_GEMINI_BASE_URL?.trim(),
-      model: normalizeGeminiModel(process.env.NEXT_PUBLIC_GEMINI_MODEL),
-      scope: 'personal',
-    };
   }
 
   return {
@@ -217,6 +184,7 @@ export function saveAIConfig(config: {
   if (!cleanKey || config.provider === 'none') {
     throw new Error('请输入有效的 API Key');
   }
+  validateAIBaseUrl(config.baseUrl);
   const cleaned: AIConfig = {
     provider: config.provider,
     apiKey: cleanKey,
@@ -230,7 +198,7 @@ export function saveAIConfig(config: {
   };
   localStorage.setItem(STORAGE_KEY_PERSONAL, JSON.stringify(cleaned));
   clearGeminiModelCaches();
-  dispatchAIConfigUpdated(cleaned);
+  dispatchAIConfigUpdated();
 }
 
 /**
@@ -241,45 +209,83 @@ export function applyRemoteRoomAIConfigRow(
   row: any
 ): { changed: boolean; config: AIConfig | null } {
   const cfg = mapRoomConfigRow(row);
-  if (!pairCode) return { changed: false, config: cfg };
-
-  if (!cfg) {
-    const hadLocal = clearLocalRoomAIConfig(pairCode, true);
-    return { changed: hadLocal, config: null };
+  if (!pairCode || (row && row.pair_code !== pairCode)) {
+    return { changed: false, config: null };
   }
-
-  const prev = getRoomAIConfig(pairCode);
-  const changed = getAIConfigFingerprint(prev) !== getAIConfigFingerprint(cfg);
-
-  if (typeof window !== 'undefined') {
-    localStorage.setItem(getRoomAIConfigStorageKey(pairCode), JSON.stringify(cfg));
-  }
+  roomReads.delete(pairCode);
+  if (!cfg) return { changed: clearLocalRoomAIConfig(pairCode, true), config: null };
+  const changed = getAIConfigFingerprint(getRoomAIConfig(pairCode)) !== getAIConfigFingerprint(cfg);
+  roomCache.set(pairCode, cfg);
   if (changed) {
     clearGeminiModelCaches();
-    dispatchAIConfigUpdated(cfg);
+    dispatchAIConfigUpdated();
   }
   return { changed, config: cfg };
 }
 
-/**
- * 仅清除本地房间共享配置缓存（不触碰个人配置）
- */
 export function clearLocalRoomAIConfig(pairCode: string, emitIfChanged = false): boolean {
   if (typeof window === 'undefined' || !pairCode) return false;
-  const storageKey = getRoomAIConfigStorageKey(pairCode);
-  const existed = localStorage.getItem(storageKey) !== null;
-  localStorage.removeItem(storageKey);
+  roomReads.delete(pairCode);
+  const existed = Boolean(getRoomAIConfig(pairCode));
+  roomCache.delete(pairCode);
+  if (!isSupabaseConfigured) localStorage.removeItem(getRoomAIConfigStorageKey(pairCode));
   if (!emitIfChanged || existed) {
     clearGeminiModelCaches();
-    dispatchAIConfigUpdated(null);
+    dispatchAIConfigUpdated();
   }
   return existed;
 }
 
-/**
- * 保存房间共享 AI 配置（云端写入独立表 room_ai_configs + 无密钥广播）
- * 严禁覆写个人配置 duo_guess_ai_config
- */
+async function writeRoomConfig(pairCode: string, cfg: AIConfig | null): Promise<void> {
+  if (roomWrites.has(pairCode)) throw new Error('正在同步配置，请稍候');
+  roomReads.delete(pairCode);
+  if (!isSupabaseConfigured) {
+    if (cfg) {
+      localStorage.setItem(getRoomAIConfigStorageKey(pairCode), JSON.stringify(cfg));
+      clearGeminiModelCaches();
+      dispatchAIConfigUpdated();
+    } else clearLocalRoomAIConfig(pairCode);
+    return;
+  }
+  const controller = new AbortController();
+  const { signal } = controller;
+  roomWrites.set(pairCode, controller);
+  const requireCurrent = () => {
+    if (signal.aborted) throw new Error('房间已切换，请在当前房间重新设置');
+  };
+  try {
+    clearSchemaMissingCooldown(ROOM_AI_MISSING_KEY);
+    if (!cfg) {
+      const { error } = await supabase.from('room_ai_configs').delete()
+        .eq('pair_code', pairCode).abortSignal(signal);
+      requireCurrent();
+      checkRoomError(error);
+      clearLocalRoomAIConfig(pairCode);
+      return;
+    }
+    const { data: userData, error: userError } = await supabase.auth.getUser();
+    requireCurrent();
+    if (userError || !userData?.user?.id) throw new Error('无法确认当前账号，请重新登录后保存');
+    cfg.ownerAccountId = userData.user.id;
+    const { data, error } = await supabase.from('room_ai_configs').upsert({
+      pair_code: pairCode,
+      provider: cfg.provider,
+      api_key: cfg.apiKey,
+      base_url: cfg.baseUrl || null,
+      model: cfg.model || '',
+      owner_account_id: cfg.ownerAccountId,
+      updated_by: cfg.updatedBy || null,
+      updated_at: cfg.updatedAt,
+    }, { onConflict: 'pair_code' }).select().abortSignal(signal).single();
+    requireCurrent();
+    checkRoomError(error);
+    if (!data?.owner_account_id) throw new Error('未收到保存确认，请刷新后核对配置');
+    applyRemoteRoomAIConfigRow(pairCode, data);
+  } finally {
+    if (roomWrites.get(pairCode) === controller) roomWrites.delete(pairCode);
+  }
+}
+
 export async function saveRoomSharedAIConfig(params: {
   pairCode: string;
   config: {
@@ -292,10 +298,8 @@ export async function saveRoomSharedAIConfig(params: {
   broadcastFn?: (event: string, payload?: any) => void;
 }): Promise<AIConfig> {
   const { pairCode, config, authorNickname, broadcastFn } = params;
-  if (!pairCode) {
-    saveAIConfig(config);
-    return getPersonalAIConfig()!;
-  }
+  if (!pairCode) throw new Error('未连接房间，请切换到「仅存本机」');
+  validateAIBaseUrl(config.baseUrl);
 
   const cleanKey = sanitizeApiKey(config.apiKey);
   if (!cleanKey || (config.provider !== 'gemini' && config.provider !== 'openai')) {
@@ -316,64 +320,7 @@ export async function saveRoomSharedAIConfig(params: {
     scope: 'room',
   };
 
-  if (isSupabaseConfigured) {
-    const { data: userData, error: userError } = await supabase.auth.getUser();
-    if (userError) {
-      console.warn('读取当前登录账号异常:', userError.message);
-    }
-    const ownerAccountId = userData?.user?.id || undefined;
-    cleaned.ownerAccountId = ownerAccountId;
-
-    // 用户主动保存时重置冷却，确保执行迁移脚本后立即可写入新表
-    clearRoomAIConfigsTableMissing();
-
-    const { error } = await supabase.from('room_ai_configs').upsert(
-      {
-        pair_code: pairCode,
-        provider: cleaned.provider,
-        api_key: cleaned.apiKey,
-        base_url: cleaned.baseUrl || null,
-        model: cleaned.model || '',
-        owner_account_id: ownerAccountId || null,
-        updated_by: cleaned.updatedBy || null,
-        updated_at: nowIso,
-      },
-      { onConflict: 'pair_code' }
-    );
-
-    if (error) {
-      if (isRoomAIConfigsTableMissingError(error)) {
-        markRoomAIConfigsTableMissing();
-        const { error: legacyErr } = await supabase.from('user_status').upsert({
-          user_id: `room_ai_config_${pairCode}`,
-          pair_code: pairCode,
-          status_icon: 'ai_config',
-          status_text: JSON.stringify({
-            provider: cleaned.provider,
-            apiKey: cleaned.apiKey,
-            baseUrl: cleaned.baseUrl,
-            model: cleaned.model,
-            updatedBy: cleaned.updatedBy,
-            updated_at: nowIso,
-          }),
-          updated_at: nowIso,
-        });
-        if (legacyErr) {
-          throw new Error(`保存房间共享 AI 配置失败：${legacyErr.message}`);
-        }
-      } else {
-        throw new Error(`保存房间共享 AI 配置失败：${error.message}`);
-      }
-    }
-  }
-
-  if (typeof window !== 'undefined') {
-    localStorage.setItem(getRoomAIConfigStorageKey(pairCode), JSON.stringify(cleaned));
-  }
-  clearGeminiModelCaches();
-  dispatchAIConfigUpdated(cleaned);
-
-  // 无密钥轻量广播，仅通知对端重新拉取远端配置
+  await writeRoomConfig(pairCode, cleaned);
   if (isSupabaseConfigured && broadcastFn) {
     try {
       broadcastFn('ROOM:AI_CONFIG_SYNC', {
@@ -390,163 +337,47 @@ export async function saveRoomSharedAIConfig(params: {
   return cleaned;
 }
 
-async function pullLegacyRoomAIConfig(pairCode: string): Promise<AIConfig | null> {
-  const { data: legacyData, error: legacyErr } = await supabase
-    .from('user_status')
-    .select('status_text, updated_at')
-    .eq('user_id', `room_ai_config_${pairCode}`)
-    .maybeSingle();
-
-  if (legacyErr) {
-    console.warn('拉取旧表房间共享 AI 配置异常（保留本地缓存）:', legacyErr.message);
-    return getRoomAIConfig(pairCode);
+// 同一房间合并在途读取。保存、删除、切房或收到新行后，旧读取不得回填。
+export function pullRemoteRoomAIConfig(pairCode: string): Promise<AIConfig | null> {
+  if (!pairCode || !isSupabaseConfigured || roomWrites.has(pairCode)) {
+    return Promise.resolve(getRoomAIConfig(pairCode));
   }
-
-  if (!legacyData?.status_text) {
-    clearLocalRoomAIConfig(pairCode, true);
-    return null;
-  }
-
-  let parsed: any = null;
-  try {
-    parsed = JSON.parse(legacyData.status_text);
-  } catch {
-    parsed = null;
-  }
-  const cfg = normalizeLoadedConfig(
-    parsed
-      ? {
-          ...parsed,
-          updatedAt: parsed.updatedAt || parsed.updated_at || legacyData.updated_at,
-        }
-      : null,
-    'room'
-  );
-  if (!cfg) {
-    clearLocalRoomAIConfig(pairCode, true);
-    return null;
-  }
-  const prev = getRoomAIConfig(pairCode);
-  const changed = getAIConfigFingerprint(prev) !== getAIConfigFingerprint(cfg);
-  if (typeof window !== 'undefined') {
-    localStorage.setItem(getRoomAIConfigStorageKey(pairCode), JSON.stringify(cfg));
-  }
-  if (changed) {
-    clearGeminiModelCaches();
-    dispatchAIConfigUpdated(cfg);
-  }
-  return cfg;
-}
-
-/**
- * 从云端拉取房间共享 AI 配置（查询成功且 data === null 时主动清理本地缓存，根治僵尸 Key）
- */
-export async function pullRemoteRoomAIConfig(pairCode: string): Promise<AIConfig | null> {
-  if (!pairCode || !isSupabaseConfigured) return getRoomAIConfig(pairCode);
-
-  try {
-    if (shouldSkipRoomAIConfigsTable()) {
-      return await pullLegacyRoomAIConfig(pairCode);
-    }
-
-    const { data, error } = await supabase
-      .from('room_ai_configs')
-      .select('pair_code, provider, api_key, base_url, model, owner_account_id, updated_by, updated_at')
-      .eq('pair_code', pairCode)
-      .maybeSingle();
-
-    if (error) {
-      if (isRoomAIConfigsTableMissingError(error)) {
-        markRoomAIConfigsTableMissing();
-        return await pullLegacyRoomAIConfig(pairCode);
+  if (isSchemaMissingCooldownActive(ROOM_AI_MISSING_KEY)) return Promise.resolve(null);
+  const existing = roomReads.get(pairCode);
+  if (existing) return existing;
+  const request: Promise<AIConfig | null> = Promise.resolve().then(async () => {
+    try {
+      if (roomReads.get(pairCode) !== request) return getRoomAIConfig(pairCode);
+      const { data, error } = await supabase.from('room_ai_configs')
+        .select('pair_code, provider, api_key, base_url, model, owner_account_id, updated_by, updated_at')
+        .eq('pair_code', pairCode).maybeSingle();
+      if (roomReads.get(pairCode) !== request) return getRoomAIConfig(pairCode);
+      checkRoomError(error);
+      return applyRemoteRoomAIConfigRow(pairCode, data).config;
+    } catch {
+      if (roomReads.get(pairCode) === request && isSchemaMissingCooldownActive(ROOM_AI_MISSING_KEY)) {
+        clearLocalRoomAIConfig(pairCode, true);
+        console.warn(missingTableMessage);
       }
-
-      console.warn('拉取房间共享 AI 配置异常（保留本地缓存）:', error.message);
       return getRoomAIConfig(pairCode);
+    } finally {
+      if (roomReads.get(pairCode) === request) roomReads.delete(pairCode);
     }
-
-    if (!data) {
-      clearLocalRoomAIConfig(pairCode, true);
-      return null;
-    }
-
-    const cfg = mapRoomConfigRow(data);
-    if (!cfg) {
-      clearLocalRoomAIConfig(pairCode, true);
-      return null;
-    }
-
-    const prev = getRoomAIConfig(pairCode);
-    const changed = getAIConfigFingerprint(prev) !== getAIConfigFingerprint(cfg);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem(getRoomAIConfigStorageKey(pairCode), JSON.stringify(cfg));
-    }
-    if (changed) {
-      clearGeminiModelCaches();
-      dispatchAIConfigUpdated(cfg);
-    }
-    return cfg;
-  } catch (err) {
-    console.warn('拉取房间共享 AI 配置异常（保留本地缓存）:', err);
-    return getRoomAIConfig(pairCode);
-  }
+  });
+  roomReads.set(pairCode, request);
+  return request;
 }
 
-/**
- * 清除房间共享配置（传入 pairCode 时绝不误删个人本机配置）
- */
 export async function clearRoomAIConfig(
   pairCode?: string,
   broadcastFn?: (event: string, payload?: any) => void
 ): Promise<void> {
-  if (!pairCode) {
-    clearPersonalAIConfig();
-    return;
-  }
-
-  if (isSupabaseConfigured) {
-    const deleteLegacy = async () => {
-      const { error: legacyErr } = await supabase
-        .from('user_status')
-        .delete()
-        .eq('user_id', `room_ai_config_${pairCode}`);
-      if (legacyErr) {
-        throw new Error(`清除房间共享 AI 配置失败：${legacyErr.message}`);
-      }
-    };
-
-    // 用户主动清除时重置冷却，确保执行迁移脚本后立即可清理新表
-    clearRoomAIConfigsTableMissing();
-
-    const { error } = await supabase
-      .from('room_ai_configs')
-      .delete()
-      .eq('pair_code', pairCode);
-
-    if (error) {
-      if (isRoomAIConfigsTableMissingError(error)) {
-        markRoomAIConfigsTableMissing();
-        await deleteLegacy();
-      } else {
-        throw new Error(`清除房间共享 AI 配置失败：${error.message}`);
-      }
-    }
-  }
-
-  if (typeof window !== 'undefined') {
-    localStorage.removeItem(getRoomAIConfigStorageKey(pairCode));
-  }
-  clearGeminiModelCaches();
-  dispatchAIConfigUpdated(null);
-
+  if (!pairCode) throw new Error('未连接房间，请重新连接后再清除配置');
+  await writeRoomConfig(pairCode, null);
   if (isSupabaseConfigured && broadcastFn) {
-    try {
-      broadcastFn('ROOM:AI_CONFIG_CLEAR', {
-        pairCode,
-        action: 'cleared',
-        updatedAt: new Date().toISOString(),
-      });
-    } catch {}
+    broadcastFn('ROOM:AI_CONFIG_CLEAR', {
+      pairCode, action: 'cleared', updatedAt: new Date().toISOString(),
+    });
   }
 }
 
@@ -554,7 +385,7 @@ export function clearPersonalAIConfig(): void {
   if (typeof window === 'undefined') return;
   localStorage.removeItem(STORAGE_KEY_PERSONAL);
   clearGeminiModelCaches();
-  dispatchAIConfigUpdated(null);
+  dispatchAIConfigUpdated();
 }
 
 export function clearAIConfig(): void {

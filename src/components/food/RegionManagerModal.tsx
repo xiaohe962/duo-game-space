@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { WORLD_COUNTRY_NAME_MAP, WORLD_COUNTRY_OPTIONS } from '@/lib/food/constants';
 import { countDishesInOverseasRegion } from '@/lib/food/regions';
-import type { FoodDishRegion, FoodOverseasRegion } from '@/lib/food/types';
+import type { FoodShop, FoodDishRegion, FoodOverseasRegion } from '@/lib/food/types';
 import { BottomSheetModal } from './BottomSheetModal';
 
 interface RegionManagerModalProps {
@@ -20,8 +20,9 @@ interface RegionManagerModalProps {
   onClose: () => void;
   overseasRegions: FoodOverseasRegion[];
   dishRegions: FoodDishRegion[];
-  onSaveRegion: (params: { id?: string; name: string; country_codes: string[] }) => Promise<void>;
-  onDeleteRegion: (regionId: string, transferToRegionId?: string) => Promise<void>;
+  shops: FoodShop[];
+  onSaveRegion: (params: { id?: string; expected?: string; name: string; country_codes: string[] }) => Promise<void>;
+  onDeleteRegion: (regionId: string, expected: string, transferToRegionId?: string) => Promise<void>;
 }
 
 export function RegionManagerModal({
@@ -29,10 +30,12 @@ export function RegionManagerModal({
   onClose,
   overseasRegions,
   dishRegions,
+  shops,
   onSaveRegion,
   onDeleteRegion,
 }: RegionManagerModalProps) {
   const [editingId, setEditingId] = useState<string | 'new' | null>(null);
+  const [version, setVersion] = useState<string>();
   const [name, setName] = useState('');
   const [selectedCodes, setSelectedCodes] = useState<string[]>([]);
   const [countrySearch, setCountrySearch] = useState('');
@@ -81,6 +84,7 @@ export function RegionManagerModal({
 
   const startCreate = () => {
     setEditingId('new');
+    setVersion(undefined);
     setName('');
     setSelectedCodes([]);
     setCountrySearch('');
@@ -89,6 +93,7 @@ export function RegionManagerModal({
 
   const startEdit = (r: FoodOverseasRegion) => {
     setEditingId(r.id);
+    setVersion(r.updated_at);
     setName(r.name);
     setSelectedCodes((r.country_codes || []).map((c) => String(c).padStart(3, '0')));
     setCountrySearch('');
@@ -119,6 +124,7 @@ export function RegionManagerModal({
     setSaving(true);
     try {
       await onSaveRegion({
+        expected: version,
         id: editingId === 'new' || !editingId ? undefined : editingId,
         name: cleanName,
         country_codes: selectedCodes,
@@ -133,15 +139,14 @@ export function RegionManagerModal({
 
   const handleConfirmDelete = async () => {
     if (!deletingRegion) return;
-    const dishCount = countDishesInOverseasRegion(deletingRegion.id, dishRegions);
-    if (dishCount > 0 && !transferTargetId) {
-      setError('请先选择目标大区，再转移菜品并删除');
+    if (needsTransfer && !transferTargetId) {
+      setError('请先选择目标大区，再转移关联并删除');
       return;
     }
     setSaving(true);
     setError(null);
     try {
-      await onDeleteRegion(deletingRegion.id, dishCount > 0 ? transferTargetId : undefined);
+      await onDeleteRegion(deletingRegion.id, deletingRegion.updated_at, needsTransfer ? transferTargetId : undefined);
       setDeletingRegion(null);
       setTransferTargetId('');
     } catch (err: any) {
@@ -154,6 +159,8 @@ export function RegionManagerModal({
   const deletingDishCount = deletingRegion
     ? countDishesInOverseasRegion(deletingRegion.id, dishRegions)
     : 0;
+  const deletingShopCount = deletingRegion ? shops.filter((s) => s.region_key === 'ov:' + deletingRegion.id).length : 0;
+  const needsTransfer = deletingDishCount + deletingShopCount > 0;
   const availableTargets = deletingRegion
     ? overseasRegions.filter((r) => r.id !== deletingRegion.id)
     : [];
@@ -223,11 +230,11 @@ export function RegionManagerModal({
             </button>
             <button
               type="button"
-              disabled={saving || (deletingDishCount > 0 && !transferTargetId)}
+              disabled={saving || (needsTransfer && !transferTargetId)}
               onClick={handleConfirmDelete}
               className="flex-[2] py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300 text-white text-xs font-bold"
             >
-              {saving ? '处理中...' : deletingDishCount > 0 ? '转移菜品并删除' : '确认删除'}
+              {saving ? '处理中...' : needsTransfer ? '转移关联并删除' : '确认删除'}
             </button>
           </div>
         ) : (
@@ -308,9 +315,9 @@ export function RegionManagerModal({
             <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
             <div className="space-y-1">
               <h3 className="text-sm font-bold">删除大区「{deletingRegion.name}」</h3>
-              {deletingDishCount > 0 ? (
+              {needsTransfer ? (
                 <p className="text-xs leading-relaxed">
-                  该大区下仍有 <strong>{deletingDishCount}</strong> 道关联菜品，禁止直接删除。请选择一个目标大区，一键转移全部菜品关联后再执行删除。
+                  该大区下仍有 <strong>{deletingDishCount}</strong> 道菜品和 <strong>{deletingShopCount}</strong> 家店铺。请选择目标大区，转移全部关联后再删除。
                 </p>
               ) : (
                 <p className="text-xs leading-relaxed">
@@ -320,7 +327,7 @@ export function RegionManagerModal({
             </div>
           </div>
 
-          {deletingDishCount > 0 && (
+          {needsTransfer && (
             <div className="space-y-1">
               <label className="block text-xs font-semibold text-rose-900">转移至目标大区</label>
               <select

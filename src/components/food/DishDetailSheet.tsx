@@ -30,10 +30,10 @@ interface DishDetailSheetProps {
   overseasRegions: FoodOverseasRegion[];
   onClose: () => void;
   onEditDish: (dish: EnrichedDish) => void;
-  onDeleteDish: (dishId: string) => Promise<void>;
+  onDeleteDish: (dishId: string, expected: string) => Promise<void>;
   onAddShop: (dish: EnrichedDish) => void;
   onEditShop: (dish: EnrichedDish, shop: FoodShop) => void;
-  onDeleteShop: (shopId: string) => Promise<void>;
+  onDeleteShop: (shop: FoodShop) => Promise<void>;
   onChangeShopStatus: (shop: FoodShop, nextStatus: ShopStatus) => void;
 }
 
@@ -48,7 +48,8 @@ export function DishDetailSheet({
   onDeleteShop,
   onChangeShopStatus,
 }: DishDetailSheetProps) {
-  const [confirmDeleteDish, setConfirmDeleteDish] = useState(false);
+  const [deleteVersion, setDeleteVersion] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState('');
   const [deletingShop, setDeletingShop] = useState<FoodShop | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -58,11 +59,17 @@ export function DishDetailSheet({
   const safeGuideUrl = isValidHttpUrl(dish.guide_url) ? dish.guide_url!.trim() : null;
 
   const handleConfirmDeleteDish = async () => {
+    if (!deleteVersion || busy) return;
+    setDeleteError('');
     setBusy(true);
     try {
-      await onDeleteDish(dish.id);
-      setConfirmDeleteDish(false);
+      await onDeleteDish(dish.id, deleteVersion);
+      setDeleteVersion(null);
       onClose();
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : '删除失败，请稍后重试');
+      setDeleteVersion(null);
+      setDeletingShop(null);
     } finally {
       setBusy(false);
     }
@@ -70,9 +77,14 @@ export function DishDetailSheet({
 
   const handleConfirmDeleteShop = async () => {
     if (!deletingShop) return;
+    setDeleteError('');
     setBusy(true);
     try {
-      await onDeleteShop(deletingShop.id);
+      await onDeleteShop(deletingShop);
+      setDeletingShop(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : '删除失败，请稍后重试');
+      setDeleteVersion(null);
       setDeletingShop(null);
     } finally {
       setBusy(false);
@@ -99,7 +111,7 @@ export function DishDetailSheet({
             </button>
             <button
               type="button"
-              onClick={() => setConfirmDeleteDish(true)}
+              onClick={() => setDeleteVersion(dish.updated_at)}
               data-testid="dish-delete-trigger"
               className="w-8 h-8 rounded-full bg-white hover:bg-rose-50 border border-[#CAD4EE] hover:border-rose-200 text-rose-500 flex items-center justify-center"
               title="删除菜品"
@@ -320,15 +332,16 @@ export function DishDetailSheet({
             </div>
           )}
         </div>
+        {deleteError && <p role="alert" className="text-xs text-rose-700">{deleteError}</p>}
       </BottomSheetModal>
 
       <ConfirmDialog
-        isOpen={confirmDeleteDish}
+        isOpen={Boolean(deleteVersion)}
         title={`删除菜品「${dish.name}」？`}
         description={`将同步删除该菜品下的 ${dish.shops.length} 家推荐店铺，删除后不可恢复。`}
         confirmText="确认删除"
         loading={busy}
-        onCancel={() => setConfirmDeleteDish(false)}
+        onCancel={() => setDeleteVersion(null)}
         onConfirm={handleConfirmDeleteDish}
       />
 

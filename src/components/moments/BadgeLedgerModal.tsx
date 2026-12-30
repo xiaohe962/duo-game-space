@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AssetType, BadgeBalance, BadgeLog, BadgeType, LegacyBadgeType } from '@/lib/types';
 import { X, Wallet, Plus, Sparkles, Send, AlertCircle } from 'lucide-react';
 import confetti from 'canvas-confetti';
@@ -150,11 +150,11 @@ export function formatAssetCount(value: number, type: string, compact = false): 
 
   if (type === 'meow_coin' && compact) {
     if (abs >= 1000000) {
-      const m = (abs / 1000000).toFixed(abs % 1000000 === 0 ? 0 : 2).replace(/\.?0+$/, '');
+      const m = Number((abs / 1000000).toFixed(2));
       return `${sign}${m}m`;
     }
     if (abs >= 1000) {
-      const k = (abs / 1000).toFixed(abs % 1000 === 0 ? 0 : 2).replace(/\.?0+$/, '');
+      const k = Number((abs / 1000).toFixed(2));
       return `${sign}${k}k`;
     }
   }
@@ -166,14 +166,10 @@ export function formatAssetCount(value: number, type: string, compact = false): 
 export function isSameUserInRoom(storedUserId: string | undefined | null, targetUserId: string | undefined | null): boolean {
   if (!storedUserId || !targetUserId) return false;
   if (storedUserId === targetUserId) return true;
-  const getRole = (uid: string): 'host' | 'guest' | null => {
-    if (uid === 'host' || uid.endsWith('_host') || uid.includes('host')) return 'host';
-    if (uid === 'guest' || uid.endsWith('_guest') || uid.includes('guest')) return 'guest';
-    return null;
-  };
-  const storedRole = getRole(storedUserId);
-  const targetRole = getRole(targetUserId);
-  return storedRole !== null && storedRole === targetRole;
+  const legacyRole = /^(host|guest)$/;
+  const slot = /^pair_[0-9]{4}_(host|guest)$/;
+  if (legacyRole.test(storedUserId)) return slot.exec(targetUserId)?.[1] === storedUserId;
+  return legacyRole.test(targetUserId) && slot.exec(storedUserId)?.[1] === targetUserId;
 }
 
 interface BadgeLedgerModalProps {
@@ -186,6 +182,9 @@ interface BadgeLedgerModalProps {
   partnerUserId: string;
   balances: BadgeBalance[];
   logs: BadgeLog[];
+  moreLogs: boolean;
+  loadingLogs: boolean;
+  loadOlderLogs: () => Promise<void>;
   onAddBadge: (
     receiverId: string,
     receiverNickname: string,
@@ -208,6 +207,9 @@ export default function BadgeLedgerModal({
   partnerUserId,
   balances,
   logs,
+  loadingLogs,
+  moreLogs,
+  loadOlderLogs,
   onAddBadge,
   prefilledPostId,
   defaultTab,
@@ -219,10 +221,13 @@ export default function BadgeLedgerModal({
   const [deltaInput, setDeltaInput] = useState<string>('0');
   const [reason, setReason] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const [adjustError, setAdjustError] = useState<string | null>(null);
 
   // 每次打开弹窗时同步初始视图与资产类型，防止残留上一次的状态
   useEffect(() => {
     if (!isOpen) return;
+    setAdjustError(null);
     const initialAsset: AssetType = defaultAssetType ?? 'meow_coin';
     const initialTab: LedgerTab = defaultTab ?? (prefilledPostId ? 'adjust' : 'balances');
     setSelectedAsset(initialAsset);
@@ -253,6 +258,7 @@ export default function BadgeLedgerModal({
     ? Math.max(-activeCfg.maxAmount, Math.min(activeCfg.maxAmount, rawParsed))
     : 0;
   const willClampToZero = numericDelta < 0 && Math.abs(numericDelta) > targetCurrentBalance;
+  const expectedDelta = Math.max(-targetCurrentBalance, numericDelta);
 
   const handleSelectAsset = (type: AssetType) => {
     setSelectedAsset(type);
@@ -287,7 +293,9 @@ export default function BadgeLedgerModal({
 
   const handleAdjustSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (numericDelta === 0) return;
+    if (submittingRef.current || expectedDelta === 0) return;
+    submittingRef.current = true;
+    setAdjustError(null);
     const finalDelta = numericDelta;
     const finalReason = reason.trim() || (finalDelta > 0 ? '发放' : '扣除');
 
@@ -305,17 +313,18 @@ export default function BadgeLedgerModal({
         prefilledPostId || undefined
       );
 
-      confetti({ particleCount: 50, spread: 60, origin: { y: 0.5 } });
-      if (typeof navigator !== 'undefined' && navigator.vibrate) {
-        navigator.vibrate([30, 50, 30]);
-      }
-
       setReason('');
       setDeltaInput('0');
       setTab('logs');
+      // 动效不可用时仍应确认记账成功，避免用户重试。
+      try {
+        confetti({ particleCount: 50, spread: 60, origin: { y: 0.5 } });
+        navigator.vibrate?.([30, 50, 30]);
+      } catch { /* 浏览器可能禁用振动或动画 */ }
     } catch (err) {
-      console.error('更新资产失败:', err);
+      setAdjustError(err instanceof Error ? err.message : '记账未确认，请重试');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -337,6 +346,7 @@ export default function BadgeLedgerModal({
           </div>
           <button
             onClick={onClose}
+            disabled={submitting}
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-[#EEF3FD] transition-colors"
             aria-label="关闭"
           >
@@ -364,7 +374,7 @@ export default function BadgeLedgerModal({
                 : 'text-slate-600 hover:text-[#2C3345]'
             }`}
           >
-            流水 ({logs.length})
+            流水 ({logs.length}{moreLogs && '+'})
           </button>
           <button
             onClick={() => setTab('adjust')}
@@ -379,6 +389,7 @@ export default function BadgeLedgerModal({
           </button>
         </div>
 
+        {adjustError && <p role="alert" className="px-4 py-2 text-rose-700 bg-rose-50 text-sm">{adjustError}</p>}
         {/* 内容主体 */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {/* 视图 1：双方持有资产看板 */}
@@ -537,6 +548,19 @@ export default function BadgeLedgerModal({
                   );
                 })
               )}
+              {moreLogs && (
+                <button
+                  type="button"
+                  disabled={loadingLogs}
+                  className="w-full py-3 text-sm text-slate-700 disabled:opacity-60"
+                  onClick={() => {
+                    setAdjustError(null);
+                    void loadOlderLogs().catch(() => setAdjustError('流水加载失败，请重试'));
+                  }}
+                >
+                  {loadingLogs ? '正在加载…' : '加载更多流水'}
+                </button>
+              )}
             </div>
           )}
 
@@ -683,7 +707,7 @@ export default function BadgeLedgerModal({
 
               <button
                 type="submit"
-                disabled={submitting || numericDelta === 0}
+                disabled={submitting || expectedDelta === 0}
                 className="w-full py-2.5 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-slate-300 text-white text-xs font-bold shadow-md transition-all flex items-center justify-center gap-1.5 active:scale-98"
               >
                 <Send className="w-3.5 h-3.5" />
@@ -692,9 +716,11 @@ export default function BadgeLedgerModal({
                     ? '提交中...'
                     : numericDelta === 0
                     ? '请输入非零数量'
-                    : numericDelta > 0
+                    : expectedDelta === 0
+                          ? '余额为零，无法扣除'
+                          : numericDelta > 0
                     ? `确认发放 +${formatAssetCount(numericDelta, selectedAsset, false)} ${activeCfg.name}`
-                    : `确认扣除 -${formatAssetCount(Math.abs(numericDelta), selectedAsset, false)} ${activeCfg.name}`}
+                    : `确认扣除 -${formatAssetCount(Math.abs(expectedDelta), selectedAsset, false)} ${activeCfg.name}`}
                 </span>
               </button>
             </form>

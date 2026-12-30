@@ -23,6 +23,7 @@ import {
   fetchTextWithTimeout,
   isUserAbortError,
   sanitizeApiKey,
+  validateAIBaseUrl,
   sleepMs,
 } from './types';
 
@@ -32,6 +33,7 @@ export interface NormalizedOpenAIEndpoint {
 }
 
 export function normalizeOpenAIEndpoint(raw?: string): NormalizedOpenAIEndpoint {
+  validateAIBaseUrl(raw);
   const trimmed = (raw || '').trim().replace(/\/+$/, '');
   if (!trimmed) {
     return { primary: `${DEFAULT_OPENAI_BASE_URL}/chat/completions` };
@@ -146,10 +148,11 @@ export async function callOpenAI(params: CallOpenAIParams): Promise<LLMCallResul
   const endpointInfo = normalizeOpenAIEndpoint(params.baseUrl);
   const baseTimeout = params.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
   const effectiveTimeoutMs = reasoning ? Math.max(baseTimeout, 30000) : baseTimeout;
+  const deadline = Date.now() + effectiveTimeoutMs;
   const rawMaxTokens = params.maxTokens ?? 512;
   const effectiveMaxTokens = reasoning
     ? Math.max(rawMaxTokens * 4, 2048)
-    : Math.max(rawMaxTokens, 512);
+    : rawMaxTokens;
 
   let endpoint = endpointInfo.primary;
   let triedEndpointFallback = false;
@@ -189,6 +192,8 @@ export async function callOpenAI(params: CallOpenAIParams): Promise<LLMCallResul
   };
 
   for (let attempt = 0; attempt < 6; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining < 500) throw new RequestTimeoutError(effectiveTimeoutMs);
     let res: { status: number; ok: boolean; text: string };
     try {
       res = await fetchTextWithTimeout(
@@ -201,7 +206,7 @@ export async function callOpenAI(params: CallOpenAIParams): Promise<LLMCallResul
           },
           body: buildBody(),
         },
-        effectiveTimeoutMs,
+        remaining,
         params.signal
       );
     } catch (err) {
@@ -242,8 +247,8 @@ export async function callOpenAI(params: CallOpenAIParams): Promise<LLMCallResul
       }
 
       if (
-        !triedTransientRetry &&
-        (res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504)
+        !triedTransientRetry && deadline - Date.now() > 1500 &&
+        (res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504)
       ) {
         triedTransientRetry = true;
         await sleepMs(700, params.signal);
@@ -295,7 +300,10 @@ export async function listOpenAIModels(params: {
   let target = endpoints.primary;
   let triedFallback = false;
 
+  const deadline = Date.now() + DEFAULT_MODEL_LIST_TIMEOUT_MS;
   for (let i = 0; i < 2; i++) {
+    const remaining = deadline - Date.now();
+    if (remaining < 500) throw new RequestTimeoutError(DEFAULT_MODEL_LIST_TIMEOUT_MS);
     const res = await fetchTextWithTimeout(
       target,
       {
@@ -304,7 +312,7 @@ export async function listOpenAIModels(params: {
           Authorization: `Bearer ${apiKey}`,
         },
       },
-      DEFAULT_MODEL_LIST_TIMEOUT_MS,
+      remaining,
       params.signal
     );
 

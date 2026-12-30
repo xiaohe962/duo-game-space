@@ -16,7 +16,8 @@ import {
   GuessRecord,
   AnswerType,
 } from '@/lib/types';
-import { supabase, isSupabaseConfigured, createUuid, isValidUuid } from '@/lib/supabase/client';
+import { isSupabaseConfigured, createUuid } from '@/lib/supabase/client';
+import { olderRound, playGame, type GameAction, type GuessState } from '@/lib/wordGames';
 import { soundEffects } from '@/lib/audio/sound';
 import confetti from 'canvas-confetti';
 import {
@@ -189,420 +190,154 @@ export default function GuessPage() {
   const selectedThemeRef = useRef(selectedTheme);
   selectedThemeRef.current = selectedTheme;
   // 状态帧单调递增逻辑版本号，防止弱网乱序到达的旧帧覆盖最新问答
-  const revRef = useRef<number>(0);
-  const dbSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionRef = useRef<GuessSession | null>(null);
-  sessionRef.current = session;
-  // 防护本端刚完成选词后的瞬态陈旧 DB 回声把 secret_word 覆写回 null
-  const recentLocalSelectRef = useRef<{ sessionId: string; secretWord: string; until: number } | null>(null);
+  const busy = useRef(false);
+  const [syncError, setSyncError] = useState('');
+  const roomRef = useRef(pairCode);
+  roomRef.current = pairCode;
+  const loadSequence = useRef(0);
+
+  const applyState = useCallback(({session: next, questions: qs, records: rs}: GuessState) => {
+    const prev = sessionRef.current;
+    if (roomRef.current !== next.pair_code || olderRound(next, prev)) return;
+    if (prev?.id !== next.id || prev.master_id !== next.master_id) {
+      resetRoundAIState();
+      setQuestionInput('');
+      setCustomWord('');
+      setGuessInput('');
+      setCandidateWords(getRandomWords(4, selectedThemeRef.current));
+    } else if (next.status === 'settled' && prev.status === 'playing' && next.result === 'guessed') {
+      soundEffects.playVictory();
+      confetti({ particleCount: 120, spread: 80, origin: { y: 0.6 } });
+    } else if (next.revision !== prev.revision) soundEffects.playDing();
+    sessionRef.current = next;
+    setSession(next);
+    setQuestions(qs);
+    setRecords(rs);
+    setLoading(false);
+  }, [resetRoundAIState]);
 
   const initOrFetchSession = useCallback(async () => {
     if (!pairCode) return;
-
-    if (!isSupabaseConfigured) {
-      const localWords = getRandomWords(4, selectedThemeRef.current);
-      setCandidateWords(localWords);
-      const mockSession: GuessSession = {
-        id: 'mock-guess-session',
-        pair_code: pairCode,
-        round_number: 1,
-        status: 'word_selection',
-        master_id: hostId,
-        guesser_id: guestId,
-        theme: selectedThemeRef.current,
-        secret_word: null,
-        secret_word_category: null,
-        secret_word_note: null,
-        questions_count: 0,
-        wrong_guesses_count: 0,
-        result: null,
-        created_at: new Date().toISOString(),
-        ended_at: null,
-      };
-      setSession(mockSession);
-      setLoading(false);
-      return;
-    }
-
+    const seq = ++loadSequence.current;
     try {
-      const { data: activeSession } = await supabase
-        .from('guess_sessions')
-        .select('*')
-        .eq('pair_code', pairCode)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      if (activeSession) {
-        const isRecognizedMaster =
-          activeSession.master_id === hostId ||
-          activeSession.master_id === guestId ||
-          activeSession.master_id.includes('host') ||
-          activeSession.master_id.includes('guest');
-
-        let sessionObj = activeSession as GuessSession;
-        if (!isRecognizedMaster && activeSession.status === 'word_selection') {
-          sessionObj = {
-            ...sessionObj,
-            master_id: hostId,
-            guesser_id: guestId,
-          };
-          supabase
-            .from('guess_sessions')
-            .update({ master_id: hostId, guesser_id: guestId })
-            .eq('id', activeSession.id);
+      if (!isSupabaseConfigured) {
+        if (sessionRef.current?.pair_code !== pairCode) {
+          applyState({session: {
+            id: createUuid(), pair_code: pairCode, round_number: 1, status: 'word_selection',
+            master_id: hostId, guesser_id: guestId, theme: selectedThemeRef.current,
+            secret_word: null, secret_word_category: null, secret_word_note: null,
+            questions_count: 0, wrong_guesses_count: 0, result: null,
+            created_at: new Date().toISOString(), ended_at: null,
+          }, questions: [], records: []});
         }
-
-        const guard = recentLocalSelectRef.current;
-        if (
-          guard &&
-          guard.sessionId === sessionObj.id &&
-          guard.until > Date.now() &&
-          !sessionObj.secret_word &&
-          sessionObj.status === 'word_selection'
-        ) {
-          sessionObj = {
-            ...sessionObj,
-            status: 'playing',
-            secret_word: guard.secretWord,
-          };
-        }
-        setSession(sessionObj);
-        const sessionTs = new Date(
-          (sessionObj as any).updated_at || sessionObj.created_at || Date.now()
-        ).getTime();
-        if (!Number.isNaN(sessionTs)) {
-          revRef.current = Math.max(revRef.current, sessionTs);
-        }
-
-        // 并发查询问题与猜词记录，消除串行瀑布流
-        const [qRes, rRes] = await Promise.all([
-          supabase
-            .from('guess_questions')
-            .select('*')
-            .eq('session_id', activeSession.id)
-            .order('question_number', { ascending: true }),
-          supabase
-            .from('guess_records')
-            .select('*')
-            .eq('session_id', activeSession.id)
-            .order('created_at', { ascending: true }),
-        ]);
-
-        setQuestions((qRes.data as GuessQuestion[]) || []);
-        setRecords((rRes.data as GuessRecord[]) || []);
-      } else {
-        const { data: newSession } = await supabase
-          .from('guess_sessions')
-          .insert({
-            pair_code: pairCode,
-            round_number: 1,
-            status: 'word_selection',
-            master_id: hostId,
-            guesser_id: guestId,
-            theme: selectedThemeRef.current,
-          })
-          .select()
-          .single();
-
-        if (newSession) {
-          setSession(newSession as GuessSession);
-          const createdTs = new Date(
-            (newSession as any).updated_at || newSession.created_at || Date.now()
-          ).getTime();
-          if (!Number.isNaN(createdTs)) {
-            revRef.current = Math.max(revRef.current, createdTs);
-          }
-        }
+        return;
       }
-    } catch (e) {
-      console.error('拉取 GuessWhat 会话失败:', e);
+      const state = await playGame('guess', pairCode, null, 'load', {theme: selectedThemeRef.current});
+      if (seq === loadSequence.current) applyState(state);
+    } catch (err) {
+      if (seq === loadSequence.current) setSyncError(err instanceof Error ? err.message : '读取对局失败');
     } finally {
-      setLoading(false);
+      if (seq === loadSequence.current) setLoading(false);
     }
-  }, [pairCode, hostId, guestId]);
+  }, [pairCode, hostId, guestId, applyState]);
 
   useEffect(() => {
-    initOrFetchSession();
+    void initOrFetchSession();
+    return () => { loadSequence.current++; };
   }, [initOrFetchSession, reconnectTick]);
 
-  useEffect(() => {
-    setCandidateWords(getRandomWords(4, selectedTheme));
-  }, [selectedTheme]);
-
-  // 订阅全局单频道 GUESS:STATE_UPDATE（支持单调版本号 rev 防乱序与增量按 id 幂等合并）
+  // One lightweight revision notice per change. Only the RPC can return the private word.
   useEffect(() => {
     if (!pairCode) return;
-
-    const unsub = onBroadcast('GUESS:STATE_UPDATE', (payload: {
-      rev?: number;
-      session?: GuessSession | null;
-      question?: GuessQuestion;
-      deletedQuestionId?: string;
-      record?: GuessRecord;
-      reset?: boolean;
-      sound?: 'ding' | 'victory';
-    }) => {
-      if (!payload) return;
-      if (payload.reset) {
-        revRef.current = Math.max(
-          revRef.current,
-          typeof payload.rev === 'number' ? payload.rev : Date.now()
-        );
-      } else if (typeof payload.rev === 'number') {
-        if (payload.rev <= revRef.current) return;
-        revRef.current = payload.rev;
-      }
-      if (payload.session) {
-        const incoming = payload.session;
-        setSession((prev) => {
-          if (
-            !payload.reset &&
-            incoming.status === 'playing' &&
-            !incoming.secret_word &&
-            prev?.id === incoming.id &&
-            prev?.secret_word
-          ) {
-            return { ...incoming, secret_word: prev.secret_word };
-          }
-          return incoming;
-        });
-      }
-      if (payload.reset) {
-        recentLocalSelectRef.current = null;
-        setQuestions([]);
-        setRecords([]);
-        setCustomWord('');
-        setQuestionInput('');
-        setGuessInput('');
-        resetRoundAIState();
-      }
-      if (payload.deletedQuestionId) {
-        const delId = payload.deletedQuestionId;
-        factCheckAbortsRef.current[delId]?.abort();
-        delete factCheckAbortsRef.current[delId];
-        setQuestions((prev) => prev.filter((q) => q.id !== delId));
-        setFactChecks((prev) => {
-          if (!(delId in prev)) return prev;
-          const next = { ...prev };
-          delete next[delId];
-          return next;
-        });
-      }
-      if (payload.question) {
-        const incomingQ = payload.question;
-        setQuestions((prev) => {
-          const idx = prev.findIndex((q) => q.id === incomingQ.id);
-          if (idx >= 0) {
-            const next = [...prev];
-            next[idx] = incomingQ;
-            return next;
-          }
-          return [...prev, incomingQ].sort((a, b) => a.question_number - b.question_number);
-        });
-      }
-      if (payload.record) {
-        const incomingR = payload.record;
-        setRecords((prev) => {
-          if (prev.some((r) => r.id === incomingR.id)) return prev;
-          return [...prev, incomingR];
-        });
-      }
-
-      if (payload.sound === 'ding') soundEffects.playDing();
-      if (payload.sound === 'victory') {
-        soundEffects.playVictory();
-        confetti({ particleCount: 120, spread: 80, origin: { y: 0.6 } });
-      }
-    });
-
-    const unsubDb = onBroadcast('DB:GUESS_CHANGED', (evt: { table?: string; change?: any }) => {
-      if (!evt?.table || !evt?.change) return;
-      const { table, change } = evt;
-      const row = change?.new;
-      const curSession = sessionRef.current;
-
-      if (table === 'guess_questions') {
-        if (change.eventType === 'DELETE') {
-          const delId = change?.old?.id;
-          if (delId) {
-            setQuestions((prev) => prev.filter((q) => q.id !== delId));
-          }
-          return;
-        }
-        if (row?.id && curSession?.id === row.session_id) {
-          setQuestions((prev) => {
-            const idx = prev.findIndex((q) => q.id === row.id);
-            if (idx >= 0) {
-              const next = [...prev];
-              next[idx] = { ...next[idx], ...row };
-              return next;
-            }
-            return [...prev, row as GuessQuestion].sort((a, b) => a.question_number - b.question_number);
-          });
-        }
-        return;
-      }
-
-      if (table === 'guess_records' && row?.id && curSession?.id === row.session_id) {
-        setRecords((prev) => {
-          if (prev.some((r) => r.id === row.id)) return prev;
-          return [...prev, row as GuessRecord];
-        });
-        return;
-      }
-
-      if (table === 'guess_sessions') {
-        const isDelete = change.eventType === 'DELETE';
-        if (!isDelete) {
-          if (!row?.id) return;
-          const guard = recentLocalSelectRef.current;
-          if (
-            guard &&
-            guard.sessionId === row.id &&
-            guard.until > Date.now() &&
-            row.status === 'word_selection' &&
-            !row.secret_word
-          ) {
-            return;
-          }
-          const changed =
-            !curSession ||
-            curSession.id !== row.id ||
-            curSession.status !== row.status ||
-            curSession.round_number !== row.round_number ||
-            curSession.master_id !== row.master_id ||
-            curSession.guesser_id !== row.guesser_id ||
-            curSession.theme !== row.theme ||
-            curSession.secret_word !== row.secret_word ||
-            curSession.result !== row.result ||
-            curSession.questions_count !== row.questions_count ||
-            curSession.wrong_guesses_count !== row.wrong_guesses_count;
-          if (!changed) return;
-        }
-        if (dbSyncTimerRef.current) clearTimeout(dbSyncTimerRef.current);
-        dbSyncTimerRef.current = setTimeout(() => {
-          dbSyncTimerRef.current = null;
-          initOrFetchSession();
-        }, 450);
-      }
-    });
-
-    return () => {
-      if (dbSyncTimerRef.current) {
-        clearTimeout(dbSyncTimerRef.current);
-        dbSyncTimerRef.current = null;
-      }
-      unsub();
-      unsubDb();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = (row?: Pick<GuessSession, 'id'|'revision'>) => {
+      if (!row?.id) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        const cur = sessionRef.current;
+        if (cur?.id === row.id && (cur?.revision ?? -1) >= (row.revision ?? 0)) return;
+        void initOrFetchSession();
+      }, 100);
     };
+    const off = onBroadcast('GUESS:STATE_UPDATE', schedule);
+    const db = onBroadcast('DB:GUESS_CHANGED', event => {
+      if (event?.table === 'guess_sessions') schedule(event.change?.new);
+    });
+    return () => { off(); db(); clearTimeout(timer); };
   }, [pairCode, onBroadcast, initOrFetchSession]);
 
-  const broadcastDelta = (delta: {
-    session?: GuessSession | null;
-    question?: GuessQuestion;
-    deletedQuestionId?: string;
-    record?: GuessRecord;
-    reset?: boolean;
-    sound?: 'ding' | 'victory';
-  }) => {
-    if (!pairCode) return;
-    const nextRev = Math.max(Date.now(), revRef.current + 1);
-    revRef.current = nextRev;
-    sendBroadcast('GUESS:STATE_UPDATE', {
-      ...delta,
-      rev: nextRev,
-    });
-  };
+  async function act(action: GameAction, args: {text?: string; theme?: string; note?: string;
+    aliases?: string[]; qid?: string; answer?: AnswerType; swap?: boolean} = {}) {
+    if (!session || !pairCode || busy.current || session.pair_code !== pairCode) return false;
+    busy.current = true;
+    setSubmitting(true);
+    setSyncError('');
+    try {
+      if (isSupabaseConfigured) {
+        const state = await playGame('guess', pairCode, session.id, action, args);
+        if (roomRef.current !== pairCode) return false;
+        applyState(state);
+        sendBroadcast('GUESS:STATE_UPDATE', {id: state.session.id, revision: state.session.revision});
+      } else {
+        // Single-device preview. Never send its state to another client.
+        const next = {...session};
+        let qs = questions, rs = records;
+        const now = new Date().toISOString();
+        const text = args.text ?? '';
+        if (action === 'restart' || action === 'next') {
+          const master = action === 'restart' ? hostId : args.swap ? session.guesser_id : session.master_id;
+          Object.assign(next, {id: createUuid(), round_number: action === 'restart' ? 1 : next.round_number+1,
+            master_id: master, guesser_id: master === hostId ? guestId : hostId, status: 'word_selection',
+            secret_word: null, secret_word_note: null, secret_word_category: null, result: null,
+            created_at: now, ended_at: null, wrong_guesses_count: 0});
+          qs = []; rs = [];
+        } else if (action === 'take') {
+          next.master_id = userId;
+          next.guesser_id = isHost ? guestId : hostId;
+        } else if (action === 'select') {
+          next.status = 'playing';
+          next.secret_word = text;
+          next.secret_word_category = next.theme = args.theme || '自定义主题';
+          next.secret_word_note = args.note ?? null;
+        } else if (action === 'ask' || action === 'hint') {
+          const hint = action === 'hint';
+          qs = [...questions, {id:createUuid(), session_id: next.id, pair_code: pairCode,
+            question_number: (questions[questions.length-1]?.question_number || 0) + 1,
+            is_hint: hint, text: hint ? '💡 线索提示：'+text : text, answer: hint ? 'yes' : null,
+            answered_at: hint ? now : null, created_at: now}];
+        } else if (action === 'recall') qs = questions.filter(q => q.id !== args.qid);
+        else if (action === 'answer') qs = questions.map(q => q.id === args.qid ? {...q, answer: args.answer!, answered_at: now} : q);
+        else if (action === 'guess') {
+          const correct = text === next.secret_word;
+          rs = [...records, {id: createUuid(),session_id: next.id,pair_code: pairCode,guess_text: text,is_correct:correct,created_at:now}];
+          if (correct) { next.status = 'settled'; next.result = 'guessed'; } else next.wrong_guesses_count++;
+        } else if (action === 'surrender') { next.status='settled'; next.result='surrendered'; }
+        next.questions_count = qs.filter(q => !q.is_hint).length;
+        applyState({session:next,questions:qs,records:rs});
+      }
+      soundEffects.playPop();
+      return true;
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : '保存失败，请重新同步');
+      void initOrFetchSession();
+      return false;
+    } finally {
+      busy.current = false;
+      setSubmitting(false);
+    }
+  }
 
   const handleCategoryChange = (theme: string) => {
+    aiWordsAbortRef.current?.abort();
+    setAiWordsLoading(false);
     setSelectedTheme(theme);
     setCandidateWords(getRandomWords(4, theme));
   };
-
-  const handleSelectWord = async (word: WordItem | { name: string; theme: string; note?: string }) => {
-    if (!session || session.status !== 'word_selection' || !isMaster) return;
-    const updated: GuessSession = {
-      ...session,
-      status: 'playing',
-      theme: word.theme,
-      secret_word: word.name,
-      secret_word_category: word.theme,
-      secret_word_note: word.note || null,
-    };
-
-    recentLocalSelectRef.current = {
-      sessionId: updated.id,
-      secretWord: word.name,
-      until: Date.now() + 4000,
-    };
-    setSession(updated);
-    setCustomWord('');
-
-    if (isSupabaseConfigured && isValidUuid(session.id)) {
-      const { error } = await supabase
-        .from('guess_sessions')
-        .update({
-          status: 'playing',
-          theme: word.theme,
-          secret_word: word.name,
-          secret_word_category: word.theme,
-          secret_word_note: word.note || null,
-        })
-        .eq('id', session.id);
-      if (error) console.warn('更新选词状态失败:', error.message);
-    }
-
-    soundEffects.playPop();
-    broadcastDelta({ session: updated, sound: 'ding' });
-  };
-
+  const handleSelectWord = (word: Pick<WordItem,'name'|'theme'|'note'|'aliases'>) =>
+    act('select', {text:word.name,theme:word.theme,note:word.note,aliases:word.aliases});
   const handleAskQuestion = async (text: string) => {
-    const qText = text.trim();
-    if (!qText || !session) return;
-    setSubmitting(true);
-
-    const nextNumber =
-      questions.length > 0
-        ? Math.max(...questions.map((item) => item.question_number || 0)) + 1
-        : 1;
-    const newQ: GuessQuestion = {
-      id: createUuid(),
-      session_id: session.id,
-      pair_code: pairCode || '',
-      question_number: nextNumber,
-      text: qText,
-      answer: null,
-      answered_at: null,
-      created_at: new Date().toISOString(),
-    };
-
-    const nextQuestions = [...questions, newQ];
-    const nextSession = { ...session, questions_count: nextQuestions.length };
-
-    setQuestions(nextQuestions);
-    setSession(nextSession);
-    setQuestionInput('');
-    setSubmitting(false);
-
-    soundEffects.playPop();
-    broadcastDelta({ session: nextSession, question: newQ, sound: 'ding' });
-
-    if (isSupabaseConfigured && isValidUuid(session.id)) {
-      const { error: qErr } = await supabase.from('guess_questions').insert({
-        id: newQ.id,
-        session_id: session.id,
-        pair_code: pairCode,
-        question_number: newQ.question_number,
-        text: qText,
-      });
-      if (qErr) console.warn('写入提问失败:', qErr.message);
-      const { error: sErr } = await supabase
-        .from('guess_sessions')
-        .update({ questions_count: nextQuestions.length })
-        .eq('id', session.id);
-      if (sErr) console.warn('更新提问计数失败:', sErr.message);
-    }
+    if (text.trim() && await act('ask',{text:text.trim()})) setQuestionInput('');
   };
 
   const fillQuestionInput = useCallback((text: string) => {
@@ -617,140 +352,19 @@ export default function GuessPage() {
   }, []);
 
   const handleRecallQuestion = async (q: GuessQuestion) => {
-    if (!session || q.answer) return;
-    const nextQuestions = questions.filter((item) => item.id !== q.id);
-    const nextSession = { ...session, questions_count: nextQuestions.length };
-
-    setQuestions(nextQuestions);
-    setSession(nextSession);
-    setFactChecks((prev) => {
-      if (!(q.id in prev)) return prev;
-      const next = { ...prev };
-      delete next[q.id];
-      return next;
-    });
+    if (q.answer || !(await act('recall',{qid:q.id}))) return;
+    factCheckAbortsRef.current[q.id]?.abort();
     fillQuestionInput(q.text);
-
-    soundEffects.playPop();
-    broadcastDelta({ session: nextSession, deletedQuestionId: q.id });
-
-    if (isSupabaseConfigured && isValidUuid(q.id)) {
-      const { error: delErr } = await supabase.from('guess_questions').delete().eq('id', q.id);
-      if (delErr) console.warn('撤回提问失败:', delErr.message);
-      if (isValidUuid(session.id)) {
-        const { error: sErr } = await supabase
-          .from('guess_sessions')
-          .update({ questions_count: nextQuestions.length })
-          .eq('id', session.id);
-        if (sErr) console.warn('更新提问计数失败:', sErr.message);
-      }
-    }
   };
-
-  const handleAnswerQuestion = async (qId: string, ans: AnswerType) => {
-    if (!session) return;
-    const answeredAt = new Date().toISOString();
-    let updatedQ: GuessQuestion | undefined;
-    const nextQuestions = questions.map((q) => {
-      if (q.id === qId) {
-        updatedQ = { ...q, answer: ans, answered_at: answeredAt };
-        return updatedQ;
-      }
-      return q;
-    });
-
-    setQuestions(nextQuestions);
-    soundEffects.playDing();
-    if (updatedQ) {
-      broadcastDelta({ question: updatedQ, sound: 'ding' });
-    }
-
-    if (isSupabaseConfigured && isValidUuid(qId)) {
-      const { error } = await supabase
-        .from('guess_questions')
-        .update({
-          answer: ans,
-          answered_at: answeredAt,
-        })
-        .eq('id', qId);
-      if (error) console.warn('更新回答失败:', error.message);
-    }
-  };
-
+  const handleAnswerQuestion = (qid: string, answer: AnswerType) => act('answer',{qid, answer});
   const handleMakeGuess = async (e: React.FormEvent) => {
     e.preventDefault();
-    const gText = guessInput.trim();
-    if (!gText || !session || !session.secret_word) return;
-
-    setSubmitting(true);
-    const isCorrect = gText === session.secret_word;
-
-    const newRecord: GuessRecord = {
-      id: createUuid(),
-      session_id: session.id,
-      pair_code: pairCode || '',
-      guess_text: gText,
-      is_correct: isCorrect,
-      created_at: new Date().toISOString(),
-    };
-
-    const nextRecords = [...records, newRecord];
-    let nextSession = { ...session };
-
-    if (isCorrect) {
-      nextSession.status = 'settled';
-      nextSession.result = 'guessed';
-      nextSession.ended_at = new Date().toISOString();
-      soundEffects.playVictory();
-      confetti({ particleCount: 150, spread: 80, origin: { y: 0.6 } });
-    } else {
-      nextSession.wrong_guesses_count = (nextSession.wrong_guesses_count || 0) + 1;
-      soundEffects.playPop();
-    }
-
-    setRecords(nextRecords);
-    setSession(nextSession);
-    setGuessInput('');
-    setSubmitting(false);
-
-    broadcastDelta({
-      session: nextSession,
-      record: newRecord,
-      sound: isCorrect ? 'victory' : 'ding',
-    });
-
-    if (isSupabaseConfigured && isValidUuid(session.id)) {
-      const { error: rErr } = await supabase.from('guess_records').insert({
-        id: newRecord.id,
-        session_id: session.id,
-        pair_code: pairCode,
-        guess_text: gText,
-        is_correct: isCorrect,
-      });
-      if (rErr) console.warn('写入猜词记录失败:', rErr.message);
-
-      if (isCorrect) {
-        const { error: sErr } = await supabase
-          .from('guess_sessions')
-          .update({
-            status: 'settled',
-            result: 'guessed',
-            ended_at: nextSession.ended_at,
-          })
-          .eq('id', session.id);
-        if (sErr) console.warn('更新猜中结算失败:', sErr.message);
-      } else {
-        const { error: sErr } = await supabase
-          .from('guess_sessions')
-          .update({ wrong_guesses_count: nextSession.wrong_guesses_count })
-          .eq('id', session.id);
-        if (sErr) console.warn('更新错误次数失败:', sErr.message);
-      }
-    }
+    const text = guessInput.trim();
+    if (text && await act('guess',{text})) setGuessInput(prev => prev === guessInput ? '' : prev);
   };
 
   const handleRefreshWords = () => {
-    setCandidateWords(getRandomWords(4, selectedTheme));
+    setCandidateWords(getRandomWords(4, selectedTheme, candidateWords.map(w => w.name)));
     soundEffects.playPop();
   };
 
@@ -977,233 +591,24 @@ export default function GuessPage() {
   };
 
   // 出题人提供线索提示
-  const handleProvideHint = async (hintText: string) => {
-    const text = hintText.trim();
-    if (!text || !session) return;
-    const nextNumber =
-      questions.length > 0
-        ? Math.max(...questions.map((item) => item.question_number || 0)) + 1
-        : 1;
-    const hintQ: GuessQuestion = {
-      id: createUuid(),
-      session_id: session.id,
-      pair_code: pairCode || '',
-      question_number: nextNumber,
-      text: `💡 线索提示：${text}`,
-      answer: 'yes',
-      answered_at: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-    };
-    const nextQuestions = [...questions, hintQ];
-    setQuestions(nextQuestions);
-    soundEffects.playDing();
-    broadcastDelta({ question: hintQ, sound: 'ding' });
-
-    if (isSupabaseConfigured && isValidUuid(session.id)) {
-      const { error } = await supabase.from('guess_questions').insert({
-        id: hintQ.id,
-        session_id: session.id,
-        pair_code: pairCode,
-        question_number: hintQ.question_number,
-        text: hintQ.text,
-        answer: 'yes',
-        answered_at: hintQ.answered_at,
-      });
-      if (error) console.warn('写入线索提示失败:', error.message);
-    }
+  const handleProvideHint = (text: string) => act('hint', {text});
+  const handleSurrender = () => {
+    if (window.confirm('确定要放弃本局并揭晓秘密词语吗？')) void act('surrender');
   };
-
-  // 原版放弃本局（认输并揭晓秘密词语，带防误触确认）
-  const handleSurrender = async () => {
-    if (!session || !session.secret_word) return;
-    if (!window.confirm('确定要放弃本局并揭晓秘密词语吗？')) return;
-
-    const nextSession: GuessSession = {
-      ...session,
-      status: 'settled',
-      result: 'surrendered',
-      ended_at: new Date().toISOString(),
-    };
-    setSession(nextSession);
-    soundEffects.playPop();
-    broadcastDelta({ session: nextSession, sound: 'ding' });
-
-    if (isSupabaseConfigured && isValidUuid(session.id)) {
-      const { error } = await supabase
-        .from('guess_sessions')
-        .update({
-          status: 'settled',
-          result: 'surrendered',
-          ended_at: nextSession.ended_at,
-        })
-        .eq('id', session.id);
-      if (error) console.warn('更新认输状态失败:', error.message);
-    }
+  const handleRestartGame = () => {
+    if (window.confirm('确定要重新开始对局吗？')) void act('restart',{theme:selectedTheme});
   };
+  const handleTakeOverMaster = () => act('take');
+  const handleStartNewRound = (swap: boolean) => act('next',{swap,theme:selectedTheme});
 
-  // 重置/重新开始第 1 轮
-  const handleRestartGame = async () => {
-    if (!pairCode) return;
-    if (!window.confirm('确定要重新开始对局吗？')) return;
-
-    const restartedSession: GuessSession = {
-      id: createUuid(),
-      pair_code: pairCode,
-      round_number: 1,
-      status: 'word_selection',
-      master_id: hostId,
-      guesser_id: guestId,
-      theme: selectedTheme,
-      secret_word: null,
-      secret_word_category: null,
-      secret_word_note: null,
-      questions_count: 0,
-      wrong_guesses_count: 0,
-      result: null,
-      created_at: new Date().toISOString(),
-      ended_at: null,
-    };
-
-    recentLocalSelectRef.current = null;
-    setSession(restartedSession);
-    setQuestions([]);
-    setRecords([]);
-    setCustomWord('');
-    setQuestionInput('');
-    setGuessInput('');
-    resetRoundAIState();
-    setCandidateWords(getRandomWords(4, selectedTheme));
-    soundEffects.playDing();
-    broadcastDelta({ session: restartedSession, reset: true, sound: 'ding' });
-
-    if (isSupabaseConfigured) {
-      const { error } = await supabase.from('guess_sessions').insert({
-        id: restartedSession.id,
-        pair_code: pairCode,
-        round_number: 1,
-        status: 'word_selection',
-        master_id: hostId,
-        guesser_id: guestId,
-        theme: selectedTheme,
-      });
-      if (error) console.warn('重开 GuessWhat 对局失败:', error.message);
-    }
-  };
-
-  // 抢占/切换为出题人
-  const handleTakeOverMaster = async () => {
-    if (!pairCode) return;
-    const myMasterId = isHost ? hostId : guestId;
-    const otherGuesserId = isHost ? guestId : hostId;
-    const updatedSession: GuessSession = {
-      ...(session || {
-        id: createUuid(),
-        pair_code: pairCode,
-        round_number: 1,
-        status: 'word_selection',
-        theme: selectedTheme,
-        secret_word: null,
-        secret_word_category: null,
-        secret_word_note: null,
-        questions_count: 0,
-        wrong_guesses_count: 0,
-        result: null,
-        created_at: new Date().toISOString(),
-        ended_at: null,
-      }),
-      status: 'word_selection',
-      master_id: myMasterId,
-      guesser_id: otherGuesserId,
-    };
-
-    recentLocalSelectRef.current = null;
-    setSession(updatedSession);
-    setQuestions([]);
-    setRecords([]);
-    setCustomWord('');
-    setQuestionInput('');
-    setGuessInput('');
-    resetRoundAIState();
-    soundEffects.playDing();
-    broadcastDelta({ session: updatedSession, reset: true, sound: 'ding' });
-
-    if (isSupabaseConfigured) {
-      if (session && isValidUuid(session.id)) {
-        const { error } = await supabase
-          .from('guess_sessions')
-          .update({
-            status: 'word_selection',
-            master_id: myMasterId,
-            guesser_id: otherGuesserId,
-          })
-          .eq('id', session.id);
-        if (error) console.warn('抢占出题人更新失败:', error.message);
-      } else {
-        const { error } = await supabase.from('guess_sessions').insert({
-          id: updatedSession.id,
-          pair_code: pairCode,
-          round_number: 1,
-          status: 'word_selection',
-          master_id: myMasterId,
-          guesser_id: otherGuesserId,
-          theme: selectedTheme,
-        });
-        if (error) console.warn('抢占出题人建局失败:', error.message);
-      }
-    }
-  };
-
-  // 开始新的一轮
-  const handleStartNewRound = async (swapRoles: boolean) => {
-    if (!pairCode || !session) return;
-    const nextMasterId = swapRoles ? session.guesser_id : session.master_id;
-    const nextGuesserId = swapRoles ? session.master_id : session.guesser_id;
-
-    const nextSession: GuessSession = {
-      id: createUuid(),
-      pair_code: pairCode,
-      round_number: (session.round_number || 1) + 1,
-      status: 'word_selection',
-      master_id: nextMasterId,
-      guesser_id: nextGuesserId,
-      theme: selectedTheme,
-      secret_word: null,
-      secret_word_category: null,
-      secret_word_note: null,
-      questions_count: 0,
-      wrong_guesses_count: 0,
-      result: null,
-      created_at: new Date().toISOString(),
-      ended_at: null,
-    };
-
-    recentLocalSelectRef.current = null;
-    setSession(nextSession);
-    setQuestions([]);
-    setRecords([]);
-    setCustomWord('');
-    setQuestionInput('');
-    setGuessInput('');
-    resetRoundAIState();
-    setCandidateWords(getRandomWords(4, selectedTheme));
-    soundEffects.playDing();
-    broadcastDelta({ session: nextSession, reset: true, sound: 'ding' });
-
-    if (isSupabaseConfigured) {
-      const { error } = await supabase.from('guess_sessions').insert({
-        id: nextSession.id,
-        pair_code: pairCode,
-        round_number: nextSession.round_number,
-        status: 'word_selection',
-        master_id: nextMasterId,
-        guesser_id: nextGuesserId,
-        theme: selectedTheme,
-      });
-      if (error) console.warn('开启新一轮 GuessWhat 失败:', error.message);
-    }
-  };
-
-  if (loading || !session) {
+  const errorBanner = syncError && (
+    <div role="alert" className="mx-auto p-3 text-sm bg-rose-50 text-rose-800 rounded-xl">
+      {syncError}
+      <button className="ml-3 underline" onClick={() => { setSyncError(''); void initOrFetchSession(); }}>重新同步</button>
+    </div>
+  );
+  if (!loading && !session && syncError) return errorBanner;
+  if (loading || !session || session.pair_code !== pairCode) {
     return (
       <div className="min-h-[70vh] flex flex-col items-center justify-center space-y-3">
         <div className="w-8 h-8 rounded-full border-2 border-[#545E79] border-t-transparent animate-spin" />
@@ -1214,6 +619,8 @@ export default function GuessPage() {
 
   return (
     <div className="w-full min-w-0 max-w-6xl mx-auto space-y-4 px-2 sm:px-4 py-2">
+      {errorBanner}
+      {submitting && <p role="status" className="text-center text-sm">正在保存…</p>}
       {/* 顶部状态与操作栏 */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white px-4 py-3 rounded-2xl border border-[#BDC6E3] shadow-xs">
         <div className="flex items-center gap-3">
@@ -1383,7 +790,7 @@ export default function GuessPage() {
                 <input
                   type="text"
                   placeholder="自定义词语..."
-                  value={customWord}
+                  value={customWord} maxLength={100}
                   onChange={(e) => setCustomWord(e.target.value)}
                   onKeyDown={(e) => {
                     if (
@@ -1488,7 +895,7 @@ export default function GuessPage() {
                         <div
                           key={q.id}
                           className={`p-3 rounded-xl border text-xs space-y-2 transition-all ${
-                            q.text.startsWith('💡 线索提示')
+                            q.is_hint
                               ? 'bg-amber-50/70 border-amber-200'
                               : 'bg-[#F7FAFE] border-[#BDC6E3]/60'
                           }`}
@@ -1496,7 +903,7 @@ export default function GuessPage() {
                           <div className="flex items-start justify-between gap-2">
                             <span
                               className={`font-medium leading-relaxed ${
-                                q.text.startsWith('💡 线索提示')
+                                q.is_hint
                                   ? 'text-amber-900 font-bold'
                                   : 'text-[#2C3345]'
                               }`}
@@ -1522,7 +929,7 @@ export default function GuessPage() {
                             )}
                             {!q.answer && (
                               <div className="flex items-center gap-1.5 shrink-0">
-                                {!isMaster && !q.text.startsWith('💡 线索提示') && (
+                                {!isMaster && !q.is_hint && (
                                   <button
                                     type="button"
                                     onClick={() => handleRecallQuestion(q)}
@@ -1845,7 +1252,7 @@ export default function GuessPage() {
                       type="text"
                       disabled={submitting}
                       placeholder="输入是非问题..."
-                      value={questionInput}
+                      value={questionInput} maxLength={1000}
                       onChange={(e) => setQuestionInput(e.target.value)}
                       className="flex-1 min-w-0 px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#545E79] bg-[#F7FAFE] text-[#2C3345] disabled:bg-slate-100"
                     />
@@ -1889,7 +1296,7 @@ export default function GuessPage() {
                   <input
                     type="text"
                     placeholder="输入猜词..."
-                    value={guessInput}
+                    value={guessInput} maxLength={1000}
                     onChange={(e) => setGuessInput(e.target.value)}
                     className="w-full min-w-0 px-3 py-2 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm font-bold text-center bg-[#F7FAFE] text-[#2C3345]"
                   />
@@ -1975,7 +1382,7 @@ export default function GuessPage() {
             <div>
               <span className="text-[#64708F] block text-[11px] font-mono">提问次数</span>
               <strong className="text-xs font-bold text-[#2C3345] font-mono">
-                {questions.length} 次
+                {questions.filter(q => !q.is_hint).length} 次
               </strong>
             </div>
             <div>

@@ -80,10 +80,15 @@ export default function HomePage() {
 
   useEffect(() => {
     if (!activeMatchCode) return;
+    const expires = Date.parse(activeMatchCode.expires_at);
     setNowMs(Date.now());
-    const timer = setInterval(() => setNowMs(Date.now()), 500);
+    if (!Number.isFinite(expires) || expires <= Date.now() + serverClockOffsetMs) return;
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+      if (Date.now() + serverClockOffsetMs >= expires) clearInterval(timer);
+    }, 500);
     return () => clearInterval(timer);
-  }, [activeMatchCode]);
+  }, [activeMatchCode, serverClockOffsetMs]);
 
   const remainingSec = useMemo(() => {
     if (!activeMatchCode) return 0;
@@ -94,14 +99,12 @@ export default function HomePage() {
 
   const hasActiveMatch = Boolean(activeMatchCode && remainingSec > 0);
 
-  // 仅在等待对方输入 2 分钟匹配码期间轻量对账（防止切回原房间时 RLS 拦截 Realtime 事件导致延迟跳转）
   useEffect(() => {
-    if (!isAuthenticated || isPaired || !hasActiveMatch) return;
-    const timer = setInterval(() => {
-      void refreshSessionRoom();
-    }, 3000);
-    return () => clearInterval(timer);
-  }, [isAuthenticated, isPaired, hasActiveMatch, refreshSessionRoom]);
+    if (!isAuthenticated) return;
+    setPassword('');
+    setConfirmPassword('');
+    setShowPwd(false);
+  }, [isAuthenticated]);
 
   const displayNickname =
     account?.nickname ||
@@ -204,7 +207,7 @@ export default function HomePage() {
     try {
       await leaveRoom();
       setCopiedMatch(false);
-      setNotice('已退出上一房间（历史记录已保留），现在可以重新生成匹配码或加入新房间');
+      setNotice('已退出房间。原来的两人重新配对可恢复历史，换人会进入独立房间。');
     } catch (err: any) {
       setError(err?.message || '退出房间失败，请重试');
     } finally {
@@ -215,7 +218,18 @@ export default function HomePage() {
   const handleSignOut = async () => {
     setError(null);
     setNotice(null);
-    await signOutAccount();
+    setSubmitting(true);
+    try {
+      await signOutAccount();
+      setInputMatchCode('');
+      setPassword('');
+      setConfirmPassword('');
+      setShowPwd(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '退出失败，请重试');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -450,6 +464,7 @@ export default function HomePage() {
                 <button
                   type="button"
                   onClick={handleSignOut}
+                  disabled={submitting}
                   className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#BDC6E3] bg-white hover:bg-slate-50 text-[11px] font-medium text-[#545E79]"
                 >
                   <LogOut className="w-3 h-3" />

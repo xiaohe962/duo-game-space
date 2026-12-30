@@ -90,6 +90,8 @@ export interface SyncSession {
   room_code: string;
   categories: SyncCategory[];
   prompt_types: SyncPromptType[];
+  source_mode?: 'mixed' | 'custom_only';
+  ai_queue?: import('./storage').DrawPromptCandidate[];
   status: SyncSessionStatus;
   total_answered: number;
   matched_count: number;

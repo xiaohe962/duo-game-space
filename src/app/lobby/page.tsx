@@ -162,7 +162,7 @@ const MODULE_DETAILS: Record<string, ModuleInfo> = {
     textColor: 'text-[#3D465C]',
     href: '/fold-story',
     icon: FileText,
-    overview: '纯离线轻互动接龙故事游戏（零 AI 依赖）。每人每次只能看到对方刚写的那一句（或经典全盲填空模式），写完最后一笔后沿折痕逐段翻开收获惊喜！',
+    overview: '双人联机接龙，不需要 AI。每次只看上一句，也可开启经典全盲填空，写完后逐段揭晓。',
     rules: [
       '支持两种模式：自由折纸（6/8/10/12 句，每句 8–60 字）与经典填空（固定 5 步：时间/地点/人物/事件/结局，可选全盲不看上一格）。',
       '内置 5 种画风共 35 条脑洞开头与 30 张折纸任务卡，首句支持随机抽开头，每轮可抽 1 张任务卡增加戏剧性。',
@@ -184,6 +184,8 @@ export default function LobbyPage() {
     partnerOnline,
     partnerNickname,
     connectionStatus,
+    onBroadcast,
+    reconnectTick,
     reconnectNow,
   } = usePairAuth();
 
@@ -198,21 +200,33 @@ export default function LobbyPage() {
       return;
     }
     let active = true;
+    let seq = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const mySlot = isHost ? 'host' : 'guest';
-    fetchSyncPendingCount(pairCode, mySlot)
-      .then((count) => {
-        if (active) setSyncPendingCount(count);
-      })
-      .catch(() => {});
-    fetchFoldStoryPendingInfo(pairCode, mySlot)
-      .then((info) => {
-        if (active) setFoldPendingInfo(info);
-      })
-      .catch(() => {});
+    const reload = () => {
+      const id = ++seq;
+      void fetchSyncPendingCount(pairCode, mySlot).then(n => {
+        if (active && id === seq) setSyncPendingCount(n);
+      }).catch(() => {});
+      void fetchFoldStoryPendingInfo(pairCode, mySlot).then(info => {
+        if (active && id === seq) setFoldPendingInfo(info);
+      }).catch(() => {});
+    };
+    const schedule = () => {
+      if (document.hidden) return;
+      clearTimeout(timer);
+      timer = setTimeout(reload, 220);
+    };
+    reload();
+    const off = ['SYNC:LOCKED','SYNC:SESSION_UPDATE','FOLD:EVENT'].map(name => onBroadcast(name, schedule));
+    document.addEventListener('visibilitychange', schedule);
     return () => {
       active = false;
+      clearTimeout(timer);
+      off.forEach(fn => fn());
+      document.removeEventListener('visibilitychange', schedule);
     };
-  }, [pairCode, isHost]);
+  }, [pairCode, isHost, reconnectTick, onBroadcast]);
 
   useEffect(() => {
     if (!isLoading && !pairCode) {

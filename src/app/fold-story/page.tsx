@@ -28,6 +28,7 @@ import { OrigamiRevealView } from '@/components/foldStory/OrigamiRevealView';
 export default function FoldStoryPage() {
   const router = useRouter();
   const {
+    account,
     pairCode,
     userId,
     nickname,
@@ -67,7 +68,19 @@ export default function FoldStoryPage() {
     onBroadcast,
   });
 
-  const [draft, setDraft] = useState('');
+  const draftKey = session && account
+    ? `duo_fold_draft:${account.id}:${session.id}:${session.current_line_count}`
+    : null;
+  const [draftState, setDraftState] = useState<{ key: string | null; value: string }>({key: null, value: ''});
+  const draft = draftState.key === draftKey ? draftState.value : '';
+  const setDraft = (value: string, key = draftKey) => {
+    setDraftState({ key, value });
+    if (!key) return;
+    try {
+      if (value) sessionStorage.setItem(key, value);
+      else sessionStorage.removeItem(key);
+    } catch { /* 浏览器禁用存储时仍允许在本页编辑 */ }
+  };
   const [showAbandonModal, setShowAbandonModal] = useState(false);
   const [showUndoConfirm, setShowUndoConfirm] = useState(false);
 
@@ -77,10 +90,14 @@ export default function FoldStoryPage() {
     }
   }, [authLoading, pairCode, router]);
 
-  // 当撤回后或切换故事时清空过期草稿（撤回会手动回填）
   useEffect(() => {
-    if (!session) setDraft('');
-  }, [session?.id]);
+    setShowUndoConfirm(false);
+    setShowAbandonModal(false);
+    if (!draftKey) return;
+    try {
+      setDraftState({ key: draftKey, value: sessionStorage.getItem(draftKey) || '' });
+    } catch { /* 仅使用内存草稿 */ }
+  }, [draftKey]);
 
   if (authLoading || !pairCode) {
     return (
@@ -131,7 +148,10 @@ export default function FoldStoryPage() {
     setShowUndoConfirm(false);
     const res = await undoLastLine();
     if (res) {
-      setDraft(res.content);
+      const key = account && session
+        ? `duo_fold_draft:${account.id}:${session.id}:${session.current_line_count - 1}`
+        : null;
+      setDraft(res.content, key);
     }
   };
 
@@ -198,6 +218,7 @@ export default function FoldStoryPage() {
 
             <button
               type="button"
+                disabled={busy}
               onClick={() => setShowAbandonModal(true)}
               data-testid="fold-new-story-btn"
               className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#F5F8FE] hover:bg-[#EEF3FD] border border-[#CAD4EE] text-[11px] font-semibold text-[#545E79]"
@@ -268,7 +289,7 @@ export default function FoldStoryPage() {
             {/* 首句空态引导 */}
             {session.current_line_count === 0 && (
               <div className="bg-white rounded-2xl border border-dashed border-[#BDC6E3] p-5 text-center space-y-2">
-                <p className="text-sm font-bold text-[#2C3345]">由你写下故事的第一笔！</p>
+                  <p className="text-sm font-bold text-[#2C3345]">{isMyTurn ? '由你写下故事的第一笔！' : '等待对方写下故事的第一笔'}</p>
                 <p className="text-xs text-[#64708F]">
                   {session.mode === 'classic_slots'
                     ? '按顺序填完「时间 → 地点 → 人物 → 事件 → 结局」，最后展开看离谱结局。'
@@ -327,6 +348,7 @@ export default function FoldStoryPage() {
                   {session.pending_twist_rerolls < 1 && (
                     <button
                       type="button"
+                        disabled={busy}
                       onClick={drawOrRerollTwist}
                       className="text-[11px] font-bold text-indigo-600 underline shrink-0"
                     >
@@ -341,6 +363,7 @@ export default function FoldStoryPage() {
                 {session.current_line_count === 0 && session.mode === 'free_write' && (
                   <button
                     type="button"
+                      disabled={busy}
                     onClick={handleRandomOpener}
                     data-testid="fold-random-opener-btn"
                     className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#EEF3FD] hover:bg-[#D8E2FD] border border-[#BDC6E3] text-[11px] font-semibold text-[#3D465C]"
@@ -356,6 +379,7 @@ export default function FoldStoryPage() {
                     <button
                       key={chip}
                       type="button"
+                        disabled={busy}
                       onClick={() => setDraft(chip)}
                       className="shrink-0 px-2.5 py-1 rounded-full bg-[#F5F8FE] hover:bg-[#EEF3FD] border border-[#CAD4EE] text-[11px] font-medium text-[#545E79]"
                     >
@@ -366,6 +390,7 @@ export default function FoldStoryPage() {
                 {!session.pending_twist_card && (
                   <button
                     type="button"
+                      disabled={busy}
                     onClick={drawOrRerollTwist}
                     data-testid="fold-draw-twist-btn"
                     className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-[11px] font-semibold text-indigo-700"
@@ -379,6 +404,7 @@ export default function FoldStoryPage() {
               <form onSubmit={handleSubmit} className="space-y-1.5">
                 <textarea
                   rows={2}
+                    disabled={busy}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   placeholder={

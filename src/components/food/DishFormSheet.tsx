@@ -113,6 +113,7 @@ export function DishFormSheet({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setError(null);
     const cleanName = name.trim();
     if (!cleanName) {
@@ -158,6 +159,7 @@ export function DishFormSheet({
     setSaving(true);
     try {
       await onSave({
+        expected: editingDish?.updated_at,
         id: editingDish?.id,
         name: cleanName,
         category: (category || null) as FoodCategory | null,

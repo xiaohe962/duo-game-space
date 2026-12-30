@@ -11,9 +11,9 @@ import {
   UserStatus,
   AssetType,
   BadgeType,
-  PostType,
 } from '@/lib/types';
-import { supabase, isSupabaseConfigured, normalizeSupabasePublicUrl, createUuid, isValidUuid } from '@/lib/supabase/client';
+import { supabase, isSupabaseConfigured, createUuid, isValidUuid } from '@/lib/supabase/client';
+import { MAX_IMAGES, parseImages, useMomentMedia, withMediaTimeout } from '@/components/moments/useMomentMedia';
 import { soundEffects } from '@/lib/audio/sound';
 import confetti from 'canvas-confetti';
 import {
@@ -45,20 +45,6 @@ import { FoldStoryDetailModal } from '@/components/foldStory/OrigamiRevealView';
 import { fetchFoldStoryState } from '@/lib/foldStory/storage';
 import { FOLD_MODE_META, FOLD_THEME_META, type FoldStoryLine, type FoldStorySession } from '@/lib/foldStory/types';
 
-// 解析支持单图、多图 JSON 数组或分隔符格式
-function parseImages(imageUrl: string | null | undefined): string[] {
-  if (!imageUrl) return [];
-  if (imageUrl.startsWith('[')) {
-    try {
-      const arr = JSON.parse(imageUrl);
-      if (Array.isArray(arr)) return arr;
-    } catch (_) {}
-  }
-  if (imageUrl.includes('||')) {
-    return imageUrl.split('||').filter(Boolean);
-  }
-  return [imageUrl];
-}
 
 // 友好时间格式
 function formatChatTime(dateStr: string): string {
@@ -188,6 +174,11 @@ const MOOD_OPTIONS = [
 ];
 
 export default function MomentsPage() {
+  const { userId, account } = usePairAuth();
+  return <RoomMoments key={`${account?.id}:${userId}`} />;
+}
+
+function RoomMoments() {
   const router = useRouter();
   const {
     pairCode,
@@ -195,6 +186,7 @@ export default function MomentsPage() {
     role,
     nickname,
     partnerNickname,
+    partnerOnline,
     isLoading,
     reconnectTick,
     sendBroadcast,
@@ -236,24 +228,19 @@ export default function MomentsPage() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const skipAutoScrollRef = useRef<boolean>(false);
-  const blobUrlsRef = useRef<Set<string>>(new Set());
-  const processedBadgeLogIdsRef = useRef<Set<string>>(new Set());
-  const badgeLogPairCodeRef = useRef<string | null>(null);
+  const [messageError, setMessageError] = useState<string | null>(null);
+  const [processing, setProcessing] = useState(false);
+  const [checkingIn, setCheckingIn] = useState(false);
+  const [moreLogs, setMoreLogs] = useState(false);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+  const { resolveImages, error: mediaError } = useMomentMedia(posts, pairCode);
+  const loadSequence = useRef(0);
+  const sendingRef = useRef(false);
+  const draftRef = useRef<{ key: string; id: string; uploaded: Set<string> } | null>(null);
+  const pendingReactions = useRef(new Set<string>());
+  const badgeOperationRef = useRef<{ key: string; id: string } | null>(null);
 
   const partnerUserId = pairCode ? `pair_${pairCode}_${role === 'host' ? 'guest' : 'host'}` : '';
-
-  // 组件卸载时统一释放残留本地 Blob URL，防内存泄漏
-  useEffect(() => {
-    const urls = blobUrlsRef.current;
-    return () => {
-      urls.forEach((u) => {
-        try {
-          URL.revokeObjectURL(u);
-        } catch (_) {}
-      });
-      urls.clear();
-    };
-  }, []);
 
   // 视口尺寸与移动端软键盘适配（兼容不支持 interactiveWidget 的 iOS Safari，且避免滚动时误触发回底）
   useEffect(() => {
@@ -313,12 +300,7 @@ export default function MomentsPage() {
       const savedLogs = localStorage.getItem(`duo_moments_logs_${pairCode}`);
       if (savedLogs) {
         const parsedLogs = JSON.parse(savedLogs) as BadgeLog[];
-        if (badgeLogPairCodeRef.current !== pairCode) {
-          processedBadgeLogIdsRef.current.clear();
-          badgeLogPairCodeRef.current = pairCode;
-        }
-        parsedLogs.forEach((l) => { if (l?.id) processedBadgeLogIdsRef.current.add(l.id); });
-        setBadgeLogs(parsedLogs);
+        if (Array.isArray(parsedLogs)) setBadgeLogs(parsedLogs);
       }
     } catch (e) {
       console.warn('读取本地缓存失败:', e);
@@ -332,7 +314,7 @@ export default function MomentsPage() {
   // 1. 初始化并发拉取与 Supabase 同步更新（最近 30 条分页 + 按当页 ID 精准拉取表态）
   const fetchAllData = useCallback(async () => {
     if (!pairCode) return;
-
+    const seq = ++loadSequence.current;
     if (!isSupabaseConfigured) {
       setPosts((prev) => {
         if (prev.length > 0) return prev;
@@ -359,18 +341,21 @@ export default function MomentsPage() {
           .from('couple_posts')
           .select('*')
           .eq('pair_code', pairCode)
-          .order('created_at', { ascending: false })
+          .order('created_at', { ascending: false }).order('id', { ascending: false })
           .limit(30),
         supabase.from('badge_balances').select('*').eq('pair_code', pairCode),
         supabase
           .from('badge_logs')
           .select('*')
           .eq('pair_code', pairCode)
-          .order('created_at', { ascending: false })
+          .order('created_at', { ascending: false }).order('id', { ascending: false })
           .limit(20),
-        supabase.from('user_status').select('*').eq('user_id', partnerUserId).maybeSingle(),
+        supabase.from('user_status').select('*').eq('pair_code', pairCode).eq('user_id', partnerUserId).maybeSingle(),
       ]);
-
+      if (seq !== loadSequence.current) return;
+      if ([postsRes, balanceRes, logsRes, statusRes].some((res) => res.error)) {
+        setMessageError('部分动态或余额未更新，请检查网络并重试');
+      }
       if (postsRes.data) {
         const ordered = ([...postsRes.data] as CouplePost[]).reverse();
         setPosts(ordered);
@@ -379,11 +364,13 @@ export default function MomentsPage() {
 
         const postIds = ordered.map((p) => p.id).filter(isValidUuid);
         if (postIds.length > 0) {
-          const { data: reactionData } = await supabase
+          const { data: reactionData, error } = await supabase
             .from('post_reactions')
             .select('*')
             .eq('pair_code', pairCode)
             .in('post_id', postIds);
+          if (seq !== loadSequence.current) return;
+          if (error) setMessageError('表情同步失败，请重试');
           if (reactionData) {
             setReactions(reactionData as PostReaction[]);
           }
@@ -392,40 +379,39 @@ export default function MomentsPage() {
         }
       }
 
-      if (balanceRes.data) {
-        setBalances(balanceRes.data as BadgeBalance[]);
-        try {
-          localStorage.setItem(`duo_moments_balances_${pairCode}`, JSON.stringify(balanceRes.data));
-        } catch (_) {}
-      }
-
+      if (balanceRes.data) setBalances(balanceRes.data as BadgeBalance[]);
       if (logsRes.data) {
-        if (badgeLogPairCodeRef.current !== pairCode) {
-          processedBadgeLogIdsRef.current.clear();
-          badgeLogPairCodeRef.current = pairCode;
-        }
-        (logsRes.data as BadgeLog[]).forEach((l) => {
-          if (l?.id) processedBadgeLogIdsRef.current.add(l.id);
-        });
         setBadgeLogs(logsRes.data as BadgeLog[]);
-        try {
-          localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(logsRes.data));
-        } catch (_) {}
+        setMoreLogs(logsRes.data.length === 20);
       }
-
-      if (statusRes.data) {
-        setPartnerStatus(statusRes.data as UserStatus);
-      }
-    } catch (e) {
-      console.error('并发拉取空间数据异常:', e);
+      if (!statusRes.error) setPartnerStatus(statusRes.data as UserStatus | null);
+    } catch {
+      if (seq === loadSequence.current) setMessageError('同步失败，请检查网络后重试');
     } finally {
-      setLoading(false);
+      if (seq === loadSequence.current) setLoading(false);
     }
   }, [pairCode, partnerUserId, partnerNickname]);
 
   useEffect(() => {
-    fetchAllData();
+    void fetchAllData();
+    return () => { loadSequence.current++; };
   }, [fetchAllData, reconnectTick]);
+
+  const loadOlderLogs = async () => {
+    const last = badgeLogs[badgeLogs.length - 1];
+    if (!pairCode || !last || !moreLogs || loadingLogs) return;
+    setLoadingLogs(true);
+    try {
+      const { data, error } = await supabase.from('badge_logs').select('*').eq('pair_code', pairCode)
+        .or(`created_at.lt.${last.created_at},and(created_at.eq.${last.created_at},id.lt.${last.id})`)
+        .order('created_at', { ascending: false }).order('id', { ascending: false }).limit(20);
+      if (error) throw error;
+      setMoreLogs(data.length === 20);
+      setBadgeLogs((prev) => [...prev, ...data.filter((row) => !prev.some((log) => log.id === row.id))]);
+    } finally {
+      setLoadingLogs(false);
+    }
+  };
 
   // 增量加载更早的历史动态（同时按这批 ID 补查表态）
   const loadOlderPosts = useCallback(async () => {
@@ -433,13 +419,14 @@ export default function MomentsPage() {
     const oldestTime = posts[0].created_at;
     setLoadingMore(true);
     try {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('couple_posts')
         .select('*')
         .eq('pair_code', pairCode)
-        .lt('created_at', oldestTime)
-        .order('created_at', { ascending: false })
+        .or(`created_at.lt.${oldestTime},and(created_at.eq.${oldestTime},id.lt.${posts[0].id})`)
+        .order('created_at', { ascending: false }).order('id', { ascending: false })
         .limit(30);
+      if (error) throw error;
 
       if (data && data.length > 0) {
         const olderOrdered = ([...data] as CouplePost[]).reverse();
@@ -470,7 +457,7 @@ export default function MomentsPage() {
         setHasMorePosts(false);
       }
     } catch (err) {
-      console.warn('加载更早记录失败:', err);
+      setMessageError('读取历史动态失败，请重新点击加载');
     } finally {
       setLoadingMore(false);
     }
@@ -505,659 +492,320 @@ export default function MomentsPage() {
     scrollToBottom(false);
   }, [posts.length, scrollToBottom]);
 
-  // 3. 通过全局唯一房间通道订阅 MOMENTS:* 广播事件（彻底淘汰独立通道与 postgres_changes）
-  useEffect(() => {
-    if (badgeLogPairCodeRef.current !== pairCode) {
-      processedBadgeLogIdsRef.current.clear();
-      badgeLogPairCodeRef.current = pairCode;
-    }
-    if (!pairCode || !isSupabaseConfigured) return;
-
-    const unsubNewPost = onBroadcast('MOMENTS:NEW_POST', (payload) => {
-      if (!payload || !payload.id) return;
-      setPosts((prev) => {
-        if (prev.some((p) => p.id === payload.id)) return prev;
-        const next = [...prev, payload as CouplePost];
-        persistPostsCache(pairCode, next);
-        return next;
-      });
-      soundEffects.playPop();
-      setTimeout(() => scrollToBottom(true), 60);
-    });
-
-    const unsubDeletePost = onBroadcast('MOMENTS:DELETE_POST', (payload) => {
-      if (!payload?.postId) return;
-      setPosts((prev) => {
-        const next = prev.filter((p) => p.id !== payload.postId);
-        persistPostsCache(pairCode, next);
-        return next;
-      });
-    });
-
-    const unsubBadgeUpdate = onBroadcast('MOMENTS:BADGE_UPDATE', (payload) => {
-      if (!payload) return;
-      const { receiverId, badgeType, delta, log } = payload;
-      if (log?.id && processedBadgeLogIdsRef.current.has(log.id)) return;
-      if (log?.id) processedBadgeLogIdsRef.current.add(log.id);
-      setBalances((prev) => {
+  const mergePost = useCallback((post: CouplePost) => {
+    if (post.pair_code !== pairCode || !post.id || typeof post.content !== 'string') return;
+    setPosts((prev) => {
+      const idx = prev.findIndex((p) => p.id === post.id);
+      if (idx >= 0) {
         const next = [...prev];
-        const idx = next.findIndex((b) => b.badge_type === badgeType && isSameUserInRoom(b.user_id, receiverId));
-        if (idx >= 0) {
-          next[idx] = {
-            ...next[idx],
-            count: Math.max(0, next[idx].count + delta),
-            updated_at: new Date().toISOString(),
-          };
-        } else {
-          next.push({
-            pair_code: pairCode,
-            user_id: receiverId,
-            badge_type: badgeType,
-            count: Math.max(0, delta),
-            updated_at: new Date().toISOString(),
-          });
-        }
-        try {
-          localStorage.setItem(`duo_moments_balances_${pairCode}`, JSON.stringify(next));
-        } catch (_) {}
+        next[idx] = post;
         return next;
-      });
-
-      if (log) {
-        setBadgeLogs((prev) => {
-          if (prev.some((l) => l.id === log.id)) return prev;
-          const nextLogs = [log, ...prev];
-          try {
-            localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(nextLogs));
-          } catch (_) {}
-          return nextLogs;
-        });
       }
-
-      if (receiverId === userId) {
-        try {
-          confetti({ particleCount: 35, spread: 60, origin: { y: 0.5 }, ticks: 120 });
-        } catch (_) {}
-        try {
-          soundEffects.playVictory();
-        } catch (_) {}
-        try {
-          if (typeof navigator !== 'undefined' && navigator.vibrate) {
-            navigator.vibrate([30, 40, 30]);
-          }
-        } catch (_) {}
-      }
+      return [...prev, post];
     });
+  }, [pairCode]);
 
-    const unsubStatusUpdate = onBroadcast('MOMENTS:STATUS_UPDATE', (payload) => {
-      if (payload && payload.user_id === partnerUserId) {
-        setPartnerStatus(payload);
-      }
+  const removePost = useCallback((id: string) => {
+    setPosts((prev) => prev.filter((p) => p.id !== id).map((p) =>
+      p.parent_id === id ? { ...p, parent_id: null } : p
+    ));
+    setReplyingTo((p) => p?.id === id ? null : p);
+    setReactions((prev) => prev.filter((r) => r.post_id !== id));
+  }, []);
+
+  // Use absolute values from the database. Repeated or out-of-order events cannot
+  // apply the same delta again.
+  const mergeBalance = useCallback((row: BadgeBalance) => {
+    if (row.pair_code !== pairCode) return;
+    setBalances((prev) => {
+      const idx = prev.findIndex((b) => b.badge_type === row.badge_type && isSameUserInRoom(b.user_id, row.user_id));
+      if (idx < 0) return [...prev, row];
+      if (Date.parse(prev[idx].updated_at) > Date.parse(row.updated_at)) return prev;
+      const next = [...prev];
+      next[idx] = row;
+      return next;
     });
+  }, [pairCode]);
 
-    const unsubReactionUpdate = onBroadcast('MOMENTS:REACTION_UPDATE', (payload) => {
-      if (!payload) return;
-      if (payload.action === 'add' && payload.newReaction) {
-        setReactions((prev) => {
-          if (prev.some((r) => r.id === payload.newReaction.id)) return prev;
-          return [...prev, payload.newReaction];
-        });
-      } else if (payload.action === 'remove') {
-        setReactions((prev) =>
-          prev.filter(
-            (r) =>
-              !(
-                r.post_id === payload.postId &&
-                r.user_id === payload.userId &&
-                r.emoji === payload.emoji
-              )
-          )
-        );
-      }
-    });
+  const mergeLog = useCallback((log: BadgeLog) => {
+    if (log.pair_code !== pairCode) return;
+    setBadgeLogs((prev) => prev.some((l) => l.id === log.id) ? prev : [log, ...prev]);
+  }, [pairCode]);
 
-    const unsubDb = onBroadcast('DB:MOMENTS_CHANGED', (evt: { table?: string; change?: any }) => {
-      if (!evt?.table || !evt?.change) return;
-      const { table, change } = evt;
-      const row = change?.new;
-      const oldRow = change?.old;
+  useEffect(() => {
+    if (!pairCode || loading) return;
+    persistPostsCache(pairCode, posts);
+  }, [pairCode, loading, posts]);
 
-      if (table === 'couple_posts') {
-        if (change.eventType === 'INSERT' && row?.id) {
-          setPosts((prev) => {
-            if (prev.some((p) => p.id === row.id)) return prev;
-            const next = [...prev, row as CouplePost];
-            persistPostsCache(pairCode, next);
-            return next;
-          });
-        } else if (change.eventType === 'DELETE' && oldRow?.id) {
-          setPosts((prev) => {
-            const next = prev.filter((p) => p.id !== oldRow.id);
-            persistPostsCache(pairCode, next);
-            return next;
-          });
-        }
-      } else if (table === 'post_reactions') {
-        if (change.eventType === 'INSERT' && row?.id) {
-          setReactions((prev) => {
-            if (prev.some((r) => r.id === row.id || (r.post_id === row.post_id && r.user_id === row.user_id && r.emoji === row.emoji))) return prev;
-            return [...prev, row as PostReaction];
-          });
-        } else if (change.eventType === 'DELETE' && oldRow?.id) {
-          setReactions((prev) => prev.filter((r) => r.id !== oldRow.id));
-        }
-      } else if (table === 'badge_balances' && row?.user_id && row?.badge_type) {
-        setBalances((prev) => {
-          const next = [...prev];
-          const idx = next.findIndex((b) => b.badge_type === row.badge_type && isSameUserInRoom(b.user_id, row.user_id));
-          if (idx >= 0) next[idx] = row as BadgeBalance;
-          else next.push(row as BadgeBalance);
-          try { localStorage.setItem(`duo_moments_balances_${pairCode}`, JSON.stringify(next)); } catch (_) {}
-          return next;
-        });
-      } else if (table === 'badge_logs' && change.eventType === 'INSERT' && row?.id) {
-        processedBadgeLogIdsRef.current.add(row.id);
-        setBadgeLogs((prev) => {
-          if (prev.some((l) => l.id === row.id)) return prev;
-          const nextLogs = [row as BadgeLog, ...prev];
-          try { localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(nextLogs)); } catch (_) {}
-          return nextLogs;
-        });
-      } else if (table === 'user_status' && row?.user_id === partnerUserId) {
-        setPartnerStatus(row as UserStatus);
-      }
-    });
-
-    return () => {
-      unsubNewPost();
-      unsubDeletePost();
-      unsubBadgeUpdate();
-      unsubStatusUpdate();
-      unsubReactionUpdate();
-      unsubDb();
-    };
-  }, [pairCode, partnerUserId, userId, scrollToBottom, onBroadcast]);
-
-  // 4. 多文件与剪贴板选图处理（前置自动高效压缩，单图仅约 20~35KB）
-  const handleFilesSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
-
-    for (const file of Array.from(files)) {
-      if (!file.type.startsWith('image/')) continue;
-      try {
-        const compressed = await compressImage(file, 640, 0.65);
-        if (compressed) {
-          setAttachedImages((prev) => [...prev, compressed]);
-        }
-      } catch (err) {
-        console.warn('Image process error:', err);
-      }
-    }
-    e.target.value = '';
-  };
-
-  const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (let i = 0; i < items.length; i++) {
-      if (items[i].type.startsWith('image/')) {
-        e.preventDefault();
-        const file = items[i].getAsFile();
-        if (file) {
-          try {
-            const compressed = await compressImage(file, 640, 0.65);
-            if (compressed) {
-              setAttachedImages((prev) => [...prev, compressed]);
-            }
-          } catch (err) {
-            console.warn('Paste image process error:', err);
-          }
-        }
-      }
-    }
-  };
-
-  // 5. 发送聊天消息（支持多图 + 手绘涂鸦并发发送，瞬时乐观上屏 + 秒级广播）
-  const handleSendMessage = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!content.trim() && attachedImages.length === 0) return;
-    if (!pairCode || submitting) return;
-
-    setSubmitting(true);
-    const imagesToUpload = [...attachedImages];
-    const currentContent = content;
-    const currentMood = selectedMood;
-    const currentReplyingTo = replyingTo;
-
-    // A. 瞬时清空输入框与缓存状态，让用户感觉 0 延迟
-    setContent('');
-    setAttachedImages([]);
-    setReplyingTo(null);
-    setShowMoodMenu(false);
-    soundEffects.playPop();
-
+  useEffect(() => {
+    if (!pairCode || loading) return;
     try {
-      const newId = createUuid();
+      localStorage.setItem(`duo_moments_balances_${pairCode}`, JSON.stringify(balances));
+      localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(badgeLogs.slice(0, 20)));
+    } catch { /* Storage may be disabled. The database is authoritative. */ }
+  }, [pairCode, balances, badgeLogs, loading]);
 
-      const parentPostId = currentReplyingTo && isValidUuid(currentReplyingTo.id) ? currentReplyingTo.id : null;
-      const finalContent = currentContent.trim() || (imagesToUpload.length > 0 ? '[图片]' : '');
-
-      // 无图消息：立即乐观上屏、落盘、广播并异步入库
-      if (imagesToUpload.length === 0) {
-        const newPost: CouplePost = {
-          id: newId,
-          pair_code: pairCode,
-          author_id: userId,
-          author_nickname: nickname,
-          content: finalContent,
-          image_url: null,
-          mood: currentMood || null,
-          parent_id: parentPostId,
-          post_type: 'normal',
-          created_at: new Date().toISOString(),
-        };
-
-        setPosts((prev) => {
-          const next = [...prev, newPost];
-          persistPostsCache(pairCode, next);
-          return next;
-        });
-        setTimeout(() => scrollToBottom(true), 40);
-        sendBroadcast('MOMENTS:NEW_POST', newPost);
-
-        if (isSupabaseConfigured) {
-          supabase
-            .from('couple_posts')
-            .insert({
-              id: newId,
-              pair_code: pairCode,
-              author_id: userId,
-              author_nickname: nickname,
-              content: newPost.content,
-              image_url: null,
-              mood: newPost.mood || null,
-              parent_id: parentPostId,
-              post_type: newPost.post_type,
-            })
-            .then(({ error }) => {
-              if (error) console.warn('文字消息入库异常:', error);
-            });
-        }
+  useEffect(() => {
+    if (!pairCode || !isSupabaseConfigured) return;
+    const unsub = onBroadcast('DB:MOMENTS_CHANGED', ({ table, change }) => {
+      const row = change?.new;
+      const deletedId = change?.eventType === 'DELETE' && change.old?.id;
+      if (deletedId) {
+        if (table === 'couple_posts') removePost(deletedId);
+        if (table === 'post_reactions') setReactions((prev) => prev.filter((r) => r.id !== deletedId));
         return;
       }
-
-      // 含图消息：单阶段“本地 Blob URL 零等待乐观上屏 -> 先传后发（单次 INSERT + 单次广播）”
-      const tempBlobUrls: string[] = [];
-      const blobsToUpload: Array<{ img: string; blob: Blob | null }> = imagesToUpload.map((img) => {
-        if (!img.startsWith('data:')) {
-          tempBlobUrls.push(img);
-          return { img, blob: null };
+      if (row?.pair_code !== pairCode) return;
+      if (table === 'couple_posts') {
+        if (change.eventType === 'INSERT') {
+          mergePost(row);
+          if (row.author_id !== userId) soundEffects.playPop();
+        } else {
+          setPosts((prev) => prev.map((p) => p.id === row.id ? row : p));
         }
-        const blob = dataUrlToBlob(img);
-        if (blob && typeof URL !== 'undefined') {
-          const objUrl = URL.createObjectURL(blob);
-          blobUrlsRef.current.add(objUrl);
-          tempBlobUrls.push(objUrl);
-          return { img, blob };
+      } else if (table === 'post_reactions') {
+        setReactions((prev) => prev.some((r) => r.id === row.id) ? prev : [...prev, row]);
+      } else if (table === 'badge_balances') {
+        mergeBalance(row);
+      } else if (table === 'badge_logs' && change.eventType === 'INSERT') {
+        mergeLog(row);
+        if (row.receiver_id === userId && row.sender_id !== userId) {
+          confetti({ particleCount: 35, spread: 60, origin: { y: 0.5 }, ticks: 120 });
+          soundEffects.playVictory();
         }
-        tempBlobUrls.push(img);
-        return { img, blob };
-      });
+      } else if (table === 'user_status' && row.user_id === partnerUserId) {
+        setPartnerStatus(row);
+      }
+    });
+    // Filtered DELETE events may omit identifying columns. A signal contains only
+    // an ID. Recheck the affected record before dropping it from the local list.
+    const offDelete = onBroadcast('MOMENTS:DELETE_POST', async ({ postId }) => {
+      if (!isValidUuid(postId)) return;
+      const { data, error } = await supabase.from('couple_posts').select('id')
+        .eq('pair_code', pairCode).eq('id', postId).maybeSingle();
+      if (!error && !data) removePost(postId);
+    });
+    const offReaction = onBroadcast('MOMENTS:REACTION_UPDATE', async (event) => {
+      if (event?.action !== 'remove' || !isValidUuid(event.id)) return;
+      const { data, error } = await supabase.from('post_reactions').select('id')
+        .eq('pair_code', pairCode).eq('id', event.id).maybeSingle();
+      if (!error && !data) setReactions((prev) => prev.filter((r) => r.id !== event.id));
+    });
+    return () => { unsub(); offDelete(); offReaction(); };
+  }, [pairCode, partnerUserId, userId, onBroadcast, mergePost, mergeLog, mergeBalance, removePost]);
 
-      const optimisticImageUrl =
-        tempBlobUrls.length === 1 ? tempBlobUrls[0] : JSON.stringify(tempBlobUrls);
-
-      const optimisticPost: CouplePost = {
-        id: newId,
-        pair_code: pairCode,
-        author_id: userId,
-        author_nickname: nickname,
-        content: finalContent,
-        image_url: optimisticImageUrl,
-        mood: currentMood || null,
-        parent_id: parentPostId,
-        post_type: 'normal',
-        created_at: new Date().toISOString(),
-      };
-
-      setPosts((prev) => [...prev, optimisticPost]);
-      setTimeout(() => scrollToBottom(true), 40);
-
-      (async () => {
-        let resolvedList: string[] = imagesToUpload;
-        if (isSupabaseConfigured) {
-          resolvedList = await Promise.all(
-            blobsToUpload.map(async ({ img, blob }) => {
-              if (!blob) return img;
-              try {
-                const fileName = `${pairCode}/${Date.now()}_${Math.random()
-                  .toString(36)
-                  .substring(7)}.jpg`;
-                const uploadPromise = supabase.storage
-                  .from('chat-media')
-                  .upload(fileName, blob, { contentType: 'image/jpeg', upsert: true });
-                const timeoutPromise = new Promise<{ data: null; error: Error }>((resolve) =>
-                  setTimeout(() => resolve({ data: null, error: new Error('STORAGE_TIMEOUT') }), 5000)
-                );
-
-                const { data: uploadData, error: uploadErr } = await Promise.race([
-                  uploadPromise,
-                  timeoutPromise,
-                ]);
-                if (!uploadErr && uploadData) {
-                  const { data: pubData } = supabase.storage
-                    .from('chat-media')
-                    .getPublicUrl(fileName);
-                  if (pubData?.publicUrl) {
-                    return normalizeSupabasePublicUrl(pubData.publicUrl);
-                  }
-                }
-              } catch (_) {}
-              // 超时或 Storage 不可用时降级为压缩 Base64
-              return img;
-            })
-          );
-        }
-
-        const finalImageUrl =
-          resolvedList.length === 1 ? resolvedList[0] : JSON.stringify(resolvedList);
-        const finalPost: CouplePost = {
-          ...optimisticPost,
-          image_url: finalImageUrl,
-        };
-
-        // 本地替换临时 Blob URL 并释放内存 + 落盘
-        setPosts((prev) => {
-          const next = prev.map((p) => (p.id === newId ? finalPost : p));
-          persistPostsCache(pairCode, next);
-          return next;
-        });
-
-        tempBlobUrls.forEach((u) => {
-          if (u.startsWith('blob:')) {
-            try {
-              URL.revokeObjectURL(u);
-              blobUrlsRef.current.delete(u);
-            } catch (_) {}
-          }
-        });
-
-        // 单次广播与单次 INSERT
-        sendBroadcast('MOMENTS:NEW_POST', finalPost);
-        if (isSupabaseConfigured) {
-          await supabase.from('couple_posts').insert({
-            id: newId,
-            pair_code: pairCode,
-            author_id: userId,
-            author_nickname: nickname,
-            content: finalPost.content,
-            image_url: finalImageUrl,
-            mood: finalPost.mood || null,
-            parent_id: parentPostId,
-            post_type: finalPost.post_type,
-          });
-        }
-      })();
-    } catch (err) {
-      console.error('发送消息异常:', err);
+  const queueFiles = async (files: File[]) => {
+    if (processing || submitting || !files.length) return;
+    if (attachedImages.length + files.length > MAX_IMAGES) {
+      setMessageError(`每次最多发送 ${MAX_IMAGES} 张照片或涂鸦`);
+      return;
+    }
+    if (files.some((file) => !/^image\/(png|jpeg|webp|gif|avif)$/i.test(file.type) || file.size > 12 * 1024 * 1024)) {
+      setMessageError('请选择单张不超过 12 MB 的 JPEG、PNG、WebP、GIF 或 AVIF 图片');
+      return;
+    }
+    setProcessing(true);
+    setMessageError(null);
+    try {
+      const next: string[] = [];
+      for (const file of files) {
+        const compressed = await compressImage(file, 640, 0.65);
+        if (!compressed) throw new Error('图片无法读取');
+        next.push(compressed);
+      }
+      setAttachedImages((prev) => [...prev, ...next].slice(0, MAX_IMAGES));
+    } catch {
+      setMessageError('无法读取所选图片，请更换图片后重试');
     } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleFilesSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    void queueFiles(files);
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(e.clipboardData.files).filter((file) => file.type.startsWith('image/'));
+    if (!files.length) return;
+    e.preventDefault();
+    void queueFiles(files);
+  };
+
+  const handleSendMessage = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!pairCode || processing || sendingRef.current || (!content.trim() && !attachedImages.length)) return;
+    sendingRef.current = true;
+    setSubmitting(true);
+    setMessageError(null);
+    const parentId = replyingTo && isValidUuid(replyingTo.id) ? replyingTo.id : null;
+    const key = JSON.stringify([pairCode, content, selectedMood, parentId, attachedImages]);
+    if (draftRef.current?.key !== key) draftRef.current = { key, id: createUuid(), uploaded: new Set() };
+    const draft = draftRef.current;
+    const images = [...attachedImages];
+    try {
+      if (isSupabaseConfigured) {
+        for (let idx = 0; idx < images.length; idx++) {
+          const path = `${pairCode}/${draft.id}/${idx}.jpg`;
+          if (!draft.uploaded.has(path)) {
+            const blob = dataUrlToBlob(images[idx]);
+            if (!blob) throw new Error('无法读取图片，请更换图片后重试');
+            const upload = await withMediaTimeout(supabase.storage.from('chat-media')
+              .upload(path, blob, { contentType: 'image/jpeg', upsert: false }));
+            // A timed-out upload may have completed. Reuse its deterministic path.
+            if (upload.error) {
+              const { data, error } = await supabase.storage.from('chat-media').createSignedUrl(path, 60);
+              if (error || !data?.signedUrl) throw new Error('图片未上传，原图仍保留在输入区，请重试');
+            }
+            draft.uploaded.add(path);
+          }
+          images[idx] = path;
+        }
+      }
+      const post: CouplePost = {
+        id: draft.id, pair_code: pairCode, author_id: userId, author_nickname: nickname,
+        content: content.trim() || '[图片]', mood: selectedMood || null,
+        parent_id: parentId, post_type: 'normal', created_at: new Date().toISOString(),
+        image_url: images.length > 1 ? JSON.stringify(images) : images[0] || null,
+      };
+      let saved = post;
+      if (isSupabaseConfigured) {
+        const { created_at: _createdAt, ...row } = post;
+        const result = await supabase.from('couple_posts').insert(row).select('*').single();
+        if (result.error) {
+          const retry = await supabase.from('couple_posts').select('*')
+            .eq('pair_code', pairCode).eq('id', draft.id).eq('author_id', userId).maybeSingle();
+          if (!retry.data) throw new Error('发送未确认，内容已保留。请检查网络后直接重试');
+          saved = retry.data as CouplePost;
+        } else saved = result.data as CouplePost;
+      }
+      mergePost(saved);
+      draftRef.current = null;
+      setContent('');
+      setAttachedImages([]);
+      setReplyingTo(null);
+      setShowMoodMenu(false);
+      soundEffects.playPop();
+    } catch (err) {
+      setMessageError(err instanceof Error ? err.message : '发送未确认，请重试');
+    } finally {
+      sendingRef.current = false;
       setSubmitting(false);
     }
   };
 
-  // 6. 快捷状态打卡（0ms 乐观上屏 + 即时广播 + 后台并发持久化）
-  const handleSelectQuickStatus = (icon: string, text: string) => {
-    if (!pairCode) return;
-    const nowIso = new Date().toISOString();
-    const newId = createUuid();
-    const statusPostContent = `打卡状态：${icon} ${text}`;
-
-    const newPost: CouplePost = {
-      id: newId,
-      pair_code: pairCode,
-      author_id: userId,
-      author_nickname: nickname,
-      content: statusPostContent,
-      mood: icon,
-      post_type: 'status',
-      created_at: nowIso,
-    };
-
-    // A. 立即关闭抽屉、乐观更新列表与反馈，消除网络阻塞
-    setShowQuickStatus(false);
-    setPosts((prev) => {
-      const next = [...prev, newPost];
-      persistPostsCache(pairCode, next);
-      return next;
-    });
-    setTimeout(() => scrollToBottom(true), 40);
-    soundEffects.playDing();
+  const handleSelectQuickStatus = async (icon: string, text: string) => {
+    if (!pairCode || checkingIn) return;
+    setCheckingIn(true);
+    setMessageError(null);
     try {
-      confetti({ particleCount: 24, spread: 50, origin: { y: 0.7 }, ticks: 100 });
-    } catch (_) {}
-
-    // B. 立即通过单频道广播状态与新动态
-    sendBroadcast('MOMENTS:STATUS_UPDATE', {
-      user_id: userId,
-      pair_code: pairCode,
-      status_icon: icon,
-      status_text: text,
-      updated_at: nowIso,
-    });
-    sendBroadcast('MOMENTS:NEW_POST', newPost);
-
-    // C. 后台并发持久化至 Supabase，不阻塞 UI
-    if (isSupabaseConfigured) {
-      Promise.allSettled([
-        supabase.from('user_status').upsert({
-          user_id: userId,
-          pair_code: pairCode,
-          status_icon: icon,
-          status_text: text,
-          updated_at: nowIso,
-        }),
-        supabase.from('couple_posts').insert({
-          id: newId,
-          pair_code: pairCode,
-          author_id: userId,
-          author_nickname: nickname,
-          content: statusPostContent,
-          mood: icon,
-          post_type: 'status',
-        }),
-      ]).then((results) => {
-        results.forEach((r, idx) => {
-          const label = idx === 0 ? '更新状态异常:' : '写入打卡动态异常:';
-          if (r.status === 'rejected') {
-            console.warn(label, r.reason);
-          } else if ((r.value as any)?.error) {
-            console.warn(label, (r.value as any).error.message);
-          }
+      const id = createUuid();
+      if (isSupabaseConfigured) {
+        const { data, error } = await supabase.rpc('duo_check_in', {
+          p_pair_code: pairCode, p_icon: icon, p_text: text, p_id: id,
         });
-      });
-    }
-  };
-
-  // 7. 徽章增减入账（乐观秒级更新 + 双端广播 + 数据库持久化）
-  const handleAddBadge = async (
-    receiverId: string,
-    receiverNickname: string,
-    badgeType: BadgeType,
-    delta: number,
-    reasonText: string,
-    postId?: string
-  ) => {
-    if (!pairCode) return;
-
-    const newLog: BadgeLog = {
-      id: createUuid(),
-      pair_code: pairCode,
-      sender_id: userId,
-      sender_nickname: nickname,
-      receiver_id: receiverId,
-      receiver_nickname: receiverNickname,
-      badge_type: badgeType,
-      delta,
-      reason: reasonText,
-      post_id: isValidUuid(postId) ? postId : undefined,
-      created_at: new Date().toISOString(),
-    };
-
-    // A. 立即乐观更新当前用户的徽章余额并落盘缓存
-    setBalances((prev) => {
-      const next = [...prev];
-      const idx = next.findIndex((b) => b.badge_type === badgeType && isSameUserInRoom(b.user_id, receiverId));
-      if (idx >= 0) {
-        next[idx] = {
-          ...next[idx],
-          count: Math.max(0, next[idx].count + delta),
-          updated_at: new Date().toISOString(),
-        };
+        if (error || !data?.post) throw new Error('打卡未确认');
+        mergePost(data.post);
       } else {
-        next.push({
-          pair_code: pairCode,
-          user_id: receiverId,
-          badge_type: badgeType,
-          count: Math.max(0, delta),
-          updated_at: new Date().toISOString(),
-        });
+        mergePost({ id, pair_code: pairCode, author_id: userId, author_nickname: nickname,
+          content: `打卡状态：${icon} ${text}`, mood: icon, post_type: 'status', created_at: new Date().toISOString() });
       }
-      try {
-        localStorage.setItem(`duo_moments_balances_${pairCode}`, JSON.stringify(next));
-      } catch (_) {}
-      return next;
-    });
-
-    // B. 立即乐观更新账本流水并落盘缓存
-    processedBadgeLogIdsRef.current.add(newLog.id);
-    setBadgeLogs((prev) => {
-      const nextLogs = [newLog, ...prev];
-      try {
-        localStorage.setItem(`duo_moments_logs_${pairCode}`, JSON.stringify(nextLogs));
-      } catch (_) {}
-      return nextLogs;
-    });
-
-    // C. 立即通过全局单频道广播给对方（同步对方界面的余额与账本流水）
-    sendBroadcast('MOMENTS:BADGE_UPDATE', {
-      receiverId,
-      badgeType,
-      delta,
-      log: newLog,
-    });
-
-    // D. 异步原子同步到 Supabase 数据库（调用 RPC increment_badge_balance 消除并发覆盖丢失）
-    if (isSupabaseConfigured) {
-      try {
-        const receiverRole = receiverId.includes('host')
-          ? 'host'
-          : receiverId.includes('guest')
-          ? 'guest'
-          : receiverId;
-
-        const { error: rpcError } = await supabase.rpc('increment_badge_balance', {
-          p_pair_code: pairCode,
-          p_role: receiverRole,
-          p_badge_type: badgeType,
-          p_delta: delta,
-        });
-
-        if (rpcError) {
-          console.warn('原子更新徽章 RPC 异常（请确认已执行 migration_v6_atomic_perf.sql）:', rpcError.message);
-        }
-
-        const { error: logErr } = await supabase.from('badge_logs').insert({
-          id: newLog.id,
-          pair_code: pairCode,
-          sender_id: userId,
-          sender_nickname: nickname,
-          receiver_id: receiverId,
-          receiver_nickname: receiverNickname,
-          badge_type: badgeType,
-          delta,
-          reason: reasonText,
-          post_id: isValidUuid(postId) ? postId : null,
-        });
-        if (logErr) console.warn('写入徽章流水异常:', logErr.message);
-      } catch (err) {
-        console.error('增加徽章持久化异常:', err);
-      }
+      setShowQuickStatus(false);
+      soundEffects.playDing();
+      confetti({ particleCount: 24, spread: 50, origin: { y: 0.7 }, ticks: 100 });
+    } catch {
+      setMessageError('打卡未确认，请刷新核对后重试');
+    } finally {
+      setCheckingIn(false);
     }
   };
 
-  // 8. 贴纸表态切换
+  const handleAddBadge = async (
+    receiverId: string, receiverNickname: string, badgeType: BadgeType,
+    delta: number, reasonText: string, postId?: string
+  ) => {
+    if (!pairCode) throw new Error('请先加入房间');
+    const key = JSON.stringify([pairCode, userId, receiverId, badgeType, delta, reasonText, postId]);
+    if (badgeOperationRef.current?.key !== key) badgeOperationRef.current = { key, id: createUuid() };
+    const id = badgeOperationRef.current.id;
+    if (isSupabaseConfigured) {
+      const { data, error } = await supabase.rpc('adjust_badge', {
+        p_pair_code: pairCode, p_recipient: receiverId, p_badge_type: badgeType,
+        p_delta: delta, p_reason: reasonText, p_post_id: isValidUuid(postId) ? postId : null,
+        p_operation_id: id,
+      });
+      if (error || !data?.log || !data?.balance) {
+        throw new Error(error?.code === 'P0001' ? error.message : '记账未确认，请保持内容不变并重试');
+      }
+      mergeLog(data.log);
+      mergeBalance(data.balance);
+    } else {
+      const before = balances.find((b) => isSameUserInRoom(b.user_id, receiverId) && b.badge_type === badgeType)?.count || 0;
+      const change = Math.max(-before, delta);
+      if (!change) throw new Error('余额为零，没有可扣除的资产');
+      const now = new Date().toISOString();
+      mergeLog({ id, pair_code: pairCode, sender_id: userId, sender_nickname: nickname,
+        receiver_id: receiverId, receiver_nickname: receiverNickname, badge_type: badgeType,
+        delta: change, reason: reasonText, post_id: postId, created_at: now });
+      mergeBalance({ pair_code: pairCode, user_id: receiverId, badge_type: badgeType,
+        count: before + change, updated_at: now });
+    }
+    badgeOperationRef.current = null;
+  };
+
   const handleToggleReaction = async (postId: string, emoji: string) => {
     if (!pairCode) return;
-    const existing = reactions.find(
-      (r) => r.post_id === postId && r.user_id === userId && r.emoji === emoji
-    );
-
-    if (existing) {
-      setReactions((prev) => prev.filter((r) => r.id !== existing.id));
-      sendBroadcast('MOMENTS:REACTION_UPDATE', {
-        action: 'remove',
-        postId,
-        emoji,
-        userId,
-      });
-      if (isSupabaseConfigured) {
-        if (isValidUuid(existing.id)) {
-          await supabase.from('post_reactions').delete().eq('id', existing.id);
-        } else {
-          await supabase
-            .from('post_reactions')
-            .delete()
-            .match({ pair_code: pairCode, post_id: postId, user_id: userId, emoji });
+    const key = postId + emoji;
+    if (pendingReactions.current.has(key)) return;
+    pendingReactions.current.add(key);
+    setMessageError(null);
+    const existing = reactions.find((r) => r.post_id === postId && r.user_id === userId && r.emoji === emoji);
+    try {
+      if (existing) {
+        if (isSupabaseConfigured) {
+          const { error } = await supabase.from('post_reactions').delete()
+            .eq('id', existing.id).eq('pair_code', pairCode).eq('user_id', userId);
+          if (error) throw error;
+          sendBroadcast('MOMENTS:REACTION_UPDATE', { action: 'remove', id: existing.id });
         }
+        setReactions((prev) => prev.filter((r) => r.id !== existing.id));
+      } else {
+        const reaction: PostReaction = {
+          id: createUuid(), pair_code: pairCode, post_id: postId, user_id: userId,
+          user_nickname: nickname, emoji, created_at: new Date().toISOString(),
+        };
+        if (isSupabaseConfigured) {
+          const { created_at: _createdAt, ...payload } = reaction;
+          const { error } = await supabase.from('post_reactions').insert(payload);
+          if (error) throw error;
+        }
+        setReactions((prev) => prev.some((r) => r.id === reaction.id) ? prev : [...prev, reaction]);
+        soundEffects.playDing();
       }
-    } else {
-      const newReaction: PostReaction = {
-        id: createUuid(),
-        pair_code: pairCode,
-        post_id: postId,
-        user_id: userId,
-        user_nickname: nickname,
-        emoji,
-        created_at: new Date().toISOString(),
-      };
-      setReactions((prev) => [...prev, newReaction]);
-      soundEffects.playDing();
-      sendBroadcast('MOMENTS:REACTION_UPDATE', {
-        action: 'add',
-        postId,
-        emoji,
-        newReaction,
-      });
-      if (isSupabaseConfigured && isValidUuid(postId)) {
-        const { error } = await supabase.from('post_reactions').insert({
-          id: newReaction.id,
-          pair_code: pairCode,
-          post_id: postId,
-          user_id: userId,
-          user_nickname: nickname,
-          emoji,
-        });
-        if (error) console.warn('写入贴纸表态异常:', error.message);
-      }
+    } catch {
+      setMessageError('表情更新失败，请刷新后重试');
+    } finally {
+      pendingReactions.current.delete(key);
     }
   };
 
-  // 9. 删除消息
   const handleDeletePost = async (postId: string) => {
-    const nextPosts = posts.filter((p) => p.id !== postId);
-    setPosts(nextPosts);
-    if (pairCode) persistPostsCache(pairCode, nextPosts);
-
-    sendBroadcast('MOMENTS:DELETE_POST', { postId });
-
-    if (isSupabaseConfigured && isValidUuid(postId)) {
-      const { error } = await supabase.from('couple_posts').delete().eq('id', postId);
-      if (error) console.warn('删除消息失败:', error.message);
+    if (!pairCode || !window.confirm('确认删除这条动态？已发送的回复会保留。')) return;
+    try {
+      if (isSupabaseConfigured) {
+        const { error, data } = await supabase.from('couple_posts').delete()
+          .eq('id', postId).eq('pair_code', pairCode).eq('author_id', userId).select('id');
+        if (error || !data?.length) throw new Error('删除未确认');
+        sendBroadcast('MOMENTS:DELETE_POST', { postId });
+      }
+      removePost(postId);
+    } catch {
+      setMessageError('未能确认删除，请刷新后重试');
     }
   };
 
-  // 10. 引用回复
   const handleStartReply = (post: CouplePost) => {
     setReplyingTo(post);
     textareaRef.current?.focus();
@@ -1237,10 +885,20 @@ export default function MomentsPage() {
               <span className="truncate">{partnerStatus.status_text}</span>
             </span>
           ) : (
-            <span className="text-slate-400">在线</span>
+            <span className="text-slate-400">{partnerOnline ? '在线' : '离线'}</span>
           )}
         </div>
       </div>
+
+      {(messageError || mediaError) && (
+        <div role="alert" className="flex items-center justify-between p-2 text-xs text-rose-800 bg-rose-50 rounded-lg">
+          {messageError || '部分图片暂时无法读取'}
+          <button type="button" className="p-2 underline" onClick={() => {
+            setMessageError(null);
+            void fetchAllData();
+          }}>刷新</button>
+        </div>
+      )}
 
       {/* 中间核心：QQ 式对话布局消息流（左侧对方，右侧自己） */}
       <div
@@ -1264,12 +922,12 @@ export default function MomentsPage() {
         )}
         {posts.length === 0 ? (
           <div className="py-20 text-center text-slate-400 text-xs font-mono space-y-1">
-            <p>暂无动态</p>
+            <p>{loading ? '正在读取动态…' : '暂无动态'}</p>
           </div>
         ) : (
           posts.map((post, idx) => {
             const isMine = post.author_id === userId;
-            const images = parseImages(post.image_url);
+            const images = resolveImages(post.image_url);
             const parentPost = post.parent_id
               ? posts.find((p) => p.id === post.parent_id)
               : null;
@@ -1369,14 +1027,16 @@ export default function MomentsPage() {
                               setViewingSyncReport(post.meta.report_snapshot as SyncReportSnapshot);
                               return;
                             }
-                            if (isSupabaseConfigured && post.meta?.session_id) {
-                              const { data } = await supabase.rpc('get_sync_report_detail', {
-                                p_session_id: post.meta.session_id,
-                              });
-                              if (data?.session?.report_snapshot) {
-                                setViewingSyncReport(data.session.report_snapshot as SyncReportSnapshot);
-                              }
-                            }
+                        if (isSupabaseConfigured && post.meta?.session_id) {
+                          const { data } = await supabase.rpc('get_sync_report_detail', {
+                            p_session_id: post.meta.session_id,
+                          });
+                          if (data?.session?.report_snapshot) {
+                            setViewingSyncReport(data.session.report_snapshot as SyncReportSnapshot);
+                            return;
+                          }
+                        }
+                        setMessageError('暂时无法读取这份战报，请稍后重试');
                           }}
                           className="px-2.5 py-1.5 rounded-lg bg-[#545E79] hover:bg-[#3D465C] text-white text-[11px] font-bold transition-colors"
                         >
@@ -1428,10 +1088,9 @@ export default function MomentsPage() {
                                 sid,
                                 role === 'host' ? 'host' : 'guest'
                               );
-                              if (data?.session && data.lines.length > 0) {
-                                setViewingFoldStory({ session: data.session, lines: data.lines });
-                              }
-                            } catch {}
+                          if (!data?.session || !data.lines.length) throw new Error('故事暂无正文');
+                          setViewingFoldStory({ session: data.session, lines: data.lines });
+                        } catch { setMessageError('无法读取故事全文，请稍后重试'); }
                           }}
                           className="px-2.5 py-1.5 rounded-lg bg-[#545E79] hover:bg-[#3D465C] text-white text-[11px] font-bold transition-colors"
                         >
@@ -1474,7 +1133,7 @@ export default function MomentsPage() {
                       >
                         {/* 紧凑单行引用回复摘要 */}
                         {parentPost && (() => {
-                          const parentImages = parentPost.image_url ? parseImages(parentPost.image_url) : [];
+                          const parentImages = parentPost.image_url ? resolveImages(parentPost.image_url) : [];
                           const displayContent = parentPost.content === '[图片]' && parentImages.length > 0
                             ? (parentImages.length > 1 ? `[${parentImages.length}张图片/涂鸦]` : '[图片/手绘涂鸦]')
                             : parentPost.content || '[图片/涂鸦]';
@@ -1548,7 +1207,7 @@ export default function MomentsPage() {
                               >
                                 <img
                                   src={imgUrl}
-                                  alt="media"
+                                  alt="图片暂时无法加载" loading="lazy" decoding="async"
                                   className={`object-cover ${
                                     images.length === 1
                                       ? 'max-h-48 max-w-full rounded-lg'
@@ -1661,7 +1320,7 @@ export default function MomentsPage() {
       <div className="relative z-20 w-full min-w-0 max-w-full bg-white/95 backdrop-blur-md rounded-2xl border border-[#BDC6E3] shadow-md px-2 py-1.5 space-y-1 shrink-0 mt-1">
         {/* 引用回复提示条（带图片/涂鸦缩略图） */}
         {replyingTo && (() => {
-          const replyingImages = replyingTo.image_url ? parseImages(replyingTo.image_url) : [];
+          const replyingImages = replyingTo.image_url ? resolveImages(replyingTo.image_url) : [];
           const displayContent = replyingTo.content === '[图片]' && replyingImages.length > 0
             ? (replyingImages.length > 1 ? `[${replyingImages.length}张图片/涂鸦]` : '[图片/手绘涂鸦]')
             : replyingTo.content.slice(0, 30);
@@ -1700,7 +1359,7 @@ export default function MomentsPage() {
                 <img src={img} alt="preview" className="w-full h-full object-cover" />
                 <button
                   type="button"
-                  onClick={() => setAttachedImages((prev) => prev.filter((_, idx) => idx !== i))}
+                  disabled={submitting || processing} onClick={() => setAttachedImages((prev) => prev.filter((_, idx) => idx !== i))}
                   className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-[#545E79] text-white flex items-center justify-center text-[10px]"
                 >
                   <X className="w-2.5 h-2.5" />
@@ -1742,7 +1401,7 @@ export default function MomentsPage() {
         {/* 快捷打卡展开抽屉 */}
         {showQuickStatus && (
           <div className="w-full min-w-0 max-w-full pt-1 pb-1.5 border-b border-[#CAD4EE]/40 animate-fade-in">
-            <QuickStatusBar onSelectStatus={handleSelectQuickStatus} />
+            <QuickStatusBar disabled={checkingIn} onSelectStatus={handleSelectQuickStatus} />
           </div>
         )}
 
@@ -1753,14 +1412,14 @@ export default function MomentsPage() {
             <input
               type="file"
               multiple
-              accept="image/*"
+              accept="image/jpeg,image/png,image/webp,image/gif,image/avif"
               ref={fileInputRef}
               onChange={handleFilesSelect}
               className="hidden"
             />
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              disabled={processing || submitting} onClick={() => fileInputRef.current?.click()}
               className="p-1.5 rounded-lg hover:bg-[#EEF3FD] text-[#545E79] flex items-center gap-1 text-xs transition-colors"
               title="上传图片"
             >
@@ -1771,7 +1430,7 @@ export default function MomentsPage() {
             {/* 手绘涂鸦 */}
             <button
               type="button"
-              onClick={() => setShowDoodleModal(true)}
+              disabled={processing || submitting || attachedImages.length >= MAX_IMAGES} onClick={() => setShowDoodleModal(true)}
               className="p-1.5 rounded-lg hover:bg-[#EEF3FD] text-[#545E79] flex items-center gap-1 text-xs transition-colors"
               title="手绘涂鸦"
             >
@@ -1822,6 +1481,7 @@ export default function MomentsPage() {
         <form onSubmit={handleSendMessage} className="flex items-end gap-2">
           <textarea
             ref={textareaRef}
+            readOnly={submitting}
             rows={1}
             value={content}
             onChange={(e) => setContent(e.target.value)}
@@ -1846,11 +1506,11 @@ export default function MomentsPage() {
 
           <button
             type="submit"
-            disabled={submitting || (!content.trim() && attachedImages.length === 0)}
+            disabled={submitting || processing || (!content.trim() && attachedImages.length === 0)}
             className="px-4 py-2 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-xs font-semibold shadow-xs transition-all flex items-center gap-1 font-mono shrink-0 active:scale-95"
           >
             <Send className="w-3.5 h-3.5" />
-            <span>发送</span>
+            <span>{processing ? '压缩中…' : submitting ? '发送中…' : '发送'}</span>
           </button>
         </form>
       </div>
@@ -1873,6 +1533,9 @@ export default function MomentsPage() {
         partnerUserId={partnerUserId}
         balances={balances}
         logs={badgeLogs}
+        moreLogs={moreLogs}
+        loadingLogs={loadingLogs}
+        loadOlderLogs={loadOlderLogs}
         onAddBadge={handleAddBadge}
         prefilledPostId={prefilledPostId}
         defaultTab={ledgerDefaultTab}

@@ -135,15 +135,9 @@ export default function SyncMatchPage() {
   };
 
   const handleStartNewFromSetup = async () => {
-    if (session?.status === 'playing' && revealedCount > 0) {
-      const settleFirst = window.confirm(
-        `当前进行中的局已有 ${revealedCount} 道已揭晓题目。点「确定」先结算生成战报；点「取消」直接开启新一局。`
-      );
-      if (settleFirst) {
-        await handleFinishSession();
-        return;
-      }
-    }
+    if (session?.status === 'playing' && !window.confirm(
+      '新开一局会结束当前对局，未揭晓题目将无法补答。若要保留战报，请先继续这一局并结算。确认开启新一局？'
+    )) return;
     await startNewSession({
       categories: selectedCats,
       promptTypes: selectedTypes,
@@ -514,8 +508,8 @@ export default function SyncMatchPage() {
       <AITopicModal
         isOpen={showAITopicModal}
         pairCode={pairCode}
-        categories={session?.status === 'playing' ? session.categories : selectedCats}
-        promptTypes={session?.status === 'playing' ? session.prompt_types : selectedTypes}
+        categories={!showSetupView && session?.status === 'playing' ? session.categories : selectedCats}
+        promptTypes={!showSetupView && session?.status === 'playing' ? session.prompt_types : selectedTypes}
         onClose={() => setShowAITopicModal(false)}
         onOpenAISettings={() => setShowAISettings(true)}
         onEnqueue={enqueueAIPrompts}

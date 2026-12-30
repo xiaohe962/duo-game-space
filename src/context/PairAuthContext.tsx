@@ -16,6 +16,7 @@ import {
   clearLocalRoomAIConfig,
   clearGeminiModelCaches,
 } from '@/lib/ai/guessAI';
+import { invalidateRoomAIRequests } from '@/lib/ai/config';
 
 type BroadcastHandler = (payload: any) => void;
 
@@ -185,6 +186,7 @@ function clearRoomLocalCaches(roomCodes: string[] = []) {
       if (code) {
         localStorage.removeItem(`${STORAGE_KEY_ROOM_CACHE}_${code}`);
         localStorage.removeItem(`duo_room_ai_config_${code}`);
+        for (const kind of ['posts','logs','balances']) localStorage.removeItem(`duo_moments_${kind}_${code}`);
       }
     }
     Object.keys(localStorage).forEach((k) => {
@@ -253,6 +255,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
 
   const sessionUserIdRef = useRef<string | null>(null);
   const sessionFetchSeqRef = useRef<number>(0);
+  const sessionInFlightRef = useRef<{ uid: string | null; seq: number; task: Promise<void> } | null>(null);
   const pairCodeRef = useRef<string | null>(pairCode);
   const roleRef = useRef<PlayerRole>(role);
   const nicknameRef = useRef<string>(nickname);
@@ -287,6 +290,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const resetChannelRuntime = useCallback(() => {
+    invalidateRoomAIRequests(pairCodeRef.current);
     if (channelRef.current) {
       const stale = channelRef.current;
       channelRef.current = null;
@@ -359,10 +363,10 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         (nextCode !== null && channelPairCodeRef.current !== null && channelPairCodeRef.current !== nextCode);
 
       if (switchingRoom) {
-        clearGeminiModelCaches();
         resetChannelRuntime();
+        if (pairCodeRef.current && isSupabaseConfigured) clearRoomLocalCaches([pairCodeRef.current]);
+        clearGeminiModelCaches();
       }
-
       pairCodeRef.current = nextCode;
       roomRef.current = nextRoom;
       setPairCode(nextCode);
@@ -387,7 +391,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           localStorage.setItem(STORAGE_KEY_NICKNAME, resolvedNick);
         } catch (_) {}
 
-        void pullRemoteRoomAIConfig(nextCode);
+        if (switchingRoom || nextRoom.status === 'paired') void pullRemoteRoomAIConfig(nextCode);
       } else {
         try {
           localStorage.removeItem(STORAGE_KEY_CODE);
@@ -406,7 +410,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     [applyServerClock, cacheRoomLocally, resetChannelRuntime]
   );
 
-  const refreshSessionRoom = useCallback(async () => {
+  const loadSessionRoom = useCallback(async () => {
     if (!isSupabaseConfigured) {
       if (typeof window === 'undefined') return;
       try {
@@ -440,7 +444,11 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
 
     const seq = ++sessionFetchSeqRef.current;
     try {
-      const { data, error } = await supabase.rpc('get_my_room_session');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      const { data, error } = await Promise.resolve(
+        supabase.rpc('get_my_room_session').abortSignal(controller.signal)
+      ).finally(() => clearTimeout(timer));
       if (seq !== sessionFetchSeqRef.current) return;
       if (error) {
         const msg = (error.message || '').trim();
@@ -460,7 +468,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       const res = data as SessionRpcResult | null;
-      if (res?.ok) {
+      if (res?.ok && (!res.profile || res.profile.id === sessionUserIdRef.current)) {
         setSessionError(null);
         applyRoomSessionState(res);
       } else {
@@ -472,6 +480,34 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       setSessionError(err?.message ? `拉取会话异常：${err.message}` : '网络异常，暂无法同步房间状态');
     }
   }, [applyRoomSessionState]);
+
+  // 登录事件和表单可能同时请求。同一账号的一次恢复只占用一个请求。
+  const refreshSessionRoom = useCallback((): Promise<void> => {
+    const uid = sessionUserIdRef.current;
+    const pending = sessionInFlightRef.current;
+    if (pending && pending.uid === uid && pending.seq === sessionFetchSeqRef.current) return pending.task;
+    const task = loadSessionRoom().finally(() => {
+      if (sessionInFlightRef.current?.task === task) sessionInFlightRef.current = null;
+    });
+    sessionInFlightRef.current = { uid, seq: sessionFetchSeqRef.current, task };
+    return task;
+  }, [loadSessionRoom]);
+
+  // 私有频道不能跨房间发消息。原房重聚时，即使已在大厅也要等到对账结束。
+  useEffect(() => {
+    if (!isSupabaseConfigured || !sessionUserId || isPaired || !activeMatchCode) return;
+    const expires = Date.parse(activeMatchCode.expires_at);
+    if (!Number.isFinite(expires)) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      if (document.visibilityState === 'hidden') return;
+      await refreshSessionRoom();
+      if (!cancelled && Date.now() + serverClockOffsetMs < expires) timer = setTimeout(poll, 4500);
+    };
+    timer = setTimeout(poll, 4500);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [sessionUserId, isPaired, activeMatchCode?.code, activeMatchCode?.expires_at, serverClockOffsetMs, refreshSessionRoom]);
 
   // 1. 初始化 Supabase Auth 会话并监听账号切换（避免在 onAuthStateChange 内直接 await RPC 防死锁）
   useEffect(() => {
@@ -523,6 +559,9 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       const nextUser = session?.user ?? null;
       const nextUid = nextUser?.id ?? null;
       if (event === 'SIGNED_OUT') {
+        sessionFetchSeqRef.current += 1;
+        invalidateRoomAIRequests();
+        clearLocalDuoCaches();
         sessionUserIdRef.current = null;
         setSessionUserId(null);
         return;
@@ -538,6 +577,14 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       }
       // 忽略相同账号的 TOKEN_REFRESHED，避免无谓重拉状态导致界面闪烁
       if (nextUid !== sessionUserIdRef.current) {
+        sessionFetchSeqRef.current += 1;
+        if (sessionUserIdRef.current && pairCodeRef.current) {
+          resetChannelRuntime();
+          clearRoomLocalCaches([pairCodeRef.current]);
+          setPairCode(null);
+          setRoom(null);
+          setActiveMatchCode(null);
+        }
         sessionUserIdRef.current = nextUid;
         setSessionUserId(nextUid);
       }
@@ -547,7 +594,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
       authSub.subscription.unsubscribe();
     };
-  }, [refreshSessionRoom]);
+  }, [refreshSessionRoom, resetChannelRuntime]);
 
   // 1.1 登录账号变化时，自动恢复/清空绑定的房间与资料
   useEffect(() => {
@@ -723,17 +770,13 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const signOutAccount = useCallback(async () => {
+    if (isSupabaseConfigured) {
+      const { error } = await supabase.auth.signOut({ scope: 'local' });
+      if (error) throw new Error('退出账号失败，请检查网络并重试');
+    }
     sessionFetchSeqRef.current += 1;
     resetChannelRuntime();
-
-    if (isSupabaseConfigured) {
-      try {
-        await supabase.auth.signOut();
-      } catch (err) {
-        console.warn('退出登录异常:', err);
-      }
-    }
-
+    invalidateRoomAIRequests();
     clearLocalDuoCaches();
     sessionUserIdRef.current = null;
     pairCodeRef.current = null;
@@ -753,9 +796,6 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
   const leaveRoom = useCallback(async () => {
     sessionFetchSeqRef.current += 1;
     const prevCode = pairCodeRef.current;
-    const prevRole = roleRef.current;
-    const prevChannel = channelRef.current;
-    const prevSubscribed = channelSubscribedRef.current;
 
     if (!isSupabaseConfigured) {
       resetChannelRuntime();
@@ -770,25 +810,8 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    // 退房前主动删除本人上传的共享 AI 配置（作为前端双保险，数据库触发器亦会兜底）
-    const currentAccountId = accountRef.current?.id;
-    if (prevCode && currentAccountId) {
-      try {
-        const { error: aiDelErr } = await supabase
-          .from('room_ai_configs')
-          .delete()
-          .eq('pair_code', prevCode)
-          .eq('owner_account_id', currentAccountId);
-        if (
-          aiDelErr &&
-          aiDelErr.code !== '42P01' &&
-          aiDelErr.code !== 'PGRST205'
-        ) {
-          console.warn('退房前清理本人共享 AI 配置异常:', aiDelErr.message);
-        }
-      } catch (_) {}
-    }
-
+    // v15 在退房事务提交时清理已离场成员的共享配置，失败时不会提前删掉。
+    invalidateRoomAIRequests(prevCode);
     const { data, error } = await supabase.rpc('leave_current_room');
     if (error) {
       const msg = (error.message || '').toLowerCase();
@@ -807,27 +830,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       ? res.left_room_codes
       : (prevCode ? [prevCode] : []);
 
-    if (prevChannel && prevCode) {
-      const leavePayload = {
-        role: res.left_role || prevRole,
-        roomCode: prevCode,
-        at: Date.now(),
-      };
-      try {
-        if (typeof prevChannel.httpSend === 'function') {
-          await Promise.race([
-            prevChannel.httpSend('ROOM:PARTNER_LEFT', leavePayload),
-            new Promise((resolve) => setTimeout(resolve, 400)),
-          ]);
-        } else if (prevSubscribed) {
-          await Promise.race([
-            prevChannel.send({ type: 'broadcast', event: 'ROOM:PARTNER_LEFT', payload: leavePayload }),
-            new Promise((resolve) => setTimeout(resolve, 250)),
-          ]);
-        }
-      } catch (_) {}
-    }
-
+    sessionFetchSeqRef.current += 1;
     resetChannelRuntime();
     clearRoomLocalCaches(leftCodes);
     applyServerClock(res.server_now);
@@ -899,6 +902,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       throw new Error(res?.error || '生成匹配码失败，请重试');
     }
 
+    sessionFetchSeqRef.current += 1;
     applyRoomSessionState(res);
     return { code: res.match_code, expires_at: res.expires_at };
   };
@@ -948,41 +952,10 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       throw new Error(res?.error || '匹配码无效或已过期');
     }
 
+    sessionFetchSeqRef.current += 1;
     setSessionError(null);
     applyRoomSessionState(res);
-
-    const joinedRoom = sanitizeRoomRow(res.room);
-    if (joinedRoom) {
-      sendBroadcast('ROOM:PARTNER_JOINED', {
-        room: joinedRoom,
-        restored: Boolean(res.restored_room),
-      });
-      // 若重新匹配切回了双方曾进入过的原房间，同步向对方此前监听的临时房间频道发一次通知
-      if (res.replaced_room_code && res.replaced_room_code !== joinedRoom.code) {
-        const tempCh = supabase.channel(`duo_room_${res.replaced_room_code}`, {
-          config: { broadcast: { self: false, ack: false } },
-        });
-        const notifyPayload = {
-          room: joinedRoom,
-          restored: true,
-          targetRoomCode: joinedRoom.code,
-        };
-        try {
-          if (typeof tempCh.httpSend === 'function') {
-            void Promise.race([
-              tempCh.httpSend('ROOM:PARTNER_JOINED', notifyPayload),
-              new Promise((resolve) => setTimeout(resolve, 600)),
-            ]).finally(() => {
-              supabase.removeChannel(tempCh);
-            });
-          } else {
-            supabase.removeChannel(tempCh);
-          }
-        } catch (_) {
-          supabase.removeChannel(tempCh);
-        }
-      }
-    }
+    sendBroadcast('ROOM:PARTNER_JOINED', { restored: Boolean(res.restored_room) });
     return res.room.code;
   };
 
@@ -1090,9 +1063,9 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       retryReconnectTimerRef.current = null;
     }
     setConnectionStatus('reconnecting');
+    hadChannelDisconnectRef.current = true;
     setChannelEpoch((prev) => prev + 1);
-    setReconnectTick((prev) => prev + 1);
-    refreshSessionRoom();
+    void refreshSessionRoom();
   }, [refreshSessionRoom]);
 
   // 2. 全局唯一房间频道：广播总线 + Presence 在线感知 + postgres_changes 状态兜底
@@ -1109,6 +1082,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
 
     const channel = supabase.channel(`duo_room_${pairCode}`, {
       config: {
+        private: true,
         broadcast: { self: false, ack: true },
         presence: { key: userId },
       },
@@ -1117,30 +1091,13 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
     channelPairCodeRef.current = pairCode;
 
     channel.on('broadcast', { event: '*' }, (msg: any) => {
+      if (channelRef.current !== channel) return;
       const eventName: string | undefined = msg?.event;
       const payload = msg?.payload;
       if (!eventName) return;
 
-      if (eventName === 'ROOM:PARTNER_JOINED' && payload?.room) {
-        if (payload?.restored || (payload?.targetRoomCode && payload.targetRoomCode !== pairCode)) {
-          void refreshSessionRoom();
-        } else {
-          const nextRoom = sanitizeRoomRow(payload.room as CoupleRoom);
-          if (nextRoom) {
-            setRoom(nextRoom);
-            roomRef.current = nextRoom;
-            cacheRoomLocally(nextRoom);
-            if (nextRoom.guest_account_id) setActiveMatchCode(null);
-          }
-        }
-      } else if (eventName === 'ROOM:NICKNAME_UPDATE' && payload?.nickname) {
-        setRoom((prev) => {
-          if (!prev) return prev;
-          const field = payload.role === 'host' ? 'host_nickname' : 'guest_nickname';
-          const next = { ...prev, [field]: payload.nickname };
-          cacheRoomLocally(next);
-          return next;
-        });
+      if (eventName === 'ROOM:PARTNER_JOINED' || eventName === 'ROOM:NICKNAME_UPDATE') {
+        void refreshSessionRoom();
       } else if (eventName === 'ROOM:AI_CONFIG_SYNC') {
         // 无密钥信号：忽略任何广播体中的 config 字段，仅重新拉取云端受控表
         void pullRemoteRoomAIConfig(pairCode);
@@ -1167,13 +1124,14 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         'postgres_changes',
         { event: '*', schema: 'public', table: 'couple_rooms', filter: `code=eq.${pairCode}` },
         (change: any) => {
+          if (channelRef.current !== channel) return;
           const nextRow = sanitizeRoomRow(change?.new as CoupleRoom | undefined);
           if (nextRow && nextRow.code === pairCode) {
             setRoom(nextRow);
             roomRef.current = nextRow;
             cacheRoomLocally(nextRow);
             if (nextRow.guest_account_id || nextRow.status === 'closed') setActiveMatchCode(null);
-            if (nextRow.status === 'closed') {
+            if (nextRow.status === 'closed' || ![nextRow.host_account_id, nextRow.guest_account_id].includes(sessionUserId)) {
               void refreshSessionRoom();
             }
           } else if (change?.eventType === 'DELETE') {
@@ -1250,6 +1208,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       );
 
     const evaluatePresence = () => {
+      if (channelRef.current !== channel) return;
       const state = channel.presenceState();
       const presentKeys = Object.keys(state || {});
       const isPartnerHere = presentKeys.some(
@@ -1278,9 +1237,9 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       .on('presence', { event: 'join' }, evaluatePresence)
       .on('presence', { event: 'leave' }, evaluatePresence)
       .subscribe(async (status) => {
+        if (channelRef.current !== channel) return;
         if (status === 'SUBSCRIBED') {
           const wasDisconnected = hadChannelDisconnectRef.current;
-          const isSubsequentSubscribe = hadChannelSubscribedRef.current;
           hadChannelSubscribedRef.current = true;
           hadChannelDisconnectRef.current = false;
           retryAttemptsRef.current = 0;
@@ -1293,9 +1252,9 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
 
           flushPendingBroadcasts(channel);
 
-          if (isSubsequentSubscribe && wasDisconnected) {
+          if (wasDisconnected) {
             setReconnectTick((prev) => prev + 1);
-            refreshSessionRoom();
+            void refreshSessionRoom();
           }
 
           try {
@@ -1320,6 +1279,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           hadChannelDisconnectRef.current = true;
           if (!isDormantRef.current) {
             setConnectionStatus('reconnecting');
+            scheduleChannelRecovery();
           }
         }
       });
@@ -1383,8 +1343,8 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
           if (pairCodeRef.current) {
             isDormantRef.current = false;
             setConnectionStatus('reconnecting');
+            hadChannelDisconnectRef.current = true;
             setChannelEpoch((prev) => prev + 1);
-            setReconnectTick((prev) => prev + 1);
           }
           refreshSessionRoom();
         }
@@ -1447,6 +1407,11 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
 
   const updateNickname = async (newNickname: string) => {
     const clean = newNickname.trim().slice(0, 32) || '玩家';
+    if (isSupabaseConfigured) {
+      const { data, error } = await supabase.rpc('update_my_nickname', { p_nickname: clean });
+      if (error || !data?.ok) throw new Error(data?.error || '昵称未保存，请检查网络后重试');
+      sessionFetchSeqRef.current += 1;
+    }
     setNickname(clean);
     nicknameRef.current = clean;
     try {
@@ -1490,12 +1455,6 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    const { data, error } = await supabase.rpc('update_my_nickname', {
-      p_nickname: clean,
-    });
-    if (error || (data && !(data as SessionRpcResult).ok)) {
-      console.warn('更新昵称持久化失败:', error?.message || (data as SessionRpcResult)?.error);
-    }
   };
 
   const refreshRoom = async () => {

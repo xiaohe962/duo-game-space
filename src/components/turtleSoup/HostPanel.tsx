@@ -37,7 +37,7 @@ export function HostPanel({
   const pendingQuestions = messages.filter(
     (m) => (m.msg_type === 'question' || m.msg_type === 'guess_bottom') && !m.verdict
   );
-  const activePending = pendingQuestions[pendingQuestions.length - 1] || null;
+  const activePending = pendingQuestions[0] || null;
 
   const handleVerdict = async (verdict: TurtleSoupVerdict) => {
     if (!activePending || busyId) return;
@@ -45,6 +45,8 @@ export function HostPanel({
     try {
       await onAnswerQuestion(activePending.id, verdict, note);
       setNote('');
+    } catch (e: any) {
+      window.alert(e?.message || '判定失败，提示仍保留');
     } finally {
       setBusyId(null);
     }

@@ -165,8 +165,9 @@ export async function fetchActiveOrLatestFoldStory(
     .select('id, status, updated_at')
     .eq('room_code', roomCode)
     .in('status', ['writing', 'revealed'])
-    .order('updated_at', { ascending: false })
-    .limit(5);
+    .order('status', { ascending: false }) // writing 优先
+    .order('created_at', { ascending: false })
+    .limit(1);
   if (error) throw error;
 
   const list = data || [];
@@ -258,22 +259,23 @@ export async function createFoldStorySession(params: {
     };
   }
 
-  const { data, error } = await supabase
-    .from('fold_story_sessions')
-    .insert(row)
-    .select('*')
-    .single();
+  const { data, error } = await supabase.rpc('start_fold_story', {
+    p_room_code: params.roomCode, p_mode: params.mode, p_blind: params.classicBlindAll,
+    p_theme: params.theme, p_lines: target,
+  });
   if (error) throw error;
-  return {
-    session: normalizeSession(data),
-    can_undo: false,
-    folded_count: 0,
-    last_line: null,
-    lines: [],
-  };
+  return data;
 }
 
-export async function abandonFoldStorySession(roomCode: string, sessionId: string): Promise<void> {
+async function playFoldTurn(sessionId: string, version: string, action: string, text: string | null = null) {
+  const { data, error } = await supabase.rpc('play_fold_turn', {
+    p_session_id: sessionId, p_version: version, p_action: action, p_text: text,
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function abandonFoldStorySession(roomCode: string, sessionId: string, version: string): Promise<void> {
   const now = new Date().toISOString();
   if (!isSupabaseConfigured) {
     const list = readJson<FoldStorySession[]>(lsKeySessions(roomCode), []);
@@ -284,20 +286,13 @@ export async function abandonFoldStorySession(roomCode: string, sessionId: strin
     }
     return;
   }
-  const { error } = await supabase
-    .from('fold_story_sessions')
-    .update({ status: 'abandoned', ended_at: now, updated_at: now })
-    .eq('id', sessionId)
-    .eq('room_code', roomCode);
-  if (error) throw error;
+  await playFoldTurn(sessionId, version, 'abandon');
 }
 
 export async function savePendingTwistCard(
-  roomCode: string,
-  sessionId: string,
-  twistCard: string | null,
-  rerolls: number
-): Promise<void> {
+  roomCode: string, session: FoldStorySession, mySlot: PlayerSlot, twistCard: string, rerolls: number
+): Promise<FoldStoryStatePayload> {
+  const sessionId = session.id;
   const now = new Date().toISOString();
   if (!isSupabaseConfigured) {
     const list = readJson<FoldStorySession[]>(lsKeySessions(roomCode), []);
@@ -311,21 +306,13 @@ export async function savePendingTwistCard(
       };
       writeJson(lsKeySessions(roomCode), list);
     }
-    return;
+    return buildLocalState(roomCode, sessionId, mySlot)!;
   }
-  const { error } = await supabase
-    .from('fold_story_sessions')
-    .update({
-      pending_twist_card: twistCard,
-      pending_twist_rerolls: rerolls,
-      updated_at: now,
-    })
-    .eq('id', sessionId)
-    .eq('room_code', roomCode);
-  if (error) throw error;
+  return playFoldTurn(sessionId, session.updated_at, 'twist', twistCard);
 }
 
 export async function submitFoldLine(params: {
+  version: string;
   roomCode: string;
   sessionId: string;
   mySlot: PlayerSlot;
@@ -363,6 +350,7 @@ export async function submitFoldLine(params: {
       author_name: params.authorName || '我',
       content: clean,
       twist_card: finalTwist,
+      twist_rerolls: s.pending_twist_rerolls,
       created_at: now,
     };
 
@@ -386,28 +374,12 @@ export async function submitFoldLine(params: {
     return buildLocalState(params.roomCode, s.id, params.mySlot)!;
   }
 
-  const { data, error } = await supabase.rpc('submit_fold_line', {
-    p_session_id: params.sessionId,
-    p_player_slot: params.mySlot,
-    p_author_name: params.authorName,
-    p_content: params.content,
-    p_twist_card: params.twistCard,
-  });
-  if (error) throw error;
-  return {
-    session: normalizeSession(data.session),
-    can_undo: Boolean(data.can_undo),
-    folded_count: Number(data.folded_count || 0),
-    last_line: data.last_line || null,
-    lines: Array.isArray(data.lines) ? data.lines : [],
-  };
+  return playFoldTurn(params.sessionId, params.version, 'submit', params.content);
 }
 
 export async function undoLastFoldLine(
-  roomCode: string,
-  sessionId: string,
-  mySlot: PlayerSlot
-): Promise<{ session: FoldStorySession; undoneContent: string; undoneTwistCard: string | null }> {
+  roomCode: string, sessionId: string, mySlot: PlayerSlot, version: string
+): Promise<{ state: FoldStoryStatePayload; undoneContent: string; undoneTwistCard: string | null }> {
   if (!isSupabaseConfigured) {
     const now = new Date().toISOString();
     const sessions = readJson<FoldStorySession[]>(lsKeySessions(roomCode), []);
@@ -428,27 +400,23 @@ export async function undoLastFoldLine(
       current_line_count: Math.max(0, s.current_line_count - 1),
       current_turn_slot: mySlot,
       pending_twist_card: last.twist_card,
-      pending_twist_rerolls: 0,
+      pending_twist_rerolls: last.twist_rerolls || 0,
       updated_at: now,
     };
     sessions[sIdx] = updated;
     writeJson(lsKeySessions(roomCode), sessions);
     return {
-      session: updated,
+      state: buildLocalState(roomCode, sessionId, mySlot)!,
       undoneContent: last.content || '',
       undoneTwistCard: last.twist_card,
     };
   }
 
-  const { data, error } = await supabase.rpc('undo_last_fold_line', {
-    p_session_id: sessionId,
-    p_player_slot: mySlot,
-  });
-  if (error) throw error;
+  const { undone_content, undone_twist_card, ...state } = await playFoldTurn(sessionId, version, 'undo');
   return {
-    session: normalizeSession(data.session),
-    undoneContent: String(data.undone_content || ''),
-    undoneTwistCard: data.undone_twist_card || null,
+    state: state as FoldStoryStatePayload,
+    undoneContent: String(undone_content || ''),
+    undoneTwistCard: undone_twist_card || null,
   };
 }
 
@@ -489,12 +457,6 @@ export async function publishFoldStoryReportPost(params: {
     created_at: new Date().toISOString(),
   };
 
-  if (broadcastFn) {
-    try {
-      broadcastFn('MOMENTS:NEW_POST', post);
-    } catch {}
-  }
-
   if (!isSupabaseConfigured) {
     const prev = readJson<CouplePost[]>(lsKeyMockPosts(session.room_code), []);
     writeJson(lsKeyMockPosts(session.room_code), [post, ...prev]);
@@ -504,28 +466,14 @@ export async function publishFoldStoryReportPost(params: {
       list[idx].moment_post_id = newId;
       writeJson(lsKeySessions(session.room_code), list);
     }
+    broadcastFn?.('MOMENTS:NEW_POST', post);
     return post;
   }
 
-  const { error } = await supabase.from('couple_posts').insert({
-    id: newId,
-    pair_code: session.room_code,
-    author_id: authorId,
-    author_nickname: authorNickname,
-    content,
-    image_url: null,
-    mood: '📄',
-    parent_id: null,
-    post_type: 'fold_story_report',
-    meta,
+  const { data, error } = await supabase.rpc('duo_publish_report', {
+    p_room:session.room_code, p_session:session.id, p_game:'fold', p_content:content, p_meta:post.meta ?? {},
   });
-  if (error) throw error;
-
-  await supabase
-    .from('fold_story_sessions')
-    .update({ moment_post_id: newId, updated_at: new Date().toISOString() })
-    .eq('id', session.id)
-    .eq('room_code', session.room_code);
-
-  return post;
+  if (error || !data?.id) throw new Error(error?.message || '战报发布失败');
+  broadcastFn?.('MOMENTS:NEW_POST', data);
+  return data as CouplePost;
 }

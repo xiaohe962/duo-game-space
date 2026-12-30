@@ -39,6 +39,7 @@ export interface FoldStoryLine {
   author_name: string;
   content: string | null;
   twist_card: string | null;
+  twist_rerolls?: number;
   created_at: string;
   blind_hidden?: boolean;
 }

@@ -51,6 +51,11 @@ const STATUS_FILTER_OPTIONS: Array<{ value: FoodStatusFilter; label: string }> =
 ];
 
 export default function FoodMapPage() {
+  const { pairCode } = usePairAuth();
+  return <FoodMapRoom key={pairCode} />;
+}
+
+function FoodMapRoom() {
   const router = useRouter();
   const { pairCode, nickname, isLoading: authLoading, reconnectTick } = usePairAuth();
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -599,6 +604,7 @@ export default function FoodMapPage() {
         onClose={() => setRegionManagerOpen(false)}
         overseasRegions={dataset.overseasRegions}
         dishRegions={dataset.dishRegions}
+        shops={dataset.shops}
         onSaveRegion={handleSaveRegion}
         onDeleteRegion={handleDeleteRegion}
       />

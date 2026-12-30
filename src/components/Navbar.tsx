@@ -95,6 +95,8 @@ export function Navbar() {
       await signOutAccount();
       setShowSignOutModal(false);
       router.replace('/');
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : '退出登录失败，请重试');
     } finally {
       setSigningOut(false);
     }

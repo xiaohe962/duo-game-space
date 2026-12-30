@@ -75,6 +75,7 @@ export interface FoodShop {
 }
 
 export interface FoodDataset {
+  revision?: number;
   overseasRegions: FoodOverseasRegion[];
   dishes: FoodDish[];
   dishRegions: FoodDishRegion[];

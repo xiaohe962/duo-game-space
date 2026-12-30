@@ -109,6 +109,13 @@ export const WORD_BANK: WordItem[] = [
   { id: 'sp6', name: '吉他', theme: '运动与娱乐', difficulty: 'medium', aliases: ['木吉他', '六弦琴'], note: '葫芦形木质琴身连着长琴颈的六弦弹拨乐器', drawHint: '一种葫芦形共鸣箱、上面拉着几根琴弦的弹拨乐器' },
   { id: 'sp7', name: '风筝', theme: '运动与娱乐', difficulty: 'easy', aliases: ['纸鸢'], note: '春天拽着长线迎着微风飞向蓝天的菱形纸鸢', drawHint: '一个拴着长线在天上飞、拖着尾巴的菱形骨架' },
 
+  { id: 'job1', name: '医生', theme: '人物与职业', difficulty: 'easy', aliases: ['大夫'], drawHint: '工作时常用听诊器' },
+  { id: 'job2', name: '厨师', theme: '人物与职业', difficulty: 'easy', aliases: ['大厨'], drawHint: '工作时会戴高高的白帽子' },
+  { id: 'job3', name: '消防员', theme: '人物与职业', difficulty: 'medium', drawHint: '穿着防护服参与救援' },
+  { id: 'job4', name: '宇航员', theme: '人物与职业', difficulty: 'medium', aliases: ['航天员'], drawHint: '离地面很远的职业' },
+  { id: 'job5', name: '老师', theme: '人物与职业', difficulty: 'easy', aliases: ['教师'], drawHint: '上班的地方常有黑板' },
+  { id: 'job6', name: '摄影师', theme: '人物与职业', difficulty: 'medium', drawHint: '经常要对着镜头的另一端说笑一笑' },
+
   // ================= 8. 人物与动漫 =================
   { id: 'ch1', name: '皮卡丘', theme: '影视与动漫', difficulty: 'easy', aliases: ['电气鼠'], note: '宝可梦门面，脸带红晕会十万伏特的电气鼠', drawHint: '一只脸颊红红、尾巴像闪电的黄色萌兽' },
   { id: 'ch2', name: '哆啦A梦', theme: '影视与动漫', difficulty: 'easy', aliases: ['机器猫'], note: '来自未来、肚子有万能口袋的圆头蓝猫', drawHint: '一只圆头圆脑、肚子带半圆口袋的无耳蓝猫' },
@@ -131,12 +138,19 @@ export function getRandomWords(
   }
 
   // 过滤掉近期已出现过的词条
+  if (pool.length === 0) return [];
   const excludeSet = new Set(excludeNames.map((s) => s.trim().toLowerCase()));
   let freshPool = pool.filter((w) => !excludeSet.has(w.name.toLowerCase()));
 
   // 若剩余词池不足 count 个，说明整轮已接近抽空，自动复位从全池抽取
   if (freshPool.length < count) {
-    freshPool = pool;
+    // Keep unseen words first even when fewer than a full page remain.
+    const seen = pool.filter((w) => excludeSet.has(w.name.toLowerCase()));
+    for (let i = seen.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [seen[i], seen[j]] = [seen[j], seen[i]];
+    }
+    freshPool = freshPool.concat(seen.slice(0, count - freshPool.length));
   }
 
   // Fisher-Yates 均匀乱序

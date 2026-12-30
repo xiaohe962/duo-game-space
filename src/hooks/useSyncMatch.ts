@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isMissingSchemaError, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
 import {
+  syncUpdate,
   appendSyncRound,
   createSyncSession,
   deleteCustomSyncPrompt,
@@ -75,13 +76,17 @@ export function useSyncMatch({
   sessionRef.current = session;
   const roundsRef = useRef<SyncRoundState[]>([]);
   roundsRef.current = rounds;
+  const query = useRef(0);
+  const activeIndex = useRef(0);
+  activeIndex.current = activeRoundIdx;
   const refetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const saved = localStorage.getItem(REVEAL_MODE_KEY);
+    let saved: string | null = null;
+    try { saved = localStorage.getItem(REVEAL_MODE_KEY); } catch {}
     if (saved === 'instant' || saved === 'ritual') {
       setRevealModeState(saved);
     }
@@ -90,7 +95,7 @@ export function useSyncMatch({
   const setRevealMode = useCallback((mode: SyncRevealMode) => {
     setRevealModeState(mode);
     if (typeof window !== 'undefined') {
-      localStorage.setItem(REVEAL_MODE_KEY, mode);
+      try { localStorage.setItem(REVEAL_MODE_KEY, mode); } catch {}
     }
   }, []);
 
@@ -130,12 +135,15 @@ export function useSyncMatch({
   // 定位到第一道自己未作答的已有回合；全部答完则定位到最后一题
   const pickFocusRoundIndex = useCallback((list: SyncRoundState[]) => {
     if (list.length === 0) return 0;
+    const pending = list.findIndex(r => r.partner_locked && !r.my_locked_at && !r.my_answer);
+    if (pending >= 0) return pending;
     const firstUnanswered = list.findIndex((r) => !r.my_locked_at && !r.my_answer);
     return firstUnanswered !== -1 ? firstUnanswered : list.length - 1;
   }, []);
 
   const loadAll = useCallback(
     async (silent = false, autoEnterPlaying = false) => {
+      const seq = ++query.current;
       if (!roomCode) {
         setSession(null);
         setRounds([]);
@@ -150,6 +158,13 @@ export function useSyncMatch({
           fetchActiveOrLatestSyncSession(roomCode, mySlot),
           fetchCustomSyncPrompts(roomCode),
         ]);
+        if (seq !== query.current) return;
+        const previous = roundsRef.current[activeIndex.current];
+        const same = sessionRef.current?.id === s?.id;
+        if (!same || !silent) setActiveRoundIdx(pickFocusRoundIndex(rs));
+        else if (previous?.revealed_at && rs[activeIndex.current]?.next_ready_slots.length === 2 && rs.length > roundsRef.current.length)
+          setActiveRoundIdx(pickFocusRoundIndex(rs));
+        if (s?.status === 'playing') setSourceMode(s.source_mode || 'mixed');
         setSession(s);
         setRounds(rs);
         setCustomPrompts(custom);
@@ -160,6 +175,7 @@ export function useSyncMatch({
           }
         }
       } catch (err: any) {
+        if (seq !== query.current) return;
         const raw = err?.message || '加载默契同频数据失败';
         if (isMissingSchemaError(err)) {
           setError('尚未初始化默契同频数据表或 RPC，请在 Supabase SQL Editor 执行 supabase/migration_v13_sync_match.sql。');
@@ -167,14 +183,15 @@ export function useSyncMatch({
           setError(raw);
         }
       } finally {
-        if (!silent) setLoading(false);
+        if (seq === query.current) setLoading(false);
       }
     },
     [roomCode, mySlot, pickFocusRoundIndex]
   );
 
   useEffect(() => {
-    loadAll(false, false);
+    void loadAll(false, false);
+    return () => { query.current++; };
   }, [loadAll, reconnectTick]);
 
   // Broadcast 严格防偷看：仅接收 locked: true 状态信号，绝不通过广播传输答案明文
@@ -182,31 +199,16 @@ export function useSyncMatch({
     const offLocked = onBroadcast('SYNC:LOCKED', (payload: any) => {
       if (!payload || payload.roomCode !== roomCode) return;
       if (payload.player_slot === mySlot) return;
-      const cur = sessionRef.current;
-      if (!cur || payload.session_id !== cur.id) return;
-
-      // 局部更新对方已锁定状态，再从 RPC 拉取权威态（若双方已齐则由 RPC 返回揭晓结果）
-      setRounds((prev) =>
-        prev.map((r) => (r.id === payload.round_id ? { ...r, partner_locked: true } : r))
-      );
-      fetchSyncSessionState(roomCode!, cur.id, mySlot).then(({ session: ns, rounds: nrs }) => {
-        if (ns) setSession(ns);
-        setRounds(nrs);
-        const target = nrs.find((r) => r.id === payload.round_id);
-        if (target?.revealed_at && target.my_answer && revealMode === 'ritual' && partnerOnline) {
-          triggerRitualCountdown(target.id);
-        }
-      }).catch(() => {});
+      const id = payload.round_id;
+      void loadAll(true).then(() => {
+        if (revealMode === 'ritual' && partnerOnline && roundsRef.current.some(r => r.id === id && r.my_answer))
+          triggerRitualCountdown(id);
+      });
     });
 
     const offRoundUpdate = onBroadcast('SYNC:ROUND_UPDATE', (payload: any) => {
       if (!payload || payload.roomCode !== roomCode) return;
-      const cur = sessionRef.current;
-      if (!cur || payload.session_id !== cur.id) return;
-      fetchSyncSessionState(roomCode!, cur.id, mySlot).then(({ session: ns, rounds: nrs }) => {
-        if (ns) setSession(ns);
-        setRounds(nrs);
-      }).catch(() => {});
+      void loadAll(true);
     });
 
     const offSessionUpdate = onBroadcast('SYNC:SESSION_UPDATE', (payload: any) => {
@@ -228,17 +230,7 @@ export function useSyncMatch({
     const scheduleRefetch = () => {
       if (refetchTimerRef.current) clearTimeout(refetchTimerRef.current);
       refetchTimerRef.current = setTimeout(() => {
-        const cur = sessionRef.current;
-        if (!cur) {
-          loadAll(true, false);
-          return;
-        }
-        fetchSyncSessionState(roomCode, cur.id, mySlot)
-          .then(({ session: ns, rounds: nrs }) => {
-            if (ns) setSession(ns);
-            setRounds(nrs);
-          })
-          .catch(() => {});
+        void loadAll(true);
       }, 180);
     };
 
@@ -302,19 +294,18 @@ export function useSyncMatch({
         return;
       }
 
-      const { candidate, resetNotice, remainingAiQueue } = await pickNextCandidate({
+      const { candidate, resetNotice, resetKeys, remainingAiQueue } = await pickNextCandidate({
         roomCode,
         categories: targetSession.categories,
         promptTypes: targetSession.prompt_types,
         customPrompts,
-        sourceMode: useSourceMode,
-        aiQueue: useAiQueue,
+        sourceMode: targetSession.source_mode || useSourceMode,
+        aiQueue: isSupabaseConfigured ? targetSession.ai_queue || [] : useAiQueue,
       });
       if (!candidate) {
         showToast('当前筛选范围内暂无可用题目，请勾选更多分类/题型');
         return;
       }
-      setAiQueue(remainingAiQueue);
       if (resetNotice) {
         showToast('这一组题都玩遍啦，已为你重置新一轮');
       }
@@ -329,9 +320,18 @@ export function useSyncMatch({
         sessionId: targetSession.id,
         roundIndex: nextIndex,
         candidate,
+        resetKeys,
         createdBySlot: mySlot,
       });
-
+      if (!isSupabaseConfigured) setAiQueue(remainingAiQueue);
+      if (isSupabaseConfigured) {
+        const next = await fetchSyncSessionState(roomCode,targetSession.id,mySlot);
+        if (next.session) setSession(next.session);
+        setRounds(next.rounds);
+        setActiveRoundIdx(Math.max(0,next.rounds.findIndex(r => r.id === created.id)));
+        sendBroadcast('SYNC:ROUND_UPDATE', { roomCode, session_id: targetSession.id, round_id: created.id });
+        return;
+      }
       setRounds((prev) => {
         if (prev.some((r) => r.id === created.id)) return prev;
         const next = [...prev, created].sort((a, b) => a.round_index - b.round_index);
@@ -356,24 +356,37 @@ export function useSyncMatch({
       }
       setBusy(true);
       try {
+        if (busy) return;
+        const queue = aiQueue.filter(q => params.categories.includes(q.category) && params.promptTypes.includes(q.prompt_type));
+        if (params.sourceMode === 'custom_only' && !queue.length &&
+            !customPrompts.some(q => params.categories.includes(q.category) && params.promptTypes.includes(q.prompt_type))) {
+          showToast('所选范围没有自定义题，请先添加或调整分类');
+          return;
+        }
         setSourceMode(params.sourceMode);
         const created = await createSyncSession({
           roomCode,
           createdBy: myUserId,
           categories: params.categories,
           promptTypes: params.promptTypes,
+          sourceMode: params.sourceMode, aiQueue: queue,
+          previous: sessionRef.current?.id,
         });
         setSession(created);
         setRounds([]);
         setActiveRoundIdx(0);
         setShowSetupView(false);
-        await drawAndAppendNextRound(created, [], params.sourceMode, aiQueue);
+        if (isSupabaseConfigured) setAiQueue([]);
+        await drawAndAppendNextRound(created, [], params.sourceMode, queue);
         sendBroadcast('SYNC:SESSION_UPDATE', { roomCode, session_id: created.id });
+      } catch (e: any) {
+        showToast(e?.message || '开局失败，请重试');
+        void loadAll(true);
       } finally {
         setBusy(false);
       }
     },
-    [roomCode, myUserId, aiQueue, drawAndAppendNextRound, sendBroadcast, showToast]
+    [roomCode, myUserId, aiQueue, customPrompts, busy, loadAll, showToast, drawAndAppendNextRound, sendBroadcast]
   );
 
   const lockAnswer = useCallback(
@@ -458,11 +471,14 @@ export function useSyncMatch({
           clearCountdown();
           await drawAndAppendNextRound(curSession, roundsRef.current, sourceMode, aiQueue);
         }
+      } catch (e: any) {
+        showToast(e?.message || '下一题同步失败，请重试');
+        void loadAll(true);
       } finally {
         setBusy(false);
       }
     },
-    [roomCode, mySlot, busy, sendBroadcast, clearCountdown, drawAndAppendNextRound, sourceMode, aiQueue]
+    [roomCode, mySlot, busy, sendBroadcast, clearCountdown, drawAndAppendNextRound, sourceMode, aiQueue, showToast, loadAll]
   );
 
   // 「直接下一题」/「先答下一题」（防挂机 & 异步连抽）
@@ -502,6 +518,7 @@ export function useSyncMatch({
       showToast('至少需要 1 道已揭晓题目才能生成战报');
       return;
     }
+    if (roundsRef.current.some(r => !r.revealed_at) && !window.confirm('还存在未揭晓的题目。结算后不能再补答，确定结束？')) return;
     setBusy(true);
     try {
       const updated = await finishSyncSession({
@@ -597,10 +614,14 @@ export function useSyncMatch({
         prompt_type: item.prompt_type,
         prompt_payload: item.payload,
       }));
-      setAiQueue((prev) => [...prev, ...queued]);
+      if (isSupabaseConfigured && roomCode && session?.status === 'playing' && !showSetupView) {
+        const next = await syncUpdate(roomCode,session.id,'queue',queued);
+        setSession(prev => prev?.id === session.id ? {...prev, ai_queue:next} : prev);
+        sendBroadcast('SYNC:SESSION_UPDATE',{roomCode,session_id:session.id});
+      } else setAiQueue(prev => [...prev,...queued]);
       showToast(`已加入 ${queued.length} 道 AI 主题题到本局队列`);
     },
-    [roomCode, handleSaveCustom, showToast]
+    [roomCode, session, showSetupView, sendBroadcast, handleSaveCustom, showToast]
   );
 
   const activeRound = rounds[activeRoundIdx] || null;
@@ -616,7 +637,7 @@ export function useSyncMatch({
     customPrompts,
     sourceMode,
     setSourceMode,
-    aiQueueCount: aiQueue.length,
+    aiQueueCount: !showSetupView && isSupabaseConfigured ? session?.ai_queue?.length || 0 : aiQueue.length,
     revealMode,
     setRevealMode,
     countdownRoundId,

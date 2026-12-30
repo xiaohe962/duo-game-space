@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { isMissingSchemaError, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase/client';
 import {
   appendRegionsToDish,
   createEmptyDataset,
@@ -14,386 +14,134 @@ import {
   saveOverseasRegionWithMigrations,
   saveShop,
   updateShopStatus,
-  type FoodEchoEntry,
   type UpsertDishInput,
   type UpsertShopInput,
 } from '@/lib/food/storage';
 import type { FoodBackupPayload, FoodDataset, FoodShop, ShopStatus } from '@/lib/food/types';
 
-const OWN_ECHO_TTL_MS = 5000;
-const REALTIME_DEBOUNCE_MS = 350;
-
-function normalizeTs(value: unknown): string {
-  if (typeof value !== 'string' || !value) return '';
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? String(ms) : value;
-}
+const errorMessage = (error: unknown) =>
+  error instanceof Error ? error.message : '同步失败，请刷新核对';
 
 export function useFoodMap(roomId: string | null, authorName: string, reconnectTick: number) {
   const [dataset, setDataset] = useState<FoodDataset>(createEmptyDataset);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const refetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const inFlightRef = useRef(false);
-  const pendingReloadRef = useRef(false);
-  // 记录本端刚写入并已合并进本地状态的 row 签名，精确过滤自身 Realtime 回声而不漏掉对端并发变更
-  const ownEchoMapRef = useRef<Map<string, { version: string; expiresAt: number }>>(new Map());
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cache = useRef<FoodDataset | undefined>(undefined);
+  const request = useRef<AbortController | null>(null);
+  const writing = useRef(false);
+  const mounted = useRef(false);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), 2400);
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 3000);
   }, []);
 
-  const markOwnEcho = useCallback((table: string, id: string, version: string) => {
-    const now = Date.now();
-    // 顺手清理过期条目，保持 Map 体积可控
-    if (ownEchoMapRef.current.size > 120) {
-      ownEchoMapRef.current.forEach((v, k) => {
-        if (v.expiresAt <= now) ownEchoMapRef.current.delete(k);
-      });
-    }
-    ownEchoMapRef.current.set(`${table}:${id}`, {
-      version,
-      expiresAt: now + OWN_ECHO_TTL_MS,
-    });
-  }, []);
-
-  const isOwnEcho = useCallback((table: string, payload: any): boolean => {
-    const eventType = String(payload?.eventType || '').toUpperCase();
-    const row = eventType === 'DELETE' ? payload?.old : payload?.new;
-    const id = row?.id;
-    if (!id) return false;
-    const key = `${table}:${id}`;
-    const entry = ownEchoMapRef.current.get(key);
-    if (!entry) return false;
-    if (entry.expiresAt <= Date.now()) {
-      ownEchoMapRef.current.delete(key);
-      return false;
-    }
-    if (eventType === 'DELETE') {
-      return entry.version === 'DELETE';
-    }
-    if (table === 'food_dish_regions') {
-      return entry.version === 'INSERT' && eventType === 'INSERT';
-    }
-    const incomingVersion = normalizeTs(row?.updated_at || row?.created_at);
-    return Boolean(entry.version && incomingVersion && entry.version === incomingVersion);
-  }, []);
-
-  const load = useCallback(
-    async (silent = false) => {
-      if (refetchTimerRef.current) {
-        clearTimeout(refetchTimerRef.current);
-        refetchTimerRef.current = null;
-      }
-      if (!roomId) {
-        setDataset(createEmptyDataset());
-        setLoading(false);
-        return;
-      }
-      if (inFlightRef.current) {
-        pendingReloadRef.current = true;
-        return;
-      }
-      inFlightRef.current = true;
-      if (!silent) setLoading(true);
+  const load = useCallback(async () => {
+    if (!roomId || !mounted.current) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    if (!cache.current) setLoading(true);
+    try {
+      const next = await fetchFoodDataset(roomId, cache.current, controller.signal);
+      if (controller.signal.aborted) return;
+      cache.current = next;
+      setDataset(next);
       setError(null);
-      try {
-        const next = await fetchFoodDataset(roomId);
-        setDataset(next);
-      } catch (err: any) {
-        const raw = err?.message || '加载美食地图数据失败';
-        if (isMissingSchemaError(err)) {
-          setError('尚未初始化美食地图数据表，请在 Supabase SQL Editor 中执行 supabase/migration_v11_food_map.sql。');
-        } else {
-          setError(raw);
-        }
-      } finally {
-        inFlightRef.current = false;
-        if (!silent) setLoading(false);
-        if (pendingReloadRef.current) {
-          pendingReloadRef.current = false;
-          refetchTimerRef.current = setTimeout(() => {
-            refetchTimerRef.current = null;
-            void load(true);
-          }, REALTIME_DEBOUNCE_MS);
-        }
+    } catch (err) {
+      if (!controller.signal.aborted) setError(errorMessage(err));
+    } finally {
+      if (request.current === controller) {
+        request.current = null;
+        setLoading(false);
       }
-    },
-    [roomId]
-  );
+    }
+  }, [roomId]);
 
-  // 初次加载与断线重连后刷新
   useEffect(() => {
-    load(false);
+    mounted.current = true;
+    cache.current = undefined;
+    return () => {
+      mounted.current = false;
+      request.current?.abort();
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    };
+  }, [roomId]);
+
+  useEffect(() => {
+    void load();
   }, [load, reconnectTick]);
 
-  // 订阅 4 张美食表 Realtime postgres_changes（过滤自身回声 + 防抖合并多表事件）
   useEffect(() => {
     if (!roomId || !isSupabaseConfigured) return;
-
-    const scheduleRefetch = (table: string) => (payload: any) => {
-      if (isOwnEcho(table, payload)) return;
-      if (refetchTimerRef.current) clearTimeout(refetchTimerRef.current);
-      refetchTimerRef.current = setTimeout(() => {
-        refetchTimerRef.current = null;
-        void load(true);
-      }, REALTIME_DEBOUNCE_MS);
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = (revision?: number) => {
+      if (closed || (revision !== undefined && (cache.current?.revision ?? -1) >= revision)) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (closed || writing.current) return;
+        if (revision === undefined || (cache.current?.revision ?? -1) < revision) void load();
+      }, 300);
     };
-
-    const channelName = `food_map_${roomId}_${Math.random().toString(36).slice(2, 8)}`;
-    const channel = supabase
-      .channel(channelName)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'food_overseas_regions', filter: `room_id=eq.${roomId}` },
-        scheduleRefetch('food_overseas_regions')
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'food_dishes', filter: `room_id=eq.${roomId}` },
-        scheduleRefetch('food_dishes')
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'food_dish_regions', filter: `room_id=eq.${roomId}` },
-        scheduleRefetch('food_dish_regions')
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'food_shops', filter: `room_id=eq.${roomId}` },
-        scheduleRefetch('food_shops')
-      )
-      .subscribe();
-
+    // 一次事务只通知一个版本号。重新订阅时补齐断线期间发生的变更。
+    const channel = supabase.channel('food_map_' + roomId + '_' + Math.random().toString(36).slice(2))
+      .on('postgres_changes',
+        { event: '*', schema: 'public', table: 'food_map_revisions', filter: 'room_id=eq.' + roomId },
+        (change) => schedule('revision' in change.new ? Number(change.new.revision) : undefined))
+      .subscribe((status) => { if (status === 'SUBSCRIBED') schedule(); });
     return () => {
-      if (refetchTimerRef.current) {
-        clearTimeout(refetchTimerRef.current);
-        refetchTimerRef.current = null;
-      }
-      supabase.removeChannel(channel);
+      closed = true;
+      clearTimeout(timer);
+      void supabase.removeChannel(channel);
     };
-  }, [roomId, load, isOwnEcho]);
+  }, [load, roomId]);
 
-  useEffect(() => {
-    return () => {
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    };
-  }, []);
-
-  const markOwnEchoes = useCallback(
-    (entries: FoodEchoEntry[]) => {
-      entries.forEach((e) => markOwnEcho(e.table, e.id, e.version));
-    },
-    [markOwnEcho]
-  );
-
-  const handleSaveDish = useCallback(
-    async (input: UpsertDishInput) => {
-      if (!roomId) return;
-      // 若为编辑，先记下会被替换掉的旧关联行 ID，精确过滤随后的 DELETE 回声
-      const oldRegionIds = input.id
-        ? dataset.dishRegions.filter((r) => r.dish_id === input.id).map((r) => r.id)
-        : [];
-      oldRegionIds.forEach((rid) => markOwnEcho('food_dish_regions', rid, 'DELETE'));
-
-      const { dish, regions, createdShop } = await saveDish(roomId, input, markOwnEchoes);
-
-      setDataset((prev) => ({
-        ...prev,
-        dishes: [dish, ...prev.dishes.filter((d) => d.id !== dish.id)],
-        dishRegions: [
-          ...prev.dishRegions.filter((r) => r.dish_id !== dish.id),
-          ...regions,
-        ],
-        shops: createdShop
-          ? [createdShop, ...prev.shops.filter((s) => s.id !== createdShop.id)]
-          : prev.shops,
-      }));
-      showToast(input.id ? '已保存菜品修改' : '已添加菜品');
-    },
-    [roomId, dataset.dishRegions, markOwnEcho, markOwnEchoes, showToast]
-  );
-
-  const handleAppendRegions = useCallback(
-    async (dishId: string, regionKeys: string[]) => {
-      if (!roomId) return;
-      const added = await appendRegionsToDish(roomId, dishId, regionKeys, authorName, markOwnEchoes);
-      setDataset((prev) => {
-        const existingIds = new Set(prev.dishRegions.map((r) => r.id));
-        const uniqueAdded = added.filter((r) => !existingIds.has(r.id));
-        const nowIso = new Date().toISOString();
-        const targetDish = prev.dishes.find((d) => d.id === dishId);
-        const updatedDish = targetDish
-          ? { ...targetDish, updated_by_name: authorName, updated_at: nowIso }
-          : null;
-        return {
-          ...prev,
-          dishes: updatedDish
-            ? [updatedDish, ...prev.dishes.filter((d) => d.id !== dishId)]
-            : prev.dishes,
-          dishRegions: [...prev.dishRegions, ...uniqueAdded],
-        };
-      });
-      showToast('已合并追加地区');
-    },
-    [roomId, authorName, markOwnEchoes, showToast]
-  );
-
-  const handleDeleteDish = useCallback(
-    async (dishId: string) => {
-      if (!roomId) return;
-      markOwnEcho('food_dishes', dishId, 'DELETE');
-      dataset.dishRegions
-        .filter((r) => r.dish_id === dishId)
-        .forEach((r) => markOwnEcho('food_dish_regions', r.id, 'DELETE'));
-      dataset.shops
-        .filter((s) => s.dish_id === dishId)
-        .forEach((s) => markOwnEcho('food_shops', s.id, 'DELETE'));
-
-      await deleteDish(roomId, dishId);
-      setDataset((prev) => ({
-        ...prev,
-        dishes: prev.dishes.filter((d) => d.id !== dishId),
-        dishRegions: prev.dishRegions.filter((r) => r.dish_id !== dishId),
-        shops: prev.shops.filter((s) => s.dish_id !== dishId),
-      }));
-      showToast('已删除菜品及关联店铺');
-    },
-    [roomId, dataset.dishRegions, dataset.shops, markOwnEcho, showToast]
-  );
-
-  const handleSaveShop = useCallback(
-    async (input: UpsertShopInput) => {
-      if (!roomId) return;
-      const saved = await saveShop(roomId, input, markOwnEchoes);
-
-      setDataset((prev) => {
-        const targetDish = prev.dishes.find((d) => d.id === saved.dish_id);
-        const updatedDish = targetDish
-          ? { ...targetDish, updated_by_name: authorName, updated_at: saved.updated_at }
-          : null;
-        return {
-          ...prev,
-          dishes: updatedDish
-            ? [updatedDish, ...prev.dishes.filter((d) => d.id !== saved.dish_id)]
-            : prev.dishes,
-          shops: [saved, ...prev.shops.filter((s) => s.id !== saved.id)],
-        };
-      });
-      showToast(input.id ? '已保存店铺修改' : '已添加推荐店铺');
-    },
-    [roomId, authorName, markOwnEchoes, showToast]
-  );
-
-  const handleQuickShopStatus = useCallback(
-    async (shop: FoodShop, nextStatus: ShopStatus) => {
-      if (!roomId) return;
-      // 乐观更新
-      const prevStatus = shop.status;
-      setDataset((prev) => ({
-        ...prev,
-        shops: prev.shops.map((s) =>
-          s.id === shop.id ? { ...s, status: nextStatus, updated_by_name: authorName } : s
-        ),
-      }));
-      try {
-        const saved = await updateShopStatus(
-          roomId,
-          shop.id,
-          shop.dish_id,
-          nextStatus,
-          authorName,
-          markOwnEchoes
-        );
-        setDataset((prev) => {
-          const targetDish = prev.dishes.find((d) => d.id === shop.dish_id);
-          const updatedDish = targetDish
-            ? { ...targetDish, updated_by_name: authorName, updated_at: saved.updated_at }
-            : null;
-          return {
-            ...prev,
-            dishes: updatedDish
-              ? [updatedDish, ...prev.dishes.filter((d) => d.id !== shop.dish_id)]
-              : prev.dishes,
-            shops: prev.shops.map((s) => (s.id === saved.id ? saved : s)),
-          };
-        });
-        showToast('已更新店铺状态');
-      } catch (err: any) {
-        // 回滚
-        setDataset((prev) => ({
-          ...prev,
-          shops: prev.shops.map((s) => (s.id === shop.id ? { ...s, status: prevStatus } : s)),
-        }));
-        showToast(err?.message || '状态更新失败');
-      }
-    },
-    [roomId, authorName, markOwnEchoes, showToast]
-  );
-
-  const handleDeleteShop = useCallback(
-    async (shopId: string) => {
-      if (!roomId) return;
-      markOwnEcho('food_shops', shopId, 'DELETE');
-      await deleteShop(roomId, shopId);
-      setDataset((prev) => ({
-        ...prev,
-        shops: prev.shops.filter((s) => s.id !== shopId),
-      }));
-      showToast('已删除店铺');
-    },
-    [roomId, markOwnEcho, showToast]
-  );
-
-  const handleSaveRegion = useCallback(
-    async (params: { id?: string; name: string; country_codes: string[] }) => {
-      if (!roomId) return;
-      const nextRegions = await saveOverseasRegionWithMigrations(roomId, params);
-      setDataset((prev) => ({ ...prev, overseasRegions: nextRegions }));
-      showToast(params.id ? '已更新海外大区' : '已新建海外大区');
-    },
-    [roomId, showToast]
-  );
-
-  const handleDeleteRegion = useCallback(
-    async (regionId: string, transferToRegionId?: string) => {
-      if (!roomId) return;
-      const nextDataset = await deleteOverseasRegionSafely(roomId, regionId, transferToRegionId);
-      setDataset(nextDataset);
-      showToast('已删除海外大区');
-    },
-    [roomId, showToast]
-  );
-
-  const handleImportBackup = useCallback(
-    async (payload: FoodBackupPayload, mode: 'merge' | 'overwrite') => {
-      if (!roomId) return { importedDishes: 0, importedShops: 0, importedRegions: 0 };
-      const res = await importFoodBackup(roomId, payload, mode, authorName);
-      await load(true);
-      showToast(mode === 'overwrite' ? '已覆盖导入备份' : '已合并导入备份');
-      return res;
-    },
-    [roomId, authorName, load, showToast]
-  );
+  // 不自动重发写请求。写后读取失败也只提示刷新，避免重复添加。
+  async function commit<T>(write: (code: string, data: FoodDataset) => Promise<T>, message: string): Promise<T> {
+    if (!roomId || !cache.current || !mounted.current) throw new Error('请等待地图加载完成');
+    if (writing.current) throw new Error('上一项修改还在保存，请稍候');
+    writing.current = true;
+    try {
+      const result = await write(roomId, cache.current);
+      if (mounted.current) showToast(message);
+      return result;
+    } finally {
+      writing.current = false;
+      await load();
+    }
+  }
 
   return {
-    dataset,
-    loading,
-    error,
-    toast,
-    refresh: () => load(false),
-    handleSaveDish,
-    handleAppendRegions,
-    handleDeleteDish,
-    handleSaveShop,
-    handleQuickShopStatus,
-    handleDeleteShop,
-    handleSaveRegion,
-    handleDeleteRegion,
-    handleImportBackup,
+    dataset, loading, error, toast, refresh: load,
+    handleSaveDish: (input: UpsertDishInput) =>
+      commit((code) => saveDish(code, input), input.id ? '已保存菜品修改' : '已添加菜品'),
+    handleAppendRegions: (id: string, keys: string[]) =>
+      commit((code) => appendRegionsToDish(code, id, keys, authorName), '已合并追加地区'),
+    handleDeleteDish: (id: string, expected: string) =>
+      commit((code) => deleteDish(code, id, expected), '已删除菜品及关联店铺'),
+    handleSaveShop: (input: UpsertShopInput) =>
+      commit((code) => saveShop(code, input), input.id ? '已保存店铺修改' : '已添加推荐店铺'),
+    handleQuickShopStatus: async (shop: FoodShop, status: ShopStatus) => {
+      try {
+        await commit((code) => updateShopStatus(code, shop.id, shop.dish_id, status, authorName, shop.updated_at), '已更新店铺状态');
+      } catch (err) {
+        showToast(errorMessage(err));
+      }
+    },
+    handleDeleteShop: (shop: FoodShop) =>
+      commit((code) => deleteShop(code, shop, authorName), '已删除店铺'),
+    handleSaveRegion: (params: { id?: string; expected?: string; name: string; country_codes: string[] }) =>
+      commit((code) => saveOverseasRegionWithMigrations(code, params), params.id ? '已更新海外大区' : '已新建海外大区'),
+    handleDeleteRegion: (id: string, expected: string, target?: string) =>
+      commit((code) => deleteOverseasRegionSafely(code, id, expected, target), '已删除海外大区'),
+    handleImportBackup: (payload: FoodBackupPayload, mode: 'merge' | 'overwrite', revision?: number) =>
+      commit((code, data) => {
+        if (data.revision !== revision) throw new Error('地图刚刚有更新，请重新选择文件核对');
+        return importFoodBackup(code, payload, mode, authorName, data);
+      }, mode === 'overwrite' ? '已覆盖导入备份' : '已合并导入备份'),
   };
 }

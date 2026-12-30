@@ -467,21 +467,28 @@ export async function listGeminiModels(params: {
   apiKey: string;
   baseUrl?: string;
   signal?: AbortSignal;
+  deadline?: number;
 }): Promise<GeminiModelInfo[]> {
   const apiKey = sanitizeApiKey(params.apiKey);
   if (!apiKey) throw new Error('请先填入 Gemini API Key');
   const { origin, apiVersion } = normalizeGeminiBaseUrl(params.baseUrl);
   const all: GeminiModelInfo[] = [];
   const seen = new Set<string>();
+  const deadline = Math.min(params.deadline ?? Infinity, Date.now() + DEFAULT_MODEL_LIST_TIMEOUT_MS);
   let pageToken = '';
 
   for (let page = 0; page < 5; page++) {
-    const qs = new URLSearchParams({ key: apiKey, pageSize: '100' });
+    const remaining = deadline - Date.now();
+    if (remaining < 500) {
+      if (all.length > 0) break;
+      throw new RequestTimeoutError(DEFAULT_MODEL_LIST_TIMEOUT_MS);
+    }
+    const qs = new URLSearchParams({ pageSize: '100' });
     if (pageToken) qs.set('pageToken', pageToken);
     const res = await fetchTextWithTimeout(
       `${origin}/${apiVersion}/models?${qs.toString()}`,
-      {},
-      DEFAULT_MODEL_LIST_TIMEOUT_MS,
+      { headers: { 'x-goog-api-key': apiKey } },
+      remaining,
       params.signal
     );
     if (!res.ok) {
@@ -524,8 +531,7 @@ function extractGeminiText(data: any): string {
     .filter((p: any) => p && !p.thought && typeof p.text === 'string' && p.text.trim())
     .map((p: any) => p.text as string);
   if (nonThought.length > 0) return nonThought.join('\n').trim();
-  const fallback = parts.find((p: any) => p && typeof p.text === 'string' && p.text.trim());
-  return fallback ? String(fallback.text).trim() : '';
+  return '';
 }
 
 export interface CallGeminiParams {
@@ -553,6 +559,9 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
   const cacheKey = getGeminiCacheKey(origin, apiVersion, apiKey);
   const wantJson = params.responseFormat !== 'text';
   const timeoutMs = params.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
+  // 模型发现、参数兼容、切换模型和重试共同使用一次操作的时间与请求预算。
+  const overallDeadline = Date.now() + Math.max(timeoutMs, LLM_GEMINI_OVERALL_TIMEOUT_MS);
+  let requestsLeft = 5;
   const maxTokens = params.maxTokens;
   const temperature = typeof params.temperature === 'number' ? params.temperature : 0.7;
 
@@ -561,6 +570,10 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
     opts: GeminiModelCaps,
     attemptTimeoutMs: number
   ): Promise<{ ok: true; text: string } | { ok: false; err: ParsedGeminiError }> => {
+    if (requestsLeft <= 0 || overallDeadline - Date.now() < 500) {
+      throw new Error('已达到本次 AI 请求的等待或重试上限，请稍后再试');
+    }
+    requestsLeft--;
     const jsonSuffix =
       wantJson && !opts.useJsonMime
         ? '\n\n请只返回严格合法的 JSON 对象，不要附加任何解释或 Markdown 代码块。'
@@ -594,17 +607,17 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
       body.generationConfig = genConfig;
     }
 
-    const endpoint = `${origin}/${apiVersion}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const endpoint = `${origin}/${apiVersion}/models/${encodeURIComponent(modelId)}:generateContent`;
     let res: { status: number; ok: boolean; text: string };
     try {
       res = await fetchTextWithTimeout(
         endpoint,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
           body: JSON.stringify(body),
         },
-        attemptTimeoutMs,
+        Math.min(attemptTimeoutMs, overallDeadline - Date.now()),
         params.signal
       );
     } catch (err) {
@@ -630,6 +643,9 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
     const finishReason = data?.candidates?.[0]?.finishReason;
     if (!text) {
       const blockReason = data?.promptFeedback?.blockReason;
+      if (blockReason || /SAFETY|BLOCKLIST|PROHIBITED_CONTENT|RECITATION|SPII/i.test(finishReason || '')) {
+        throw new Error('当前模型因内容安全限制无法生成，请调整题材后再试');
+      }
       const detail = [blockReason && `block=${blockReason}`, finishReason && `finish=${finishReason}`]
         .filter(Boolean)
         .join(', ');
@@ -641,7 +657,7 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
       try {
         JSON.parse(finalOutput);
       } catch {
-        return { ok: false, err: makeEmptyResponseGeminiError(modelId, 'finish=MAX_TOKENS_TRUNCATED') };
+        throw new Error('模型返回的内容太长，未能完整生成，请缩短题目或更换模型');
       }
     }
 
@@ -730,7 +746,7 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
     if (cached && cached.ids.length > 0 && cached.expiresAt > Date.now()) {
       return cached.ids;
     }
-    const models = await listGeminiModels({ apiKey, baseUrl: params.baseUrl, signal: params.signal });
+    const models = await listGeminiModels({ apiKey, baseUrl: params.baseUrl, signal: params.signal, deadline: overallDeadline });
     const ids = models.map((m) => m.id);
     if (ids.length > 0) {
       discoveredGeminiModelsCache.set(cacheKey, {
@@ -821,15 +837,14 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
     queue.push(...cooledBackup.splice(0, cooledBackup.length));
   }
 
-  const overallDeadline = Date.now() + Math.max(timeoutMs * 2, LLM_GEMINI_OVERALL_TIMEOUT_MS);
   let lastErr: ParsedGeminiError | null = null;
   let lastModel = '';
-  const maxAttempts = 6;
+  const maxAttempts = 3;
   let usedSingleModelRetry = false;
 
-  while (queue.length > 0 && tried.size < maxAttempts) {
+  while (queue.length > 0 && tried.size < maxAttempts && requestsLeft > 0) {
     const remainingMs = overallDeadline - Date.now();
-    if (tried.size > 0 && remainingMs < MIN_REMAINING_MS_FOR_RETRY) break;
+    if (remainingMs < MIN_REMAINING_MS_FOR_RETRY) break;
 
     const candidate = queue.shift()!;
     if (tried.has(candidate)) continue;
@@ -870,6 +885,10 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
       throw new Error(formatGeminiErrorMessage(outcome.err, candidate, tried.size));
     }
 
+    if (outcome.err.isQuotaExceeded && !outcome.err.isZeroQuotaModel) {
+      markGeminiModelCooldown(cacheKey, candidate, getGeminiCooldownMs(outcome.err));
+      throw new Error(formatGeminiErrorMessage(outcome.err, candidate, tried.size));
+    }
     const isPermanentFail = outcome.err.isModelUnavailable || outcome.err.isZeroQuotaModel;
     const shouldFallback = isPermanentFail || outcome.err.isTransient;
     if (!shouldFallback) {
@@ -897,6 +916,7 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
       enqueue(outcome.err.suggestedModel, true);
     }
 
+    if (requestsLeft === 0 || overallDeadline - Date.now() < MIN_REMAINING_MS_FOR_RETRY) break;
     if (!discoveredAttempted && queue.length === 0) {
       discoveredAttempted = true;
       try {

@@ -101,6 +101,7 @@ export type AnswerType = 'yes' | 'no' | 'uncertain';
 export interface GuessSession {
   id: string;
   pair_code: string;
+  revision?: number;
   round_number: number;
   status: GuessSessionStatus;
   master_id: string;
@@ -121,6 +122,7 @@ export interface GuessQuestion {
   session_id: string;
   pair_code: string;
   question_number: number;
+  is_hint?: boolean;
   text: string;
   answer: AnswerType | null;
   answered_at: string | null;
@@ -144,6 +146,8 @@ export interface DrawSession {
   pair_code: string;
   round_number: number;
   status: DrawSessionStatus;
+  revision?: number;
+  word_length?: number;
   painter_id: string;
   guesser_id: string;
   word: string;

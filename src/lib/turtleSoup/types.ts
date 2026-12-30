@@ -22,15 +22,17 @@ export interface TurtleSoupKeyPoint {
 }
 
 export interface TurtleSoupSnapshot {
+  point_count?: number;
   title: string;
   surface: string;
   bottom: string;
   key_points: TurtleSoupKeyPoint[];
 }
 
-export interface BuiltinTurtleSoupPuzzle extends TurtleSoupSnapshot {
+export interface BuiltinTurtleSoupPuzzle {
   id: string;
   soup_type: TurtleSoupType;
+  title: string;
   difficulty: 1 | 2 | 3;
 }
 
@@ -44,6 +46,7 @@ export interface TurtleSoupCustomPuzzle extends TurtleSoupSnapshot {
 }
 
 export interface TurtleSoupSession {
+  ai_busy_until?: string | null;
   id: string;
   room_code: string;
   created_by: string | null;

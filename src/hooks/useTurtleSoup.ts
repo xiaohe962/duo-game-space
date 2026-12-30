@@ -1,7 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { isMissingSchemaError, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
+import { createUuid, isMissingSchemaError, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
+import { turtleAI } from '@/lib/ai/turtleWorker';
+import { turtleAction } from '@/lib/turtleSoup/storage';
 import {
   generateTurtleSoupHint,
   generateTurtleSoupRecap,
@@ -36,6 +38,7 @@ import {
 
 interface UseTurtleSoupOptions {
   roomCode: string | null;
+  accountId?: string;
   mySlot: PlayerSlot;
   myUserId: string;
   myNickname: string;
@@ -54,6 +57,7 @@ export interface RetryableAction {
 
 export function useTurtleSoup({
   roomCode,
+  accountId,
   mySlot,
   myUserId,
   myNickname,
@@ -79,8 +83,14 @@ export function useTurtleSoup({
   messagesRef.current = messages;
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const inFlightRef = useRef(false);
-  const pendingReloadRef = useRef(false);
+  const currentRoom = useRef(roomCode);
+  currentRoom.current = roomCode;
+  const lastSession = useRef<string | undefined>(undefined);
+  const controller = useRef<AbortController | null>(null);
+  const setup = useRef(false);
+  const [resumable, setResumable] = useState<{ id: string; mode: TurtleSoupMode }[]>([]);
+  const seq = useRef(0);
+  const customSeq = useRef(0);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -88,115 +98,92 @@ export function useTurtleSoup({
     toastTimerRef.current = setTimeout(() => setToast(null), 2600);
   }, []);
 
-  const loadAll = useCallback(
-    async (silent = false) => {
-      if (refetchTimerRef.current) {
-        clearTimeout(refetchTimerRef.current);
-        refetchTimerRef.current = null;
+  const loadCustom = useCallback(async () => {
+    const id = ++customSeq.current;
+    if (!roomCode) return;
+    try {
+      const rows = await fetchCustomTurtleSoupPuzzles(roomCode);
+      if (id === customSeq.current) setCustomPuzzles(rows);
+    } catch { showToast('自定义题库加载失败，请刷新重试'); }
+  }, [roomCode, showToast]);
+
+  const loadAll = useCallback(async (silent = false, prefer = lastSession.current) => {
+    const id = ++seq.current;
+    if (refetchTimerRef.current) clearTimeout(refetchTimerRef.current);
+    if (!roomCode) { setLoading(false); return; }
+    if (setup.current) {
+      if (isSupabaseConfigured) {
+        const { data, error } = await supabase.from('turtle_soup_sessions')
+          .select('id,mode').eq('room_code', roomCode).eq('status','playing')
+          .is('archived_at',null).order('created_at',{ascending:false}).limit(2);
+        if (id === seq.current && setup.current) {
+          if (error) showToast('暂时无法读取可继续的对局，请稍后重试');
+          else setResumable(data ?? []);
+        }
       }
-      if (!roomCode) {
-        setSession(null);
-        setMessages([]);
-        setCustomPuzzles([]);
-        setLoading(false);
-        return;
-      }
-      if (inFlightRef.current) {
-        pendingReloadRef.current = true;
-        return;
-      }
-      inFlightRef.current = true;
-      if (!silent) setLoading(true);
+      if (id === seq.current) setLoading(false);
+      return;
+    }
+    if (!silent) setLoading(true);
+    try {
+      const next = await fetchLatestTurtleSoupSession(roomCode, accountId || myUserId, prefer);
+      if (id !== seq.current || currentRoom.current !== roomCode || setup.current) return;
+      if (next.session?.id !== sessionRef.current?.id) setRetryable(null);
+      lastSession.current = next.session?.id;
+      setSession(next.session);
+      setMessages(next.messages);
       setError(null);
-      try {
-        const [{ session: s, messages: m }, custom] = await Promise.all([
-          fetchLatestTurtleSoupSession(roomCode, myUserId),
-          fetchCustomTurtleSoupPuzzles(roomCode),
-        ]);
-        setSession(s);
-        setMessages(m);
-        setCustomPuzzles(custom);
-      } catch (err: any) {
-        const raw = err?.message || '加载海龟汤数据失败';
-        if (isMissingSchemaError(err)) {
-          setError('尚未初始化海龟汤数据表，请在 Supabase SQL Editor 中执行 supabase/migration_v12_turtle_soup.sql。');
-        } else {
-          setError(raw);
-        }
-      } finally {
-        inFlightRef.current = false;
-        if (!silent) setLoading(false);
-        if (pendingReloadRef.current) {
-          pendingReloadRef.current = false;
-          refetchTimerRef.current = setTimeout(() => {
-            refetchTimerRef.current = null;
-            void loadAll(true);
-          }, 260);
-        }
-      }
-    },
-    [roomCode, myUserId]
-  );
+    } catch (e: any) {
+      if (id === seq.current) setError(isMissingSchemaError(e) ? '请先完成海龟汤 v12、v17 数据库迁移' : e.message || '同步失败，请重试');
+    } finally {
+      if (id === seq.current) setLoading(false);
+    }
+  }, [roomCode, accountId, myUserId, showToast]);
 
   useEffect(() => {
-    loadAll(false);
-  }, [loadAll, reconnectTick]);
+    setup.current = false;
+    lastSession.current = undefined;
+    setResumable([]);
+    setSession(null); setMessages([]); setCustomPuzzles([]); setRetryable(null);
+    return () => { ++seq.current; ++customSeq.current; controller.current?.abort(); };
+  }, [roomCode, accountId]);
+  useEffect(() => { void loadAll(); void loadCustom(); }, [loadAll, loadCustom, reconnectTick]);
 
-  // 订阅 AI 思考锁广播（双人合作模式防并发提交）
+  // 服务端短租约是唯一的思考锁，关页或丢广播不会永久锁住另一端。
   useEffect(() => {
-    const offLock = onBroadcast('TURTLE:LOCK', (payload: any) => {
-      if (!payload || payload.roomCode !== roomCode) return;
-      if (payload.slot === mySlot) return;
-      if (sessionRef.current && payload.sessionId !== sessionRef.current.id) return;
-      setPartnerThinking(Boolean(payload.locked));
-    });
-    const offSync = onBroadcast('TURTLE:SYNC', (payload: any) => {
-      if (!payload || payload.roomCode !== roomCode) return;
-      loadAll(true);
-    });
-    return () => {
-      offLock();
-      offSync();
-    };
-  }, [roomCode, mySlot, onBroadcast, loadAll]);
+    const remaining = Date.parse(session?.ai_busy_until || '') - Date.now();
+    setPartnerThinking(remaining > 0);
+    if (remaining > 0) {
+      const timer = setTimeout(() => {
+        setPartnerThinking(false);
+        void loadAll(true);
+      }, Math.min(remaining + 500, 76000));
+      return () => clearTimeout(timer);
+    }
+  }, [session?.ai_busy_until, session?.id, loadAll]);
 
-  // 订阅 Supabase Realtime postgres_changes（卸载时完整清理）
   useEffect(() => {
     if (!roomCode || !isSupabaseConfigured) return;
-
-    const scheduleRefetch = () => {
+    const schedule = () => {
       if (refetchTimerRef.current) clearTimeout(refetchTimerRef.current);
-      refetchTimerRef.current = setTimeout(() => loadAll(true), 160);
+      refetchTimerRef.current = setTimeout(() => void loadAll(true),180);
     };
-
-    const channelName = `turtle_soup_${roomCode}_${Math.random().toString(36).slice(2, 8)}`;
-    const channel = supabase
-      .channel(channelName)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'turtle_soup_sessions', filter: `room_code=eq.${roomCode}` },
-        scheduleRefetch
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'turtle_soup_messages', filter: `room_code=eq.${roomCode}` },
-        scheduleRefetch
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'turtle_soup_custom_puzzles', filter: `room_code=eq.${roomCode}` },
-        scheduleRefetch
-      )
+    const off = onBroadcast('TURTLE:SYNC', p => {
+      if (p?.roomCode !== roomCode) return;
+      if (p.custom) void loadCustom();
+      else schedule();
+    });
+    const filter = `room_code=eq.${roomCode}`;
+    const channel = supabase.channel('turtle_' + createUuid())
+      .on('postgres_changes', {event:'*',schema:'public',table:'turtle_soup_sessions',filter}, schedule)
+      .on('postgres_changes', {event:'*',schema:'public',table:'turtle_soup_custom_puzzles',filter}, () => void loadCustom())
       .subscribe();
-
     return () => {
-      if (refetchTimerRef.current) {
-        clearTimeout(refetchTimerRef.current);
-        refetchTimerRef.current = null;
-      }
-      supabase.removeChannel(channel);
+      off();
+      if (refetchTimerRef.current) clearTimeout(refetchTimerRef.current);
+      void supabase.removeChannel(channel);
     };
-  }, [roomCode, loadAll]);
+  }, [roomCode, loadAll, loadCustom, onBroadcast]);
 
   useEffect(() => {
     return () => {
@@ -226,16 +213,23 @@ export function useTurtleSoup({
       puzzleSource: TurtleSoupSource;
       puzzleId: string | null;
       soupType: TurtleSoupType;
-      snapshot: TurtleSoupSnapshot;
+      snapshot?: TurtleSoupSnapshot;
+      difficulty: 1 | 2 | 3;
     }) => {
-      if (!roomCode) return;
+      if (!roomCode || controller.current) return;
+      const task = new AbortController();
+      controller.current = task;
+      try {
       setRetryable(null);
       const currentTurnSlot: PlayerSlot | null =
         params.mode === 'coop_ai' ? mySlot : null;
 
       const created = await createTurtleSoupSession({
         roomCode,
-        createdBy: myUserId,
+        createdBy: accountId || myUserId,
+        previousSessionId: lastSession.current,
+        difficulty: params.difficulty,
+        signal: task.signal,
         mode: params.mode,
         hostSlot: params.mode === 'human_host' ? params.hostSlot : null,
         currentTurnSlot,
@@ -245,19 +239,30 @@ export function useTurtleSoup({
         snapshot: params.snapshot,
       });
 
+      if (task.signal.aborted) return;
+      setup.current = false;
+      lastSession.current = created.id;
       setSession(created);
       setMessages([]);
       notifySync();
+      if (isSupabaseConfigured) await loadAll(true, created.id);
       showToast('新对局已开始');
+      } finally { if (controller.current === task) controller.current = null; }
     },
-    [roomCode, mySlot, myUserId, notifySync, showToast]
+    [roomCode, mySlot, myUserId, accountId, notifySync, showToast, loadAll]
   );
 
   const leaveToSetup = useCallback(() => {
+    if (controller.current) { showToast('请等待裁判完成'); return; }
+    if (sessionRef.current?.status === 'playing' && !window.confirm('返回开局设置？再次开启同类对局会将本局归档。')) return;
+    setup.current = true; ++seq.current;
+    setResumable([]);
+    void loadAll(true);
+    setPartnerThinking(false);
     setSession(null);
     setMessages([]);
     setRetryable(null);
-  }, []);
+  }, [showToast, loadAll]);
 
   // 普通提问（coop_ai / solo_ai / human_host）
   const submitQuestion = useCallback(
@@ -707,10 +712,10 @@ export function useTurtleSoup({
         const exists = prev.some((p) => p.id === saved.id);
         return exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [saved, ...prev];
       });
-      notifySync();
+      sendBroadcast('TURTLE:SYNC', { roomCode, custom: true });
       showToast(params.id ? '已更新自定义题目' : '已保存自定义题目');
     },
-    [roomCode, myNickname, notifySync, showToast]
+    [roomCode, myNickname, sendBroadcast, showToast]
   );
 
   const handleDeleteCustomPuzzle = useCallback(
@@ -718,12 +723,59 @@ export function useTurtleSoup({
       if (!roomCode) return;
       await deleteCustomTurtleSoupPuzzle(roomCode, puzzleId);
       setCustomPuzzles((prev) => prev.filter((p) => p.id !== puzzleId));
-      notifySync();
+      sendBroadcast('TURTLE:SYNC', { roomCode, custom: true });
       showToast('已删除自定义题目');
     },
-    [roomCode, notifySync, showToast]
+    [roomCode, sendBroadcast, showToast]
   );
 
+  const runOnline = async (action: string, data: object = {}) => {
+    const cur = sessionRef.current;
+    if (!cur || !roomCode || controller.current) throw new Error('操作进行中，请稍后再试');
+    const task = new AbortController();
+    controller.current = task;
+    try {
+      const updated = await turtleAction(cur.id, action, data);
+      if (task.signal.aborted || lastSession.current !== cur.id) return;
+      setSession(updated);
+      notifySync();
+      await loadAll(true);
+    } finally { if (controller.current === task) controller.current = null; }
+  };
+  const manual = async (action: string, data: object = {}) => {
+    try { await runOnline(action,data); }
+    catch (e: any) { showToast(e?.message || '操作未完成，请重试'); void loadAll(true); }
+  };
+  const judge = async (type: RetryableAction['type'], content = '', requestId = createUuid()) => {
+    const cur = sessionRef.current;
+    if (!roomCode || !cur || controller.current) throw new Error('操作进行中，请稍后再试');
+    setRetryable(null);
+    if (cur.mode === 'human_host') {
+      try { await runOnline(type, {id: requestId, content}); }
+      catch (e: any) { setRetryable({type, content, messageId: requestId, error: e?.message || '提交失败'}); }
+      return;
+    }
+    const task = new AbortController();
+    controller.current = task;
+    setAiThinking(true);
+    try {
+      await turtleAI(roomCode,type === 'guess_bottom' ? 'guess' : type, {
+        sessionId: cur.id, requestId,
+        question: type === 'question' ? content : undefined, guess: type === 'guess_bottom' ? content : undefined,
+      }, task.signal);
+      if (!task.signal.aborted) notifySync();
+    } catch (e: any) {
+      if (!task.signal.aborted && lastSession.current === cur.id)
+        setRetryable({ type, content, messageId: requestId, error: e?.message || '判定失败，请重试' });
+    } finally {
+      if (controller.current === task) {
+        controller.current = null;
+        setAiThinking(false);
+        if (!task.signal.aborted) await loadAll(true);
+      }
+    }
+  };
+  const online = isSupabaseConfigured;
   return {
     session,
     messages,
@@ -737,17 +789,24 @@ export function useTurtleSoup({
     toast,
     publishingMoment,
     refresh: () => loadAll(false),
+    resumable,
+    resume: (id: string) => {
+      if (controller.current) return;
+      setup.current = false;
+      lastSession.current = id;
+      void loadAll(false, id);
+    },
     startNewSession,
     leaveToSetup,
-    submitQuestion,
-    submitGuessBottom,
-    requestAIHint,
-    skipTurn,
-    toggleRevealVote,
-    hostAnswerQuestion,
-    hostToggleKeyPoint,
-    hostSettleSession,
-    togglePinMessage,
+    submitQuestion: online ? (s: string, id?: string) => judge('question',s,id) : submitQuestion,
+    submitGuessBottom: online ? (s: string, id?: string) => judge('guess_bottom',s,id) : submitGuessBottom,
+    requestAIHint: online ? (id?: string) => judge('hint','',id) : requestAIHint,
+    skipTurn: online ? () => manual('skip') : skipTurn,
+    toggleRevealVote: online ? (force?: boolean) => manual('reveal',{enabled:force || !session?.reveal_votes.includes(mySlot)}) : toggleRevealVote,
+    hostAnswerQuestion: online ? (id: string, verdict: TurtleSoupVerdict, content?: string) => runOnline('judge',{id,verdict,content}) : hostAnswerQuestion,
+    hostToggleKeyPoint: online ? (point: number) => manual('point',{point,enabled:!session?.matched_point_ids.includes(point)}) : hostToggleKeyPoint,
+    hostSettleSession: online ? (action: 'solved'|'revealed') => manual(action) : hostSettleSession,
+    togglePinMessage: online ? (id: string) => manual('pin',{id,enabled:!session?.pinned_message_ids.includes(id)}) : togglePinMessage,
     publishToMoments,
     handleSaveCustomPuzzle,
     handleDeleteCustomPuzzle,

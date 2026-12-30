@@ -89,6 +89,7 @@ export function ShopFormSheet({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     if (!dish) return;
     setError(null);
 
@@ -114,6 +115,7 @@ export function ShopFormSheet({
     setSaving(true);
     try {
       await onSave({
+        expected: editingShop?.updated_at,
         id: editingShop?.id,
         dish_id: dish.id,
         name: name.trim(),

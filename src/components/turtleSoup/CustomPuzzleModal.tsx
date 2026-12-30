@@ -192,7 +192,7 @@ export function CustomPuzzleModal({
                           </span>
                           <span className="text-sm font-bold text-[#2C3345] truncate">{p.title}</span>
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
+                  {p.bottom && <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
                             onClick={() => startEdit(p)}
@@ -204,18 +204,18 @@ export function CustomPuzzleModal({
                             type="button"
                             onClick={() => {
                               if (window.confirm(`确定删除自定义题目「${p.title}」吗？`)) {
-                                onDelete(p.id);
+                          onDelete(p.id).catch(e => setError(e?.message || '删除失败'));
                               }
                             }}
                             className="p-1.5 rounded-lg bg-white border border-rose-200 text-rose-500 hover:bg-rose-50"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
-                        </div>
+                  </div>}
                       </div>
                       <p className="text-xs text-[#64708F] line-clamp-2">{p.surface}</p>
                       <p className="text-[10px] text-[#9BA8C8]">
-                        {p.key_points.length} 条核心真相点 · 由 {p.created_by || '玩家'} 创建
+                  {p.point_count ?? p.key_points.length} 条核心真相点 · 由 {p.created_by || '玩家'} 创建
                       </p>
                     </div>
                   );

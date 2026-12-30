@@ -33,7 +33,8 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
   const [size, setSize] = useState<number>(6);
   const [isEraser, setIsEraser] = useState<boolean>(false);
 
-  const isDrawing = useRef<boolean>(false);
+  const activePointer = useRef<number | null>(null);
+  const logicalSize = useRef({ width: 1, height: 1 });
   const lastPoint = useRef<{ x: number; y: number } | null>(null);
   const historyRef = useRef<ImageData[]>([]);
 
@@ -41,26 +42,31 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
   const initCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
+    // 只在打开时确定画布像素，旋转屏幕后仍使用同一幅画和撤销历史。
+    const width = Math.max(1, canvas.clientWidth);
+    const height = Math.max(1, canvas.clientHeight);
+    logicalSize.current = { width, height };
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
 
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
-
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (ctx) {
-      ctx.scale(dpr, dpr);
+      ctx.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
       ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, rect.width, rect.height);
+      ctx.fillRect(0, 0, width, height);
       historyRef.current = [ctx.getImageData(0, 0, canvas.width, canvas.height)];
     }
   }, []);
 
   useEffect(() => {
-    if (isOpen) {
-      const timer = setTimeout(initCanvas, 60);
-      return () => clearTimeout(timer);
-    }
+    if (!isOpen) return;
+    initCanvas();
+    return () => {
+      activePointer.current = null;
+      lastPoint.current = null;
+      historyRef.current = [];
+    };
   }, [isOpen, initCanvas]);
 
   if (!isOpen) return null;
@@ -70,37 +76,37 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    if (historyRef.current.length > 25) historyRef.current.shift();
+    // 上限约 20 MiB，防止高分屏平板上连续绘画占满内存。
+    const limit = Math.max(2, Math.min(25, Math.floor((20 * 1024 * 1024) / (canvas.width * canvas.height * 4))));
+    if (historyRef.current.length >= limit) historyRef.current.shift();
     historyRef.current.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
+  };
+
+  const canvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) * logicalSize.current.width / Math.max(1, rect.width),
+      y: (e.clientY - rect.top) * logicalSize.current.height / Math.max(1, rect.height),
+    };
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || activePointer.current !== null || !e.isPrimary || e.button !== 0) return;
     try {
-      if (typeof canvas.setPointerCapture === 'function') canvas.setPointerCapture(e.pointerId);
-    } catch (_) {}
-
-    const rect = canvas.getBoundingClientRect();
-    isDrawing.current = true;
-    lastPoint.current = {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
-    };
+      canvas.setPointerCapture(e.pointerId);
+    } catch { return; }
+    activePointer.current = e.pointerId;
+    lastPoint.current = canvasPoint(e);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isDrawing.current || !lastPoint.current) return;
+    if (activePointer.current !== e.pointerId || !lastPoint.current) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    const rect = canvas.getBoundingClientRect();
-
-    const currentPoint = {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
-    };
+    const currentPoint = canvasPoint(e);
 
     const currentColor = isEraser ? '#ffffff' : color;
     const currentSize = isEraser ? size * 2.5 : size;
@@ -125,34 +131,32 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (isDrawing.current) {
-      // 若单点击落笔未移动，绘制圆点
-      if (lastPoint.current && canvasRef.current) {
-        const ctx = canvasRef.current.getContext('2d');
-        if (ctx) {
-          const currentColor = isEraser ? '#ffffff' : color;
-          const currentSize = isEraser ? size * 2.5 : size;
-          ctx.fillStyle = currentColor;
-          ctx.beginPath();
-          ctx.arc(lastPoint.current.x, lastPoint.current.y, currentSize / 2, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-      isDrawing.current = false;
-      lastPoint.current = null;
-      saveState();
-      try {
-        if (typeof canvasRef.current?.releasePointerCapture === 'function') {
-          canvasRef.current.releasePointerCapture(e.pointerId);
-        }
-      } catch (_) {}
+    if (activePointer.current !== e.pointerId) return;
+    activePointer.current = null;
+    const ctx = canvasRef.current?.getContext('2d');
+    if (ctx && lastPoint.current && e.type === 'pointerup') {
+      // 补齐平滑滤波留下的末段；单击时也会留下完整圆点。
+      const end = canvasPoint(e);
+      const width = isEraser ? size * 2.5 : size;
+      ctx.strokeStyle = ctx.fillStyle = isEraser ? '#ffffff' : color;
+      ctx.lineWidth = width;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(lastPoint.current.x, lastPoint.current.y);
+      ctx.lineTo(end.x, end.y);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(end.x, end.y, width / 2, 0, Math.PI * 2);
+      ctx.fill();
     }
+    lastPoint.current = null;
+    saveState();
   };
 
   // 撤销上一笔（按完整操作回退）
   const handleUndo = () => {
     const canvas = canvasRef.current;
-    if (!canvas || historyRef.current.length <= 1) return;
+    if (!canvas || activePointer.current !== null || historyRef.current.length <= 1) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -166,12 +170,11 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
   // 清空画板
   const handleClear = () => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || activePointer.current !== null) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    const rect = canvas.getBoundingClientRect();
     ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, rect.width, rect.height);
+    ctx.fillRect(0, 0, logicalSize.current.width, logicalSize.current.height);
     saveState();
   };
 
@@ -203,7 +206,7 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-900/60 backdrop-blur-sm animate-fade-in">
-      <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-[#BDC6E3] overflow-hidden flex flex-col">
+      <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-[#BDC6E3] max-h-[92dvh] overflow-y-auto overscroll-contain">
         {/* 顶部标题栏 */}
         <div className="p-3 border-b border-[#BDC6E3]/60 flex items-center justify-between bg-[#F5F8FE]">
           <div className="flex items-center gap-2">
@@ -234,7 +237,8 @@ export default function DoodleModal({ isOpen, onClose, onSaveDoodle }: DoodleMod
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
-            className="w-full h-[280px] sm:h-[320px] bg-white rounded-xl shadow-inner border border-[#BDC6E3] cursor-crosshair"
+              onLostPointerCapture={handlePointerUp}
+            className="w-full aspect-[4/3] h-auto bg-white rounded-xl shadow-inner ring-1 ring-[#BDC6E3] cursor-crosshair"
             style={{ touchAction: 'none' }}
           />
         </div>

@@ -51,6 +51,7 @@ const FILTER_OPTIONS: Array<{ value: TurtleSoupFilter; label: string }> = [
 export default function TurtleSoupPage() {
   const router = useRouter();
   const {
+    account,
     pairCode,
     userId,
     nickname,
@@ -78,6 +79,8 @@ export default function TurtleSoupPage() {
     toast,
     publishingMoment,
     refresh,
+    resumable,
+    resume,
     startNewSession,
     leaveToSetup,
     submitQuestion,
@@ -93,6 +96,7 @@ export default function TurtleSoupPage() {
     handleSaveCustomPuzzle,
     handleDeleteCustomPuzzle,
   } = useTurtleSoup({
+    accountId: account?.id,
     roomCode: pairCode,
     mySlot,
     myUserId: userId,
@@ -131,7 +135,8 @@ export default function TurtleSoupPage() {
   // 刷新后恢复当前对局的筛选档位
   useEffect(() => {
     if (!session?.id || typeof window === 'undefined') return;
-    const saved = localStorage.getItem(`duo_turtle_filter_${session.id}`);
+    let saved: string | null = null;
+    try { saved = localStorage.getItem(`duo_turtle_filter_${session.id}`); } catch {}
     if (saved && ['all', 'YES', 'PARTIAL', 'NO', 'IRRELEVANT'].includes(saved)) {
       setFilter(saved as TurtleSoupFilter);
     } else {
@@ -142,7 +147,7 @@ export default function TurtleSoupPage() {
   const handleSetFilter = (next: TurtleSoupFilter) => {
     setFilter(next);
     if (session?.id && typeof window !== 'undefined') {
-      localStorage.setItem(`duo_turtle_filter_${session.id}`, next);
+      try { localStorage.setItem(`duo_turtle_filter_${session.id}`, next); } catch {}
     }
   };
 
@@ -173,7 +178,7 @@ export default function TurtleSoupPage() {
 
   const myVotedReveal = Boolean(session?.reveal_votes.includes(mySlot));
   const partnerVotedReveal = Boolean(session?.reveal_votes.includes(partnerSlot));
-  const totalPoints = session?.puzzle_snapshot.key_points.length || 0;
+  const totalPoints = session?.puzzle_snapshot.point_count ?? session?.puzzle_snapshot.key_points.length ?? 0;
   const matchedCount = session?.matched_point_ids.length || 0;
   const hintsLeft = Math.max(0, MAX_HINTS - (session?.hint_count || 0));
 
@@ -186,11 +191,10 @@ export default function TurtleSoupPage() {
       return;
     }
     setDraft('');
-    if (inputMode === 'question') {
-      await submitQuestion(text);
-    } else {
-      await submitGuessBottom(text);
-    }
+    try {
+      if (inputMode === 'question') await submitQuestion(text);
+      else await submitGuessBottom(text);
+    } catch { setDraft(prev => prev || text); }
   };
 
   const handleRetry = async () => {
@@ -200,7 +204,7 @@ export default function TurtleSoupPage() {
     } else if (retryable.type === 'guess_bottom' && retryable.content) {
       await submitGuessBottom(retryable.content, retryable.messageId);
     } else if (retryable.type === 'hint') {
-      await requestAIHint();
+      await requestAIHint(retryable.messageId);
     }
   };
 
@@ -235,6 +239,16 @@ export default function TurtleSoupPage() {
         </div>
       ) : !session ? (
         <div className="flex-1 min-h-0 overflow-y-auto">
+          {resumable.length > 0 && (
+            <div className="flex justify-center gap-2 pt-3">
+              {resumable.map(game => (
+                <button key={game.id} type="button" onClick={() => resume(game.id)}
+                  className="rounded-xl bg-white text-[#545E79] px-4 py-3 text-sm font-semibold">
+                  继续{game.mode === 'solo_ai' ? '单人练习' : '双人对局'}
+                </button>
+              ))}
+            </div>
+          )}
           <TurtleSoupSetup
             pairCode={pairCode}
             mySlot={mySlot}
@@ -254,6 +268,7 @@ export default function TurtleSoupPage() {
                 <div className="flex items-center gap-1.5 min-w-0">
                   <button
                     type="button"
+                    disabled={isLockedByAI}
                     onClick={leaveToSetup}
                     className="p-1.5 rounded-lg bg-[#F5F8FE] hover:bg-[#EEF3FD] border border-[#CAD4EE] text-[#545E79] shrink-0"
                     title="返回开局设置"
@@ -350,6 +365,7 @@ export default function TurtleSoupPage() {
 
                     <button
                       type="button"
+                      disabled={isLockedByAI}
                       onClick={() => {
                         if (session.mode === 'solo_ai') {
                           setShowSoloRevealConfirm(true);
@@ -585,6 +601,7 @@ export default function TurtleSoupPage() {
                     <div className="flex gap-2">
                       <button
                         type="button"
+                        disabled={isLockedByAI}
                         onClick={handleRetry}
                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold"
                       >
@@ -659,6 +676,7 @@ export default function TurtleSoupPage() {
 
                 <form onSubmit={handleSend} className="flex items-center gap-2">
                   <input
+                    maxLength={2000}
                     type="text"
                     value={draft}
                     disabled={inputDisabled}

@@ -45,6 +45,11 @@ import {
 } from '@/lib/ai/guessAI';
 import { usePairAuth } from '@/context/PairAuthContext';
 
+function endpointOrigin(provider: AIProvider, value: string): string {
+  const fallback = provider === 'gemini' ? 'https://generativelanguage.googleapis.com' : DEFAULT_OPENAI_BASE_URL;
+  try { return new URL(value.trim() || fallback).origin; } catch { return ''; }
+}
+
 interface Props {
   isOpen: boolean;
   onClose: () => void;
@@ -80,6 +85,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
   const [loadingRemote, setLoadingRemote] = useState(false);
 
   const [editNick, setEditNick] = useState(nickname);
+  const [nickError, setNickError] = useState<string | null>(null);
   const [nickSaved, setNickSaved] = useState(false);
   const [savingNick, setSavingNick] = useState(false);
   const [leavingRoom, setLeavingRoom] = useState(false);
@@ -100,7 +106,33 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
   const modelsAbortRef = useRef<AbortController | null>(null);
   const testAbortRef = useRef<AbortController | null>(null);
 
+  const cancelPendingChecks = () => {
+    modelsAbortRef.current?.abort();
+    testAbortRef.current?.abort();
+    modelsAbortRef.current = null;
+    testAbortRef.current = null;
+    setLoadingModels(false);
+    setTestingConn(false);
+    setModelsError(null);
+    setTestResult(null);
+  };
+
+  const changeEndpoint = (nextProvider: AIProvider, value: string) => {
+    cancelPendingChecks();
+    setGeminiModels([]);
+    setOpenaiModels([]);
+    setSaveError(null);
+    const origin = endpointOrigin(nextProvider, value);
+    if (apiKey && (nextProvider !== provider || !origin || origin !== endpointOrigin(provider, baseUrl))) {
+      setApiKey('');
+      setUpdatedBy(undefined);
+      setSaveError('服务地址已改变，请重新填写对应的 API Key。');
+    }
+    setBaseUrl(value);
+  };
+
   const applyConfigToForm = (cfg: AIConfig | null) => {
+    cancelPendingChecks();
     if (cfg && cfg.provider !== 'none' && cfg.apiKey) {
       setProvider(cfg.provider);
       setApiKey(cfg.apiKey);
@@ -189,8 +221,6 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
       const ok = window.confirm('切换保存范围会载入该范围已保存的配置，放弃当前未保存的修改吗？');
       if (!ok) return;
     }
-    modelsAbortRef.current?.abort();
-    testAbortRef.current?.abort();
     dirtyRef.current = false;
     setSaveScope(nextScope);
     activeScopeRef.current = nextScope;
@@ -200,35 +230,19 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
   };
 
   const handleProviderChange = (p: AIProvider) => {
+    if (p === provider) return;
     dirtyRef.current = true;
-    modelsAbortRef.current?.abort();
-    testAbortRef.current?.abort();
+    changeEndpoint(p, p === 'openai' ? DEFAULT_OPENAI_BASE_URL : '');
     setProvider(p);
-    setGeminiModels([]);
-    setOpenaiModels([]);
-    setModelsError(null);
-    setTestResult(null);
-    setSaveError(null);
-    if (p === 'openai') {
-      if (!baseUrl || baseUrl.includes('google')) setBaseUrl(DEFAULT_OPENAI_BASE_URL);
-      if (!model || model.includes('gemini')) setModel(DEFAULT_OPENAI_MODEL);
-    } else if (p === 'gemini') {
-      setBaseUrl('');
-      setModel('');
-    }
+    setModel(p === 'openai' ? DEFAULT_OPENAI_MODEL : '');
   };
 
   const handleApplyPreset = (presetId: (typeof OPENAI_PRESETS)[number]['id']) => {
     const preset = OPENAI_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
     dirtyRef.current = true;
-    setOpenaiModels([]);
-    setModelsError(null);
-    setTestResult(null);
-    if (preset.id === 'custom') {
-      return;
-    }
-    setBaseUrl(preset.baseUrl);
+    if (preset.id === 'custom') return;
+    changeEndpoint('openai', preset.baseUrl);
     setModel(preset.defaultModel);
   };
 
@@ -238,7 +252,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
       setModelsError(`请先填入 ${provider === 'gemini' ? 'Gemini' : 'OpenAI / DeepSeek'} API Key`);
       return;
     }
-    modelsAbortRef.current?.abort();
+    cancelPendingChecks();
     const controller = new AbortController();
     modelsAbortRef.current = controller;
 
@@ -259,8 +273,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
         }
         const curNorm = normalizeGeminiModel(model);
         if (curNorm && !list.some((m) => m.id === curNorm)) {
-          dirtyRef.current = true;
-          setModel(list[0].id);
+          setModelsError('当前模型不在返回的列表中，已保留原设置，可手动选择其他模型。');
         }
       } else {
         const list = await listOpenAIModels({
@@ -275,8 +288,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
           return;
         }
         if (model.trim() && !list.some((m) => m.id === model.trim())) {
-          dirtyRef.current = true;
-          setModel(list[0].id);
+          setModelsError('当前模型不在返回的列表中，已保留原设置，可手动选择其他模型。');
         }
       }
     } catch (err: any) {
@@ -285,7 +297,10 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
       else setOpenaiModels([]);
       setModelsError(err?.message || '获取模型列表失败');
     } finally {
-      if (!controller.signal.aborted) setLoadingModels(false);
+      if (modelsAbortRef.current === controller) {
+        modelsAbortRef.current = null;
+        setLoadingModels(false);
+      }
     }
   };
 
@@ -314,13 +329,16 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
       if (controller.signal.aborted) return;
       setTestResult(res);
     } finally {
-      if (!controller.signal.aborted) setTestingConn(false);
+      if (testAbortRef.current === controller) {
+        testAbortRef.current = null;
+        setTestingConn(false);
+      }
     }
   };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving) return;
+    if (saving || leavingRoom) return;
     setSaveError(null);
 
     const cleanKey = sanitizeApiKey(apiKey);
@@ -333,8 +351,10 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
         ? normalizeGeminiModel(model) || undefined
         : model.trim() || undefined;
 
+    cancelPendingChecks();
     setSaving(true);
     try {
+      if (saveScope === 'room' && !pairCode) throw new Error('已断开房间，请重新连接后再保存');
       if (saveScope === 'room' && pairCode) {
         const saved = await saveRoomSharedAIConfig({
           pairCode,
@@ -378,24 +398,32 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
   const handleSaveNickname = async () => {
     const clean = editNick.trim();
     if (!clean) return;
+    setNickError(null);
     setSavingNick(true);
     try {
       await updateNickname(clean);
       setNickSaved(true);
       setTimeout(() => setNickSaved(false), 1800);
+    } catch (err) {
+      setNickError(err instanceof Error ? err.message : '改昵称失败，请稍后重试');
     } finally {
       setSavingNick(false);
     }
   };
 
   const handleClear = async () => {
-    if (saving) return;
+    if (saving || leavingRoom) return;
+    if (saveScope === 'room' && !pairCode) {
+      setSaveError('已断开房间，请重新连接后再清除');
+      return;
+    }
     const isRoom = saveScope === 'room' && !!pairCode;
     const confirmText = isRoom
       ? '清除当前房间的共享 API Key？对方也将同步失去共享配置，本机个人配置不受影响。'
       : '清除仅存本机的个人 API Key？房间共享配置不受影响。';
     if (!window.confirm(confirmText)) return;
 
+    cancelPendingChecks();
     setSaving(true);
     setSaveError(null);
     try {
@@ -407,9 +435,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
         setHasPersonalConfig(false);
       }
       dirtyRef.current = false;
-      setApiKey('');
-      setUpdatedBy(undefined);
-      setTestResult(null);
+      applyConfigToForm(null);
       setSavedSuccess(false);
       onConfigSaved?.();
     } catch (err: any) {
@@ -420,7 +446,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
   };
 
   const activePresetId =
-    OPENAI_PRESETS.find((p) => p.id !== 'custom' && baseUrl.trim().startsWith(p.baseUrl))?.id ||
+    OPENAI_PRESETS.find((p) => p.id !== 'custom' && endpointOrigin('openai', baseUrl) === endpointOrigin('openai', p.baseUrl))?.id ||
     'custom';
 
   const currentScopeHasSavedKey =
@@ -443,7 +469,8 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded-lg hover:bg-slate-200/60 text-[#64708F] hover:text-[#2C3345] transition-colors"
+            disabled={saving || leavingRoom}
+            className="min-h-9 min-w-9 grid place-items-center rounded-lg hover:bg-slate-200/60 text-[#64708F] hover:text-[#2C3345] transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
@@ -467,7 +494,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 {pairCode && (
                   <button
                     type="button"
-                    disabled={leavingRoom}
+                    disabled={leavingRoom || saving}
                     onClick={async () => {
                       if (
                         typeof window !== 'undefined' &&
@@ -495,9 +522,14 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 )}
                 <button
                   type="button"
+                  disabled={saving || leavingRoom}
                   onClick={async () => {
-                    onClose();
-                    await signOutAccount();
+                    try {
+                      await signOutAccount();
+                      onClose();
+                    } catch (err) {
+                      setLeaveError(err instanceof Error ? err.message : '退出失败，请稍后重试');
+                    }
                   }}
                   className="text-[11px] text-rose-600 hover:text-rose-700 font-medium flex items-center gap-1"
                 >
@@ -515,7 +547,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
               <input
                 type="text"
                 value={editNick}
-                onChange={(e) => setEditNick(e.target.value)}
+                onChange={(e) => { setEditNick(e.target.value); setNickError(null); }}
                 maxLength={24}
                 placeholder="昵称"
                 className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-base sm:text-sm bg-white text-[#2C3345] focus:outline-none focus:ring-1 focus:ring-[#545E79]"
@@ -523,15 +555,17 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
               <button
                 type="button"
                 onClick={handleSaveNickname}
-                disabled={savingNick || !editNick.trim() || editNick.trim() === nickname}
+                disabled={leavingRoom || savingNick || !editNick.trim() || editNick.trim() === nickname}
                 className="px-3 py-1.5 rounded-lg bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-[11px] font-semibold transition-colors shrink-0"
               >
                 {nickSaved ? '已保存' : savingNick ? '保存中' : '改昵称'}
               </button>
             </div>
+            {nickError && <p role="alert" className="text-xs text-rose-700">{nickError}</p>}
           </div>
 
-          <form id="global-settings-form" onSubmit={handleSave} className="p-5 space-y-4">
+          <form id="global-settings-form" onSubmit={handleSave}>
+            <fieldset disabled={saving || leavingRoom} className="min-w-0 p-5 space-y-4">
             {/* 保存范围选择与说明 */}
             {pairCode ? (
               <div className="space-y-2">
@@ -573,7 +607,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                     <span className="flex items-center gap-1.5 font-medium">
                       <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                       {saveScope === 'room'
-                        ? `保存至当前房间云端（仅双方成员可见）并在本机缓存，浏览器直连大模型`
+                        ? `保存至当前房间云端（双方都能使用完整密钥），仅在当前页面暂存，浏览器直连大模型`
                         : '仅保存在当前设备浏览器本地，不会同步给对方'}
                     </span>
                     {saveScope === 'room' && loadingRemote && (
@@ -664,7 +698,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                   API Key
                 </label>
                 {provider === 'openai' ? (
-                  <a
+                  activePresetId === 'deepseek' && <a
                     href="https://platform.deepseek.com/api_keys"
                     target="_blank"
                     rel="noreferrer"
@@ -689,6 +723,9 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 value={apiKey}
                 onChange={(e) => {
                   dirtyRef.current = true;
+                  cancelPendingChecks();
+                  setOpenaiModels([]);
+                  setGeminiModels([]);
                   setApiKey(e.target.value);
                   setTestResult(null);
                   setSaveError(null);
@@ -710,7 +747,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                   value={baseUrl}
                   onChange={(e) => {
                     dirtyRef.current = true;
-                    setBaseUrl(e.target.value);
+                    changeEndpoint(provider, e.target.value);
                     setTestResult(null);
                   }}
                   className="w-full min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-base sm:text-sm focus:outline-none focus:ring-1 focus:ring-[#545E79] bg-[#F7FAFE] font-mono text-[#2C3345]"
@@ -722,7 +759,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                   <button
                     type="button"
                     onClick={handleFetchModels}
-                    disabled={loadingModels}
+                    disabled={loadingModels || testingConn}
                     className="text-[11px] text-[#545E79] hover:underline disabled:opacity-50 flex items-center gap-1"
                   >
                     {loadingModels ? (
@@ -741,6 +778,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                   value={model}
                   onChange={(e) => {
                     dirtyRef.current = true;
+                    cancelPendingChecks();
                     setModel(e.target.value);
                     setTestResult(null);
                   }}
@@ -748,18 +786,18 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 />
                 {provider === 'gemini' && geminiModels.length > 0 && (
                   <select
-                    value={
-                      geminiModels.some((m) => m.id === normalizeGeminiModel(model))
-                        ? normalizeGeminiModel(model)
-                        : ''
-                    }
+                    value={normalizeGeminiModel(model) || ''}
                     onChange={(e) => {
                       dirtyRef.current = true;
+                      cancelPendingChecks();
                       setModel(e.target.value);
                       setTestResult(null);
                     }}
                     className="mt-1.5 w-full min-w-0 px-3 py-1.5 rounded-lg border border-[#BDC6E3] text-xs bg-white text-[#2C3345] font-mono focus:outline-none focus:ring-1 focus:ring-[#545E79]"
                   >
+                    {normalizeGeminiModel(model) && !geminiModels.some((m) => m.id === normalizeGeminiModel(model)) && (
+                      <option value={normalizeGeminiModel(model)}>保留手动填写的模型</option>
+                    )}
                     <option value="">自动匹配（推荐）</option>
                     {geminiModels.map((m) => (
                       <option key={m.id} value={m.id}>
@@ -774,6 +812,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                     onChange={(e) => {
                       if (!e.target.value) return;
                       dirtyRef.current = true;
+                      cancelPendingChecks();
                       setModel(e.target.value);
                       setTestResult(null);
                     }}
@@ -802,7 +841,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                 <button
                   type="button"
                   onClick={handleTestConnection}
-                  disabled={testingConn || !sanitizeApiKey(apiKey)}
+                  disabled={loadingModels || testingConn || !sanitizeApiKey(apiKey)}
                   className="px-3 py-1.5 rounded-lg border border-[#BDC6E3] hover:border-[#545E79] bg-[#F7FAFE] hover:bg-[#EEF3FD] disabled:opacity-50 text-[#545E79] text-xs font-medium flex items-center gap-1.5 transition-colors"
                 >
                   {testingConn ? (
@@ -857,6 +896,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
               )}
             </div>
 
+            </fieldset>
           </form>
         </div>
 
@@ -873,7 +913,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
             <button
               type="button"
               onClick={handleClear}
-              disabled={saving}
+              disabled={saving || leavingRoom}
               className="px-3 py-2 rounded-xl text-rose-600 hover:bg-rose-50 disabled:opacity-50 text-xs font-medium flex items-center gap-1 transition-colors"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -887,7 +927,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
             <button
               type="button"
               onClick={onClose}
-              disabled={saving}
+              disabled={saving || leavingRoom}
               className="px-4 py-2 rounded-xl border border-[#BDC6E3] bg-white text-[#545E79] hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold transition-colors"
             >
               取消
@@ -895,7 +935,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
             <button
               type="submit"
               form="global-settings-form"
-              disabled={saving}
+              disabled={saving || leavingRoom}
               className="px-5 py-2 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#9AA5C2] text-white text-xs font-semibold shadow-xs flex items-center gap-1.5 transition-all active:scale-95"
             >
               {saving ? (

@@ -48,6 +48,9 @@ export function useFoldStory({
 
   const stateRef = useRef<FoldStoryStatePayload | null>(null);
   stateRef.current = state;
+  const version = useRef(0);
+  const ignoreRevealed = useRef(false);
+  const writing = useRef(false);
   const refetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -58,7 +61,8 @@ export function useFoldStory({
   }, []);
 
   const loadAll = useCallback(
-    async (silent = false) => {
+    async (silent = false, targetId?: string) => {
+      const seq = ++version.current;
       if (!roomCode) {
         setState(null);
         setLoading(false);
@@ -67,17 +71,22 @@ export function useFoldStory({
       if (!silent) setLoading(true);
       setError(null);
       try {
-        const next = await fetchActiveOrLatestFoldStory(roomCode, mySlot);
-        setState(next);
+        const next = targetId
+          ? await fetchFoldStoryState(roomCode, targetId, mySlot)
+          : await fetchActiveOrLatestFoldStory(roomCode, mySlot);
+        if (seq !== version.current || writing.current) return;
+        if (next?.session.status === 'writing') ignoreRevealed.current = false;
+        setState(next?.session.status === 'abandoned' || ignoreRevealed.current ? null : next);
       } catch (err: any) {
+        if (seq !== version.current) return;
         const raw = err?.message || '加载盲写折纸故事失败';
         if (isMissingSchemaError(err)) {
-          setError('尚未初始化折纸故事数据表或 RPC，请在 Supabase SQL Editor 执行 supabase/migration_v14_fold_story.sql。');
+          setError('折纸故事数据表未初始化，请确认已执行 v14 和 v17 迁移。');
         } else {
           setError(raw);
         }
       } finally {
-        if (!silent) setLoading(false);
+        if (seq === version.current) setLoading(false);
       }
     },
     [roomCode, mySlot]
@@ -85,66 +94,45 @@ export function useFoldStory({
 
   useEffect(() => {
     loadAll(false);
+    return () => { version.current++; };
   }, [loadAll, reconnectTick]);
 
-  // 轻量 Broadcast：绝不含正文，收到信号后经防偷看 RPC 刷新权威视图
-  useEffect(() => {
-    const offSignal = onBroadcast('FOLD:EVENT', (payload: any) => {
-      if (!payload || payload.roomCode !== roomCode) return;
-      const curId = stateRef.current?.session.id;
-      if (payload.event === 'abandoned' || !curId || curId !== payload.session_id) {
-        loadAll(true);
-        return;
-      }
-      fetchFoldStoryState(roomCode!, payload.session_id, mySlot)
-        .then((next) => {
-          if (next) setState(next);
-        })
-        .catch(() => {});
-    });
-    return () => {
-      offSignal();
-    };
-  }, [roomCode, mySlot, onBroadcast, loadAll]);
-
-  // Supabase Realtime 仅订阅会话元信息表（绝不包含 fold_story_lines！）
+  // 广播与表变更共用一次刷新，换局或放弃时重新定位当前故事。
   useEffect(() => {
     if (!roomCode || !isSupabaseConfigured) return;
-    const scheduleRefetch = () => {
+    let full = false;
+    const schedule = (id?: string, abandoned = false) => {
+      const current = stateRef.current?.session;
+      full ||= abandoned || !id || id !== current?.id;
       if (refetchTimerRef.current) clearTimeout(refetchTimerRef.current);
       refetchTimerRef.current = setTimeout(() => {
-        const curId = stateRef.current?.session.id;
-        if (!curId) {
-          loadAll(true);
-          return;
-        }
-        fetchFoldStoryState(roomCode, curId, mySlot)
-          .then((next) => {
-            if (next) setState(next);
-            else loadAll(true);
-          })
-          .catch(() => {});
-      }, 180);
+        const sessionId = full ? undefined : id;
+        full = false;
+        void loadAll(true, sessionId);
+      }, 160);
     };
-
+    const offSignal = onBroadcast('FOLD:EVENT', (p) => {
+      if (p?.roomCode === roomCode) schedule(p.session_id, p.event === 'abandoned');
+    });
     const channelName = `fold_story_${roomCode}_${Math.random().toString(36).slice(2, 8)}`;
     const channel = supabase
       .channel(channelName)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'fold_story_sessions', filter: `room_code=eq.${roomCode}` },
-        scheduleRefetch
+        ({ new: row }) => schedule((row as any)?.id, (row as any)?.status === 'abandoned')
       )
       .subscribe();
 
     return () => {
+      offSignal();
       if (refetchTimerRef.current) {
         clearTimeout(refetchTimerRef.current);
         refetchTimerRef.current = null;
       }
       supabase.removeChannel(channel);
     };
-  }, [roomCode, mySlot, loadAll]);
+  }, [roomCode, loadAll, onBroadcast]);
 
   useEffect(() => {
     return () => {
@@ -172,15 +160,10 @@ export function useFoldStory({
       theme: FoldStoryTheme;
       targetLines: number;
     }) => {
-      if (!roomCode) return;
+      if (!roomCode || writing.current || stateRef.current?.session.status === 'writing') return;
+      writing.current = true;
       setBusy(true);
       try {
-        // 若已有 writing 会话，先置为 abandoned 保持单房间最多 1 本进行中草稿
-        const cur = stateRef.current?.session;
-        if (cur && cur.status === 'writing') {
-          await abandonFoldStorySession(roomCode, cur.id);
-          broadcastEvent('abandoned', cur.id, { status: 'abandoned' });
-        }
         const created = await createFoldStorySession({
           roomCode,
           mode: params.mode,
@@ -189,6 +172,7 @@ export function useFoldStory({
           targetLines: params.targetLines,
           mySlot,
         });
+        ignoreRevealed.current = false;
         setState(created);
         broadcastEvent('submitted', created.session.id, {
           current_line_count: 0,
@@ -196,64 +180,71 @@ export function useFoldStory({
           status: 'writing',
         });
         showToast('新折纸故事已开张！');
+      } catch (e: any) {
+        showToast(e?.message || '新建失败，请稍后重试');
+        void loadAll(true);
       } finally {
+        writing.current = false;
         setBusy(false);
       }
     },
-    [roomCode, mySlot, broadcastEvent, showToast]
+    [roomCode, mySlot, broadcastEvent, showToast, loadAll]
   );
 
   const abandonCurrent = useCallback(async () => {
     const cur = stateRef.current?.session;
-    if (!roomCode || !cur) return;
+    if (!roomCode || !cur || writing.current) return;
+    writing.current = true;
     setBusy(true);
     try {
-      await abandonFoldStorySession(roomCode, cur.id);
+      await abandonFoldStorySession(roomCode, cur.id, cur.updated_at);
+      ignoreRevealed.current = true;
       broadcastEvent('abandoned', cur.id, { status: 'abandoned' });
       setState(null);
       showToast('已放弃当前草稿');
+    } catch (e: any) {
+      showToast(e?.message || '放弃草稿失败，请稍后重试');
+      void loadAll(true);
     } finally {
+      writing.current = false;
       setBusy(false);
     }
-  }, [roomCode, broadcastEvent, showToast]);
+  }, [roomCode, broadcastEvent, showToast, loadAll]);
 
   const drawOrRerollTwist = useCallback(async () => {
     const cur = stateRef.current?.session;
     if (!roomCode || !cur || cur.status !== 'writing' || cur.current_turn_slot !== mySlot) return;
-    // 每轮允许主动抽 1 张，再换 1 次（pending_twist_rerolls: 0 -> 1 -> 2）
+    if (writing.current) return;
     if (cur.pending_twist_card && cur.pending_twist_rerolls >= 1) {
       showToast('本轮任务卡已更换过 1 次啦');
       return;
     }
     const nextCard = pickRandomTwistCard(cur.pending_twist_card);
     const nextRerolls = cur.pending_twist_card ? cur.pending_twist_rerolls + 1 : 0;
-    await savePendingTwistCard(roomCode, cur.id, nextCard, nextRerolls);
-    setState((prev) =>
-      prev
-        ? {
-            ...prev,
-            session: {
-              ...prev.session,
-              pending_twist_card: nextCard,
-              pending_twist_rerolls: nextRerolls,
-            },
-          }
-        : prev
-    );
-    broadcastEvent('twist', cur.id, {
-      current_line_count: cur.current_line_count,
-      current_turn_slot: cur.current_turn_slot,
-      status: cur.status,
-    });
-  }, [roomCode, mySlot, broadcastEvent, showToast]);
+    writing.current = true;
+    setBusy(true);
+    try {
+      const updated = await savePendingTwistCard(roomCode, cur, mySlot, nextCard, nextRerolls);
+      setState(updated);
+      broadcastEvent('twist', cur.id);
+    } catch (e: any) {
+      showToast(e?.message || '抽卡失败，请稍后重试');
+      void loadAll(true);
+    } finally {
+      writing.current = false;
+      setBusy(false);
+    }
+  }, [roomCode, mySlot, broadcastEvent, showToast, loadAll]);
 
   const submitLine = useCallback(
     async (content: string): Promise<boolean> => {
       const cur = stateRef.current?.session;
-      if (!roomCode || !cur || busy) return false;
+      if (!roomCode || !cur || busy || writing.current) return false;
+      writing.current = true;
       setBusy(true);
       try {
         const nextState = await submitFoldLine({
+          version: cur.updated_at,
           roomCode,
           sessionId: cur.id,
           mySlot,
@@ -279,34 +270,33 @@ export function useFoldStory({
         return true;
       } catch (err: any) {
         showToast(err?.message || '提交失败，请重试');
+        void loadAll(true);
         return false;
       } finally {
+        writing.current = false;
         setBusy(false);
       }
     },
-    [roomCode, mySlot, myNickname, busy, broadcastEvent, showToast]
+    [roomCode, mySlot, myNickname, busy, broadcastEvent, showToast, loadAll]
   );
 
   const undoLastLine = useCallback(async (): Promise<{ content: string; twistCard: string | null } | null> => {
     const cur = stateRef.current?.session;
-    if (!roomCode || !cur || busy) return null;
+    if (!roomCode || !cur || busy || writing.current) return null;
+    writing.current = true;
     setBusy(true);
     try {
-      const res = await undoLastFoldLine(roomCode, cur.id, mySlot);
-      const refreshed = await fetchFoldStoryState(roomCode, cur.id, mySlot);
-      if (refreshed) setState(refreshed);
-      broadcastEvent('undone', cur.id, {
-        current_line_count: res.session.current_line_count,
-        current_turn_slot: res.session.current_turn_slot,
-        status: res.session.status,
-      });
+      const res = await undoLastFoldLine(roomCode, cur.id, mySlot, cur.updated_at);
+      setState(res.state);
+      broadcastEvent('undone', cur.id);
       showToast('已撤回上一句，内容已帮你填回输入框');
       return { content: res.undoneContent, twistCard: res.undoneTwistCard };
     } catch (err: any) {
       showToast(err?.message || '撤回失败');
-      await loadAll(true);
+      void loadAll(true);
       return null;
     } finally {
+      writing.current = false;
       setBusy(false);
     }
   }, [roomCode, mySlot, busy, broadcastEvent, showToast, loadAll]);
@@ -342,7 +332,7 @@ export function useFoldStory({
     toast,
     publishingMoment,
     refresh: () => loadAll(false),
-    clearToSetup: () => setState(null),
+    clearToSetup: () => { ignoreRevealed.current = true; setState(null); },
     startNewStory,
     abandonCurrent,
     drawOrRerollTwist,

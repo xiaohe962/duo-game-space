@@ -129,6 +129,21 @@ export function sanitizeApiKey(raw?: string): string {
   return raw.replace(/[\s\u200B-\u200D\uFEFF]/g, '').replace(/^['"]+|['"]+$/g, '');
 }
 
+/** 禁止将凭证发送至未加密的远程端点。保留本机调试代理。 */
+export function validateAIBaseUrl(raw?: string): void {
+  if (!raw?.trim()) return;
+  let url: URL;
+  try { url = new URL(raw.trim()); }
+  catch { throw new Error('请填写完整的 HTTPS 服务地址，或留空使用默认地址'); }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) {
+    throw new Error('远程服务地址必须使用 HTTPS');
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error('服务地址只需域名和路径，请移除账号、密码、查询参数和片段');
+  }
+}
+
 export function normalizeGeminiModel(raw?: string): string {
   const trimmed = (raw || '').trim();
   if (!trimmed || trimmed.toLowerCase() === 'auto') return '';
@@ -136,6 +151,7 @@ export function normalizeGeminiModel(raw?: string): string {
 }
 
 export function normalizeGeminiBaseUrl(raw?: string): { origin: string; apiVersion: 'v1beta' | 'v1' } {
+  validateAIBaseUrl(raw);
   let base = (raw || '').trim().replace(/\/+$/, '');
   if (!base) {
     return { origin: 'https://generativelanguage.googleapis.com', apiVersion: 'v1beta' };
@@ -202,7 +218,7 @@ export async function fetchTextWithTimeout(
 
   const effectiveTimeoutMs = Math.max(500, timeoutMs);
   if (typeof AbortController === 'undefined') {
-    const res = await fetch(url, init);
+    const res = await fetch(url, { ...init, redirect: 'error' });
     const text = await res.text();
     return { status: res.status, ok: res.ok, text };
   }
@@ -226,7 +242,7 @@ export async function fetchTextWithTimeout(
   }, effectiveTimeoutMs);
 
   try {
-    const res = await fetch(url, { ...init, signal: controller.signal });
+    const res = await fetch(url, { ...init, redirect: 'error', signal: controller.signal });
     const text = await res.text();
     return { status: res.status, ok: res.ok, text };
   } catch (err: any) {

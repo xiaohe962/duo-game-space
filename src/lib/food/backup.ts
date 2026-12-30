@@ -1,4 +1,4 @@
-import { FOOD_CATEGORIES, SHOP_STATUS_LIST } from './constants';
+import { CHINA_PROVINCE_MAP, FOOD_CATEGORIES, SHOP_STATUS_LIST } from './constants';
 import { isValidHttpUrl } from './filters';
 import type {
   DishRegionType,
@@ -126,6 +126,14 @@ export function validateFoodBackupJson(rawText: string): BackupValidationResult 
 
   // 校验海外大区
   const regionIds = new Set<string>();
+  const regionNames = new Set<string>();
+  const shopIds = new Set<string>();
+  const validKey = (key: unknown) => typeof key === 'string' && (
+    (key.startsWith('ov:') && regionIds.has(key.slice(3))) ||
+    (key.startsWith('cn:') && CHINA_PROVINCE_MAP.has(key.slice(3)))
+  );
+  const validDates = (entry: Record<string, unknown>) =>
+    [entry.created_at, entry.updated_at].every((d) => d == null || (typeof d === 'string' && Number.isFinite(Date.parse(d))));
   for (let i = 0; i < data.overseas_regions.length; i++) {
     const r = data.overseas_regions[i];
     if (!r || typeof r.id !== 'string' || !r.id.trim() || typeof r.name !== 'string' || !r.name.trim()) {
@@ -134,7 +142,11 @@ export function validateFoodBackupJson(rawText: string): BackupValidationResult 
     if (!Array.isArray(r.country_codes)) {
       return { ok: false, error: `海外大区「${r.name}」的 country_codes 必须是数组。` };
     }
-    regionIds.add(r.id);
+    if (regionIds.has(r.id.trim()) || regionNames.has(r.name.trim()) || r.name.trim().length > 64) {
+      return { ok: false, error: '海外大区名称过长或存在重复名称、重复编号。' };
+    }
+    regionIds.add(r.id.trim());
+    regionNames.add(r.name.trim());
   }
 
   // 校验菜品
@@ -155,7 +167,10 @@ export function validateFoodBackupJson(rawText: string): BackupValidationResult 
     if (d.image_url && !isValidHttpUrl(String(d.image_url))) {
       return { ok: false, error: `菜品「${d.name}」的图片链接仅支持 http:// 或 https://。` };
     }
-    dishIds.add(d.id);
+    if (dishIds.has(d.id.trim()) || d.name.trim().length > 120 || !validDates(d)) {
+      return { ok: false, error: '菜品编号重复、名称过长或创建时间不正确。' };
+    }
+    dishIds.add(d.id.trim());
   }
 
   // 校验菜品-地区关联
@@ -170,6 +185,9 @@ export function validateFoodBackupJson(rawText: string): BackupValidationResult 
     if (typeof dr.region_key !== 'string' || !dr.region_key.trim()) {
       return { ok: false, error: `第 ${i + 1} 条地区关联缺少 region_key。` };
     }
+    if (!validKey(dr.region_key) || (dr.region_type === 'overseas') !== dr.region_key.startsWith('ov:')) {
+      return { ok: false, error: `第 ${i + 1} 条地区关联的地区标识和类型不匹配。` };
+    }
     if (dr.region_type === 'overseas') {
       const ovId = dr.region_key.replace(/^ov:/, '');
       if (!regionIds.has(ovId)) {
@@ -183,6 +201,17 @@ export function validateFoodBackupJson(rawText: string): BackupValidationResult 
     const s = data.shops[i];
     if (!s || typeof s.id !== 'string' || !s.id.trim() || typeof s.name !== 'string' || !s.name.trim()) {
       return { ok: false, error: `第 ${i + 1} 家店铺缺少 id 或 name。` };
+    }
+    if (shopIds.has(s.id.trim()) || s.name.trim().length > 120 || !validDates(s)) {
+      return { ok: false, error: '店铺编号重复、店名过长或创建时间不正确。' };
+    }
+    shopIds.add(s.id.trim());
+    if (s.region_key && !validKey(s.region_key)) {
+      return { ok: false, error: `店铺「${s.name}」指向了不存在的地区。` };
+    }
+    if (s.visited_at && (typeof s.visited_at !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s.visited_at)
+      || !Number.isFinite(Date.parse(s.visited_at)) || new Date(s.visited_at).toISOString().slice(0, 10) !== s.visited_at)) {
+      return { ok: false, error: `店铺「${s.name}」的到访日期不正确。` };
     }
     if (!dishIds.has(s.dish_id)) {
       return { ok: false, error: `店铺「${s.name}」指向了不存在的菜品。` };
@@ -201,7 +230,7 @@ export function validateFoodBackupJson(rawText: string): BackupValidationResult 
     }
     if (s.avg_price !== null && s.avg_price !== undefined && s.avg_price !== '') {
       const p = Number(s.avg_price);
-      if (!Number.isFinite(p) || p < 0) {
+      if (!Number.isFinite(p) || p < 0 || p > 99999999.99) {
         return { ok: false, error: `店铺「${s.name}」人均价格不能为负数：${String(s.avg_price)}。` };
       }
     }

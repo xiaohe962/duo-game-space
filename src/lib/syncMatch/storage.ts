@@ -106,8 +106,9 @@ export async function fetchActiveOrLatestSyncSession(
     .from('sync_match_sessions')
     .select('id, status, updated_at')
     .eq('room_code', roomCode)
-    .order('updated_at', { ascending: false })
-    .limit(5);
+    .order('status',{ascending:false})
+    .order('updated_at', {ascending:false})
+    .limit(1);
   if (error) throw error;
 
   const list = rows || [];
@@ -201,10 +202,21 @@ export async function fetchSyncPendingCount(roomCode: string, mySlot?: PlayerSlo
   return Number(data || 0);
 }
 
+export async function syncUpdate(room: string, session: string, action: string, payload: object) {
+  const {data,error}=await supabase.rpc('sync_game_update', {
+    p_room_code:room,p_session_id:session,p_action:action,p_data:payload,
+  });
+  if (error) throw error;
+  return data;
+}
+
 export async function createSyncSession(params: {
   roomCode: string;
   createdBy: string | null;
   categories: SyncCategory[];
+  sourceMode: 'mixed' | 'custom_only';
+  aiQueue: DrawPromptCandidate[];
+  previous?: string;
   promptTypes: SyncPromptType[];
 }): Promise<SyncSession> {
   const now = new Date().toISOString();
@@ -213,6 +225,8 @@ export async function createSyncSession(params: {
     room_code: params.roomCode,
     categories: params.categories,
     prompt_types: params.promptTypes,
+    source_mode: params.sourceMode,
+    ai_queue: params.aiQueue,
     status: 'playing',
     total_answered: 0,
     matched_count: 0,
@@ -228,22 +242,11 @@ export async function createSyncSession(params: {
 
   if (!isSupabaseConfigured) {
     const prev = readJson<SyncSession[]>(lsKeySessions(params.roomCode), []);
-    writeJson(lsKeySessions(params.roomCode), [row, ...prev].slice(0, 30));
+    writeJson(lsKeySessions(params.roomCode), [row, ...prev.map(s => ({...s,status:'finished'}))].slice(0, 30));
     return row;
   }
 
-  const safeCreator =
-    row.created_by && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.created_by)
-      ? row.created_by
-      : null;
-
-  const { data, error } = await supabase
-    .from('sync_match_sessions')
-    .insert({ ...row, created_by: safeCreator })
-    .select('*')
-    .single();
-  if (error) throw error;
-  return normalizeSessionRow(data);
+  return normalizeSessionRow(await syncUpdate(params.roomCode, row.id, 'start', {...row,previous:params.previous}));
 }
 
 export async function finishSyncSession(params: {
@@ -274,15 +277,7 @@ export async function finishSyncSession(params: {
     return normalizeSessionRow(updated);
   }
 
-  const { data, error } = await supabase
-    .from('sync_match_sessions')
-    .update(patch)
-    .eq('id', params.sessionId)
-    .eq('room_code', params.roomCode)
-    .select('*')
-    .single();
-  if (error) throw error;
-  return normalizeSessionRow(data);
+  return normalizeSessionRow(await syncUpdate(params.roomCode, params.sessionId, 'finish',snapshot));
 }
 
 export interface DrawPromptCandidate {
@@ -302,7 +297,7 @@ export async function fetchPlayedPromptKeys(roomCode: string): Promise<Set<strin
     .from('sync_match_played_history')
     .select('prompt_key')
     .eq('room_code', roomCode);
-  if (error) return new Set();
+  if (error) throw error;
   return new Set((data || []).map((r: any) => String(r.prompt_key)));
 }
 
@@ -342,6 +337,7 @@ export async function appendSyncRound(params: {
   sessionId: string;
   roundIndex: number;
   candidate: DrawPromptCandidate;
+  resetKeys?: string[];
   createdBySlot: PlayerSlot;
 }): Promise<SyncRoundState> {
   const now = new Date().toISOString();
@@ -364,38 +360,21 @@ export async function appendSyncRound(params: {
     created_at: now,
   };
 
-  if (params.candidate.prompt_key) {
-    await markPromptPlayed(params.roomCode, params.candidate.prompt_key);
-  }
-
   if (!isSupabaseConfigured) {
     const rounds = readJson<any[]>(lsKeyRounds(params.roomCode), []);
     const existing = rounds.find(
       (r) => r.session_id === params.sessionId && r.round_index === params.roundIndex
     );
     if (existing) return normalizeRoundState(existing);
+    if (params.resetKeys) await clearPlayedPromptKeys(params.roomCode, params.resetKeys);
+    await markPromptPlayed(params.roomCode,params.candidate.prompt_key);
     writeJson(lsKeyRounds(params.roomCode), [...rounds, baseRow]);
     return normalizeRoundState(baseRow);
   }
 
-  const { data, error } = await supabase
-    .from('sync_match_rounds')
-    .insert(baseRow)
-    .select('*')
-    .single();
-  if (error) {
-    if (error.code === '23505') {
-      const { data: existing } = await supabase
-        .from('sync_match_rounds')
-        .select('*')
-        .eq('session_id', params.sessionId)
-        .eq('round_index', params.roundIndex)
-        .single();
-      if (existing) return normalizeRoundState(existing);
-    }
-    throw error;
-  }
-  return normalizeRoundState(data);
+  return normalizeRoundState(await syncUpdate(params.roomCode,params.sessionId,'append',{
+    index:params.roundIndex,candidate:params.candidate,reset_keys:params.resetKeys || [],
+  }));
 }
 
 export async function pickNextCandidate(params: {
@@ -405,7 +384,7 @@ export async function pickNextCandidate(params: {
   customPrompts: SyncCustomPrompt[];
   sourceMode: 'mixed' | 'custom_only';
   aiQueue: DrawPromptCandidate[];
-}): Promise<{ candidate: DrawPromptCandidate | null; resetNotice: boolean; remainingAiQueue: DrawPromptCandidate[] }> {
+  }): Promise<{ candidate: DrawPromptCandidate | null; resetNotice: boolean; resetKeys?: string[]; remainingAiQueue: DrawPromptCandidate[] }> {
   if (params.aiQueue.length > 0) {
     const [head, ...rest] = params.aiQueue;
     return { candidate: head, resetNotice: false, remainingAiQueue: rest };
@@ -447,16 +426,12 @@ export async function pickNextCandidate(params: {
   let resetNotice = false;
 
   if (unplayed.length === 0) {
-    await clearPlayedPromptKeys(
-      params.roomCode,
-      allPool.map((c) => c.prompt_key)
-    );
     unplayed = allPool;
     resetNotice = true;
   }
 
   const chosen = unplayed[Math.floor(Math.random() * unplayed.length)];
-  return { candidate: chosen, resetNotice, remainingAiQueue: [] };
+  return { candidate: chosen, resetNotice, resetKeys: resetNotice ? allPool.map(c=>c.prompt_key) : [], remainingAiQueue: [] };
 }
 
 export interface SubmitAnswerResult {
@@ -618,21 +593,9 @@ export async function markNextReady(
     return rounds[idx].next_ready_slots;
   }
 
-  const { data: cur } = await supabase
-    .from('sync_match_rounds')
-    .select('next_ready_slots')
-    .eq('id', roundId)
-    .eq('room_code', roomCode)
-    .single();
-  const set = new Set<PlayerSlot>(Array.isArray(cur?.next_ready_slots) ? cur.next_ready_slots : []);
-  set.add(mySlot);
-  const next = Array.from(set);
-  await supabase
-    .from('sync_match_rounds')
-    .update({ next_ready_slots: next })
-    .eq('id', roundId)
-    .eq('room_code', roomCode);
-  return next;
+  const {data,error} = await supabase.rpc('sync_ready',{p_round_id:roundId});
+  if(error) throw error;
+  return data;
 }
 
 export async function fetchCustomSyncPrompts(roomCode: string): Promise<SyncCustomPrompt[]> {
@@ -761,12 +724,6 @@ export async function publishSyncMatchReportPost(params: {
     created_at: new Date().toISOString(),
   };
 
-  if (broadcastFn) {
-    try {
-      broadcastFn('MOMENTS:NEW_POST', post);
-    } catch {}
-  }
-
   if (!isSupabaseConfigured) {
     const prevPosts = readJson<CouplePost[]>(lsKeyMockPosts(session.room_code), []);
     writeJson(lsKeyMockPosts(session.room_code), [post, ...prevPosts]);
@@ -776,28 +733,14 @@ export async function publishSyncMatchReportPost(params: {
       sessions[idx].moment_post_id = newId;
       writeJson(lsKeySessions(session.room_code), sessions);
     }
+    broadcastFn?.('MOMENTS:NEW_POST', post);
     return post;
   }
 
-  const { error } = await supabase.from('couple_posts').insert({
-    id: newId,
-    pair_code: session.room_code,
-    author_id: authorId,
-    author_nickname: authorNickname,
-    content,
-    image_url: null,
-    mood: '💫',
-    parent_id: null,
-    post_type: 'sync_match_report',
-    meta,
+  const { data, error } = await supabase.rpc('duo_publish_report', {
+    p_room:session.room_code, p_session:session.id, p_game:'sync', p_content:content, p_meta:post.meta ?? {},
   });
-  if (error) throw error;
-
-  await supabase
-    .from('sync_match_sessions')
-    .update({ moment_post_id: newId, updated_at: new Date().toISOString() })
-    .eq('id', session.id)
-    .eq('room_code', session.room_code);
-
-  return post;
+  if (error || !data?.id) throw new Error(error?.message || '战报发布失败');
+  broadcastFn?.('MOMENTS:NEW_POST', data);
+  return data as CouplePost;
 }

@@ -9,6 +9,7 @@ import {
   type BackupValidationResult,
 } from '@/lib/food/backup';
 import type { FoodBackupPayload, FoodDataset } from '@/lib/food/types';
+import { fetchFoodDataset } from '@/lib/food/storage';
 import { BottomSheetModal } from './BottomSheetModal';
 import { ConfirmDialog } from './ConfirmDialog';
 
@@ -17,7 +18,7 @@ interface BackupModalProps {
   onClose: () => void;
   roomId: string;
   dataset: FoodDataset;
-  onImport: (payload: FoodBackupPayload, mode: 'merge' | 'overwrite') => Promise<{
+  onImport: (payload: FoodBackupPayload, mode: 'merge' | 'overwrite', revision?: number) => Promise<{
     importedDishes: number;
     importedShops: number;
     importedRegions: number;
@@ -31,6 +32,7 @@ export function BackupModal({
   dataset,
   onImport,
 }: BackupModalProps) {
+  const selectedRevision = useRef<number | undefined>(undefined);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [validation, setValidation] = useState<BackupValidationResult | null>(null);
   const [mode, setMode] = useState<'merge' | 'overwrite'>('merge');
@@ -38,19 +40,29 @@ export function BackupModal({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const handleExport = () => {
-    const payload = buildFoodBackupPayload(dataset, roomId);
-    triggerDownloadJson(payload);
-    setNotice({
-      type: 'ok',
-      text: `已导出 ${payload.data.dishes.length} 道菜品、${payload.data.shops.length} 家店铺与 ${payload.data.overseas_regions.length} 个海外大区。`,
-    });
+  const handleExport = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const current = await fetchFoodDataset(roomId);
+      const payload = buildFoodBackupPayload(current, roomId);
+      triggerDownloadJson(payload);
+      setNotice({ type: 'ok', text: `已导出 ${current.dishes.length} 道菜品、${current.shops.length} 家店铺与 ${current.overseasRegions.length} 个海外大区。` });
+    } catch (err) {
+      setNotice({ type: 'err', text: err instanceof Error ? err.message : '导出失败，请刷新重试' });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     setNotice(null);
-    if (!file) return;
+    if (!file || busy) return;
+    setMode('merge');
+    setValidation(null);
+    selectedRevision.current = dataset.revision;
+    setBusy(true);
     try {
       const text = await file.text();
       const res = validateFoodBackupJson(text);
@@ -59,15 +71,16 @@ export function BackupModal({
       setValidation({ ok: false, error: '读取文件失败，请重试。' });
     } finally {
       e.target.value = '';
+      setBusy(false);
     }
   };
 
   const executeImport = async () => {
-    if (!validation?.ok || !validation.payload) return;
+    if (busy || !validation?.ok || !validation.payload) return;
     setBusy(true);
     setNotice(null);
     try {
-      const stats = await onImport(validation.payload, mode);
+      const stats = await onImport(validation.payload, mode, selectedRevision.current);
       setNotice({
         type: 'ok',
         text: `导入完成：新增 ${stats.importedRegions} 个大区、${stats.importedDishes} 道菜品、${stats.importedShops} 家店铺。`,
@@ -75,6 +88,7 @@ export function BackupModal({
       setValidation(null);
       setConfirmOverwrite(false);
     } catch (err: any) {
+      setConfirmOverwrite(false);
       setNotice({ type: 'err', text: err?.message || '导入失败，请检查文件或网络' });
     } finally {
       setBusy(false);
@@ -95,6 +109,8 @@ export function BackupModal({
       <BottomSheetModal
         isOpen={isOpen}
         onClose={() => {
+          if (busy) return;
+          setConfirmOverwrite(false);
           setNotice(null);
           setValidation(null);
           onClose();
@@ -131,6 +147,7 @@ export function BackupModal({
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={handleExport}
             data-testid="backup-export-btn"
             className="w-full py-2.5 rounded-xl bg-[#545E79] hover:bg-[#3D465C] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
@@ -160,6 +177,7 @@ export function BackupModal({
 
           <button
             type="button"
+            disabled={busy}
             onClick={() => fileRef.current?.click()}
             className="w-full py-2.5 rounded-xl border border-dashed border-[#545E79] bg-[#EEF3FD]/60 hover:bg-[#EEF3FD] text-[#545E79] text-xs font-semibold inline-flex items-center justify-center gap-1.5"
           >
@@ -208,7 +226,7 @@ export function BackupModal({
                   />
                   <div className="text-xs">
                     <div className="font-bold text-rose-800">覆盖导入</div>
-                    <div className="text-rose-700/80 mt-0.5">清空当前房间的全部美食记录后导入（需二次确认）</div>
+                    <div className="text-rose-700/80 mt-0.5">一次性替换本房间的全部美食记录，导入失败保留原记录（需二次确认）</div>
                   </div>
                 </label>
               </div>

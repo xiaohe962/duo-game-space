@@ -1,4 +1,4 @@
-import { createUuid, isSupabaseConfigured, isValidUuid, supabase } from '@/lib/supabase/client';
+import { createUuid, isMissingSchemaError, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
 import { DEFAULT_OVERSEAS_REGIONS } from './constants';
 import { normalizeDishName, normalizeShopName, sanitizeHttpUrl } from './filters';
 import { makeOvRegionKey, parseRegionKey } from './regions';
@@ -62,20 +62,9 @@ function readLocalDataset(roomId: string): FoodDataset {
       dishRegions: Array.isArray(parsed.dishRegions) ? parsed.dishRegions : [],
       shops: Array.isArray(parsed.shops) ? parsed.shops : [],
     };
-    if (ds.overseasRegions.length === 0) {
-      ds.overseasRegions = buildDefaultOverseasRows(roomId);
-      writeLocalDataset(roomId, ds);
-    }
     return ds;
   } catch {
-    const seeded: FoodDataset = {
-      overseasRegions: buildDefaultOverseasRows(roomId),
-      dishes: [],
-      dishRegions: [],
-      shops: [],
-    };
-    writeLocalDataset(roomId, seeded);
-    return seeded;
+    throw new Error('本机美食记录暂时无法读取，已保留原有数据，请检查浏览器存储');
   }
 }
 
@@ -83,7 +72,7 @@ function writeLocalDataset(roomId: string, dataset: FoodDataset): void {
   if (typeof window === 'undefined') return;
   try {
     localStorage.setItem(localStorageKey(roomId), JSON.stringify(dataset));
-  } catch {}
+  } catch { throw new Error('本机存储空间不足或被禁用，未保存修改'); }
 }
 
 function normalizeNumberOrNull(v: any): number | null {
@@ -100,74 +89,74 @@ function normalizeShopRow(row: any): FoodShop {
   };
 }
 
-export async function fetchFoodDataset(roomId: string): Promise<FoodDataset> {
-  if (!roomId) return createEmptyDataset();
-  if (!isSupabaseConfigured) {
-    return readLocalDataset(roomId);
-  }
-
-  const [ovRes, dishRes, relRes, shopRes] = await Promise.all([
-    supabase
-      .from('food_overseas_regions')
-      .select('*')
-      .eq('room_id', roomId)
-      .order('sort_order', { ascending: true })
-      .order('created_at', { ascending: true }),
-    supabase
-      .from('food_dishes')
-      .select('*')
-      .eq('room_id', roomId)
-      .order('updated_at', { ascending: false }),
-    supabase.from('food_dish_regions').select('*').eq('room_id', roomId),
-    supabase
-      .from('food_shops')
-      .select('*')
-      .eq('room_id', roomId)
-      .order('updated_at', { ascending: false }),
-  ]);
-
-  if (ovRes.error) throw ovRes.error;
-  if (dishRes.error) throw dishRes.error;
-  if (relRes.error) throw relRes.error;
-  if (shopRes.error) throw shopRes.error;
-
-  let overseasRegions = (ovRes.data || []) as FoodOverseasRegion[];
-
-  // 首次进入房间：自动初始化 7 个默认海外大区（保持菜品为空）
-  if (overseasRegions.length === 0) {
-    const defaults = buildDefaultOverseasRows(roomId);
-    const { error: seedErr } = await supabase
-      .from('food_overseas_regions')
-      .upsert(defaults, { onConflict: 'room_id,name', ignoreDuplicates: true });
-    if (!seedErr) {
-      const refetch = await supabase
-        .from('food_overseas_regions')
-        .select('*')
-        .eq('room_id', roomId)
-        .order('sort_order', { ascending: true })
-        .order('created_at', { ascending: true });
-      if (!refetch.error && refetch.data) {
-        overseasRegions = refetch.data as FoodOverseasRegion[];
-      }
-    }
-  }
-
-  return {
-    overseasRegions,
-    dishes: (dishRes.data || []) as FoodDish[],
-    dishRegions: (relRes.data || []) as FoodDishRegion[],
-    shops: ((shopRes.data || []) as any[]).map(normalizeShopRow),
-  };
+function foodError(err: { message: string; code?: string }): Error {
+  if (isMissingSchemaError(err)) return new Error('美食地图尚未升级，请先完成 v11 和 v16 数据库迁移');
+  if (err.code === '23505') return new Error('记录已存在，请刷新后核对');
+  if (err.code === 'P0001') return new Error(err.message);
+  return new Error('美食地图同步失败，请检查网络并刷新核对后再试');
 }
 
-export interface FoodEchoEntry {
-  table: 'food_overseas_regions' | 'food_dishes' | 'food_dish_regions' | 'food_shops';
-  id: string;
-  version: string;
+async function writeFood(roomId: string, action: string, body: Record<string, unknown>): Promise<void> {
+  const { error } = await supabase.rpc('apply_food_change', {
+    p_room_id: roomId, p_action: action, p_body: body,
+  });
+  if (error) throw foodError(error);
+}
+
+interface FoodPage extends FoodDataset {
+  revision: number;
+  dishId: string | null;
+  unchanged?: boolean;
+}
+
+export async function fetchFoodDataset(
+  roomId: string, previous?: FoodDataset, signal?: AbortSignal
+): Promise<FoodDataset> {
+  if (!roomId) return createEmptyDataset();
+  if (!isSupabaseConfigured) return readLocalDataset(roomId);
+
+  // 仅在版本连续时拉取单道菜。分页期间有新提交则放弃整批并有限次重读。
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const next = createEmptyDataset();
+    for (let page = 0; ; page++) {
+      const rpc = supabase.rpc('read_food_map_page', {
+        p_room_id: roomId, p_known_revision: previous?.revision ?? null, p_page: page,
+      });
+      const { data, error } = await (signal ? rpc.abortSignal(signal) : rpc);
+      if (error) throw foodError(error);
+      const rows = data as FoodPage;
+      if (rows.unchanged && previous) return previous;
+      if (page > 0 && rows.revision !== next.revision) break;
+      next.revision = rows.revision;
+      next.dishes.push(...rows.dishes);
+      next.shops.push(...rows.shops.map(normalizeShopRow));
+      next.dishRegions.push(...rows.dishRegions);
+      next.overseasRegions.push(...rows.overseasRegions);
+
+      if ([rows.dishes, rows.shops, rows.dishRegions, rows.overseasRegions].some((a) => a.length >= 250)) continue;
+      if (rows.dishId && previous) {
+        next.overseasRegions = previous.overseasRegions;
+        next.dishes.push(...previous.dishes.filter((r) => r.id !== rows.dishId));
+        next.shops.push(...previous.shops.filter((r) => r.dish_id !== rows.dishId));
+        next.dishRegions.push(...previous.dishRegions.filter((r) => r.dish_id !== rows.dishId));
+      }
+      if (rows.revision === 0 && !next.overseasRegions.length) {
+        if (signal?.aborted) throw new Error('已停止读取');
+        await writeFood(roomId, 'seed', { regions: buildDefaultOverseasRows(roomId) });
+        break;
+      }
+      next.overseasRegions = [...next.overseasRegions].sort((a, b) => a.sort_order - b.sort_order || a.created_at.localeCompare(b.created_at));
+      next.dishes.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+      next.shops.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+      return next;
+    }
+  }
+  throw new Error('美食地图正在被修改，请稍后刷新再试');
 }
 
 export interface UpsertDishInput {
   id?: string;
+  expected?: string;
   name: string;
   category: FoodCategory | null;
   tags: string[];
@@ -190,8 +179,7 @@ export interface UpsertDishInput {
 export async function saveDish(
   roomId: string,
   input: UpsertDishInput,
-  onPrepareEcho?: (entries: FoodEchoEntry[]) => void
-): Promise<{ dish: FoodDish; regions: FoodDishRegion[]; createdShop?: FoodShop }> {
+): Promise<void> {
   const now = new Date().toISOString();
   const isNew = !input.id;
   const dishId = input.id || createUuid();
@@ -270,75 +258,13 @@ export async function saveDish(
     ds.dishRegions.push(...regionRows);
     if (firstShopRow) ds.shops.unshift(firstShopRow);
     writeLocalDataset(roomId, ds);
-    return { dish: dishRow, regions: regionRows, createdShop: firstShopRow };
+    return;
   }
 
-  if (onPrepareEcho) {
-    const echoes: FoodEchoEntry[] = [
-      { table: 'food_dishes', id: dishId, version: String(Date.parse(now)) },
-      ...regionRows.map((r) => ({ table: 'food_dish_regions' as const, id: r.id, version: 'INSERT' })),
-    ];
-    if (firstShopRow) {
-      echoes.push({ table: 'food_shops', id: firstShopRow.id, version: String(Date.parse(now)) });
-    }
-    onPrepareEcho(echoes);
-  }
-
-  let savedDish: FoodDish;
-  if (isNew) {
-    const { data, error } = await supabase.from('food_dishes').insert(dishRow).select('*').single();
-    if (error) throw error;
-    savedDish = data as FoodDish;
-  } else {
-    const { data, error } = await supabase
-      .from('food_dishes')
-      .update({
-        name: dishRow.name,
-        category: dishRow.category,
-        tags: dishRow.tags,
-        description: dishRow.description,
-        image_url: dishRow.image_url,
-        guide_url: dishRow.guide_url,
-        updated_by_name: input.authorName,
-        updated_at: now,
-      })
-      .eq('id', dishId)
-      .eq('room_id', roomId)
-      .select('*')
-      .single();
-    if (error) throw error;
-    savedDish = data as FoodDish;
-
-    const { error: delErr } = await supabase
-      .from('food_dish_regions')
-      .delete()
-      .eq('dish_id', dishId)
-      .eq('room_id', roomId);
-    if (delErr) throw delErr;
-  }
-
-  const { data: savedRegions, error: relErr } = await supabase
-    .from('food_dish_regions')
-    .insert(regionRows)
-    .select('*');
-  if (relErr) throw relErr;
-
-  let createdShop: FoodShop | undefined;
-  if (firstShopRow) {
-    const { data: shopData, error: shopErr } = await supabase
-      .from('food_shops')
-      .insert(firstShopRow)
-      .select('*')
-      .single();
-    if (shopErr) throw shopErr;
-    createdShop = normalizeShopRow(shopData);
-  }
-
-  return {
-    dish: savedDish,
-    regions: (savedRegions || []) as FoodDishRegion[],
-    createdShop,
-  };
+  await writeFood(roomId, isNew ? 'create_dish' : 'edit_dish', {
+    id: dishId, dish: dishRow, links: regionRows, shop: firstShopRow,
+    expected: input.expected, author: input.authorName,
+  });
 }
 
 export async function appendRegionsToDish(
@@ -346,16 +272,14 @@ export async function appendRegionsToDish(
   dishId: string,
   newRegionKeys: string[],
   authorName: string,
-  onPrepareEcho?: (entries: FoodEchoEntry[]) => void
-): Promise<FoodDishRegion[]> {
+): Promise<void> {
   const now = new Date().toISOString();
   const cleanKeys = Array.from(new Set(newRegionKeys.map((k) => k.trim()).filter(Boolean)));
-  if (cleanKeys.length === 0) return [];
+  if (cleanKeys.length === 0) return;
 
   if (!isSupabaseConfigured) {
     const ds = readLocalDataset(roomId);
     const existingKeys = new Set(ds.dishRegions.filter((r) => r.dish_id === dishId).map((r) => r.region_key));
-    const added: FoodDishRegion[] = [];
     for (const key of cleanKeys) {
       if (existingKeys.has(key)) continue;
       const parsed = parseRegionKey(key);
@@ -368,7 +292,6 @@ export async function appendRegionsToDish(
         created_at: now,
       };
       ds.dishRegions.push(row);
-      added.push(row);
     }
     const d = ds.dishes.find((x) => x.id === dishId);
     if (d) {
@@ -376,9 +299,8 @@ export async function appendRegionsToDish(
       d.updated_at = now;
     }
     writeLocalDataset(roomId, ds);
-    return added;
+    return;
   }
-
   const rows: FoodDishRegion[] = cleanKeys.map((key) => ({
     id: createUuid(),
     room_id: roomId,
@@ -388,29 +310,10 @@ export async function appendRegionsToDish(
     created_at: now,
   }));
 
-  if (onPrepareEcho) {
-    onPrepareEcho([
-      ...rows.map((r) => ({ table: 'food_dish_regions' as const, id: r.id, version: 'INSERT' })),
-      { table: 'food_dishes', id: dishId, version: String(Date.parse(now)) },
-    ]);
-  }
-
-  const { data, error } = await supabase
-    .from('food_dish_regions')
-    .upsert(rows, { onConflict: 'dish_id,region_key', ignoreDuplicates: true })
-    .select('*');
-  if (error) throw error;
-
-  await supabase
-    .from('food_dishes')
-    .update({ updated_by_name: authorName, updated_at: now })
-    .eq('id', dishId)
-    .eq('room_id', roomId);
-
-  return (data || []) as FoodDishRegion[];
+  await writeFood(roomId, 'append_regions', { id: dishId, links: rows, author: authorName });
 }
 
-export async function deleteDish(roomId: string, dishId: string): Promise<void> {
+export async function deleteDish(roomId: string, dishId: string, expected: string): Promise<void> {
   if (!isSupabaseConfigured) {
     const ds = readLocalDataset(roomId);
     ds.dishes = ds.dishes.filter((d) => d.id !== dishId);
@@ -419,12 +322,12 @@ export async function deleteDish(roomId: string, dishId: string): Promise<void> 
     writeLocalDataset(roomId, ds);
     return;
   }
-  const { error } = await supabase.from('food_dishes').delete().eq('id', dishId).eq('room_id', roomId);
-  if (error) throw error;
+  await writeFood(roomId, 'delete_dish', { id: dishId, expected });
 }
 
 export interface UpsertShopInput {
   id?: string;
+  expected?: string;
   dish_id: string;
   name: string;
   status: ShopStatus;
@@ -444,8 +347,7 @@ export interface UpsertShopInput {
 export async function saveShop(
   roomId: string,
   input: UpsertShopInput,
-  onPrepareEcho?: (entries: FoodEchoEntry[]) => void
-): Promise<FoodShop> {
+): Promise<void> {
   const now = new Date().toISOString();
   const isNew = !input.id;
   const shopId = input.id || createUuid();
@@ -491,56 +393,11 @@ export async function saveShop(
       d.updated_at = now;
     }
     writeLocalDataset(roomId, ds);
-    return row;
+    return;
   }
-
-  if (onPrepareEcho) {
-    const ver = String(Date.parse(now));
-    onPrepareEcho([
-      { table: 'food_shops', id: shopId, version: ver },
-      { table: 'food_dishes', id: input.dish_id, version: ver },
-    ]);
-  }
-
-  let saved: FoodShop;
-  if (isNew) {
-    const { data, error } = await supabase.from('food_shops').insert(row).select('*').single();
-    if (error) throw error;
-    saved = normalizeShopRow(data);
-  } else {
-    const { data, error } = await supabase
-      .from('food_shops')
-      .update({
-        name: row.name,
-        status: row.status,
-        rating: row.rating,
-        avg_price: row.avg_price,
-        region_key: row.region_key,
-        city: row.city,
-        must_order: row.must_order,
-        avoid_note: row.avoid_note,
-        review: row.review,
-        link_url: row.link_url,
-        visited_at: row.visited_at,
-        source: row.source,
-        updated_by_name: input.authorName,
-        updated_at: now,
-      })
-      .eq('id', shopId)
-      .eq('room_id', roomId)
-      .select('*')
-      .single();
-    if (error) throw error;
-    saved = normalizeShopRow(data);
-  }
-
-  await supabase
-    .from('food_dishes')
-    .update({ updated_by_name: input.authorName, updated_at: now })
-    .eq('id', input.dish_id)
-    .eq('room_id', roomId);
-
-  return saved;
+  await writeFood(roomId, isNew ? 'create_shop' : 'edit_shop', {
+    id: shopId, dishId: input.dish_id, shop: row, expected: input.expected, author: input.authorName,
+  });
 }
 
 export async function updateShopStatus(
@@ -549,8 +406,8 @@ export async function updateShopStatus(
   dishId: string,
   status: ShopStatus,
   authorName: string,
-  onPrepareEcho?: (entries: FoodEchoEntry[]) => void
-): Promise<FoodShop> {
+  expected: string,
+): Promise<void> {
   const now = new Date().toISOString();
   if (!isSupabaseConfigured) {
     const ds = readLocalDataset(roomId);
@@ -565,55 +422,32 @@ export async function updateShopStatus(
       d.updated_at = now;
     }
     writeLocalDataset(roomId, ds);
-    return s;
+    return;
   }
-
-  if (onPrepareEcho) {
-    const ver = String(Date.parse(now));
-    onPrepareEcho([
-      { table: 'food_shops', id: shopId, version: ver },
-      { table: 'food_dishes', id: dishId, version: ver },
-    ]);
-  }
-
-  const { data, error } = await supabase
-    .from('food_shops')
-    .update({ status, updated_by_name: authorName, updated_at: now })
-    .eq('id', shopId)
-    .eq('room_id', roomId)
-    .select('*')
-    .single();
-  if (error) throw error;
-
-  await supabase
-    .from('food_dishes')
-    .update({ updated_by_name: authorName, updated_at: now })
-    .eq('id', dishId)
-    .eq('room_id', roomId);
-
-  return normalizeShopRow(data);
+  await writeFood(roomId, 'shop_status', { id: shopId, dishId, status, author: authorName, expected });
 }
 
-export async function deleteShop(roomId: string, shopId: string): Promise<void> {
+export async function deleteShop(roomId: string, shop: FoodShop, authorName: string): Promise<void> {
+  const shopId = shop.id;
   if (!isSupabaseConfigured) {
     const ds = readLocalDataset(roomId);
     ds.shops = ds.shops.filter((s) => s.id !== shopId);
     writeLocalDataset(roomId, ds);
     return;
   }
-  const { error } = await supabase.from('food_shops').delete().eq('id', shopId).eq('room_id', roomId);
-  if (error) throw error;
+  await writeFood(roomId, 'delete_shop', { id: shopId, dishId: shop.dish_id, expected: shop.updated_at, author: authorName });
 }
 
 export async function saveOverseasRegionWithMigrations(
   roomId: string,
   params: {
     id?: string;
+    expected?: string;
     name: string;
     country_codes: string[];
     sort_order?: number;
   }
-): Promise<FoodOverseasRegion[]> {
+): Promise<void> {
   const now = new Date().toISOString();
   const cleanName = params.name.trim();
   if (!cleanName) throw new Error('大区名称不能为空');
@@ -656,77 +490,26 @@ export async function saveOverseasRegionWithMigrations(
       target.updated_at = now;
     }
     writeLocalDataset(roomId, ds);
-    return ds.overseasRegions;
+    return;
   }
-
-  // 拉取当前大区列表以执行国家归属迁移
-  const { data: existingData, error: listErr } = await supabase
-    .from('food_overseas_regions')
-    .select('*')
-    .eq('room_id', roomId)
-    .order('sort_order', { ascending: true });
-  if (listErr) throw listErr;
-  const existing = (existingData || []) as FoodOverseasRegion[];
-
-  for (const r of existing) {
-    if (r.id === regionId) continue;
-    const filtered = (r.country_codes || []).filter((c) => !codeSet.has(String(c).padStart(3, '0')));
-    if (filtered.length !== (r.country_codes || []).length) {
-      const { error: migErr } = await supabase
-        .from('food_overseas_regions')
-        .update({ country_codes: filtered, updated_at: now })
-        .eq('id', r.id)
-        .eq('room_id', roomId);
-      if (migErr) throw migErr;
-    }
-  }
-
-  if (isNew) {
-    const nextSort =
-      params.sort_order ??
-      (existing.length > 0 ? Math.max(...existing.map((r) => r.sort_order)) + 1 : 1);
-    const { error: insErr } = await supabase.from('food_overseas_regions').insert({
-      id: regionId,
-      room_id: roomId,
-      name: cleanName,
-      country_codes: cleanCodes,
-      is_default: false,
-      sort_order: nextSort,
-      created_at: now,
-      updated_at: now,
-    });
-    if (insErr) throw insErr;
-  } else {
-    const { error: updErr } = await supabase
-      .from('food_overseas_regions')
-      .update({ name: cleanName, country_codes: cleanCodes, updated_at: now })
-      .eq('id', regionId)
-      .eq('room_id', roomId);
-    if (updErr) throw updErr;
-  }
-
-  const { data: finalData, error: finalErr } = await supabase
-    .from('food_overseas_regions')
-    .select('*')
-    .eq('room_id', roomId)
-    .order('sort_order', { ascending: true })
-    .order('created_at', { ascending: true });
-  if (finalErr) throw finalErr;
-  return (finalData || []) as FoodOverseasRegion[];
+  await writeFood(roomId, isNew ? 'create_region' : 'edit_region', {
+    id: regionId, name: cleanName, codes: cleanCodes, expected: params.expected,
+  });
 }
 
 export async function deleteOverseasRegionSafely(
   roomId: string,
   regionId: string,
+  expected: string,
   transferToRegionId?: string
-): Promise<FoodDataset> {
+): Promise<void> {
   const sourceKey = makeOvRegionKey(regionId);
   const targetKey = transferToRegionId ? makeOvRegionKey(transferToRegionId) : null;
 
   if (!isSupabaseConfigured) {
     const ds = readLocalDataset(roomId);
     const affected = ds.dishRegions.filter((r) => r.region_key === sourceKey);
-    if (affected.length > 0 && !targetKey) {
+    if ((affected.length > 0 || ds.shops.some((s) => s.region_key === sourceKey)) && !targetKey) {
       throw new Error('该大区下仍有关联菜品，请先选择目标大区进行转移。');
     }
     if (targetKey) {
@@ -751,75 +534,32 @@ export async function deleteOverseasRegionSafely(
     }
     ds.overseasRegions = ds.overseasRegions.filter((r) => r.id !== regionId);
     writeLocalDataset(roomId, ds);
-    return ds;
+    return;
   }
-
-  const { data: affectedData, error: affErr } = await supabase
-    .from('food_dish_regions')
-    .select('*')
-    .eq('room_id', roomId)
-    .eq('region_key', sourceKey);
-  if (affErr) throw affErr;
-  const affected = (affectedData || []) as FoodDishRegion[];
-
-  if (affected.length > 0 && !targetKey) {
-    throw new Error('该大区下仍有关联菜品，请先选择目标大区进行转移。');
-  }
-
-  if (targetKey && affected.length > 0) {
-    const { data: existingTarget } = await supabase
-      .from('food_dish_regions')
-      .select('dish_id')
-      .eq('room_id', roomId)
-      .eq('region_key', targetKey);
-    const targetDishIds = new Set((existingTarget || []).map((x: any) => x.dish_id));
-
-    for (const rel of affected) {
-      if (targetDishIds.has(rel.dish_id)) {
-        await supabase.from('food_dish_regions').delete().eq('id', rel.id).eq('room_id', roomId);
-      } else {
-        targetDishIds.add(rel.dish_id);
-        await supabase
-          .from('food_dish_regions')
-          .update({ region_key: targetKey })
-          .eq('id', rel.id)
-          .eq('room_id', roomId);
-      }
-    }
-
-    await supabase
-      .from('food_shops')
-      .update({ region_key: targetKey })
-      .eq('room_id', roomId)
-      .eq('region_key', sourceKey);
-  }
-
-  const { error: delErr } = await supabase
-    .from('food_overseas_regions')
-    .delete()
-    .eq('id', regionId)
-    .eq('room_id', roomId);
-  if (delErr) throw delErr;
-
-  return fetchFoodDataset(roomId);
+  await writeFood(roomId, 'delete_region', { id: regionId, target: transferToRegionId, expected });
 }
 
 export async function importFoodBackup(
   roomId: string,
   payload: FoodBackupPayload,
   mode: 'merge' | 'overwrite',
-  authorName: string
+  authorName: string,
+  current: FoodDataset
 ): Promise<{ importedDishes: number; importedShops: number; importedRegions: number }> {
   const now = new Date().toISOString();
   const baseDataset: FoodDataset =
     mode === 'overwrite'
       ? createEmptyDataset()
-      : await fetchFoodDataset(roomId);
+      : current;
 
   // 1. 构建大区 ID 映射（按 ID 或名称去重）
+  if (mode === 'overwrite' && !payload.data.dishes.length && current.dishes.length) {
+    throw new Error('不能用空菜谱覆盖已有菜品');
+  }
   const regionIdMap = new Map<string, string>();
   const nextRegions: FoodOverseasRegion[] = [...baseDataset.overseasRegions];
   let importedRegions = 0;
+  const takenCodes = new Set(nextRegions.flatMap((region) => region.country_codes));
 
   for (const r of payload.data.overseas_regions) {
     const byId = nextRegions.find((x) => x.id === r.id);
@@ -829,18 +569,17 @@ export async function importFoodBackup(
       regionIdMap.set(r.id, matched.id);
       continue;
     }
-    const newId = isValidUuid(r.id) && !nextRegions.some((x) => x.id === r.id) ? r.id : createUuid();
+    const newId = createUuid();
     regionIdMap.set(r.id, newId);
     // 确保国家归属不冲突
-    const codeSet = new Set(r.country_codes);
-    for (const prev of nextRegions) {
-      prev.country_codes = prev.country_codes.filter((c) => !codeSet.has(c));
-    }
+    // 合并时只认领尚未归类的国家，不改动原有大区。
+    const codes = r.country_codes.filter((c) => !takenCodes.has(c));
+    codes.forEach((c) => takenCodes.add(c));
     nextRegions.push({
       id: newId,
       room_id: roomId,
       name: r.name,
-      country_codes: [...r.country_codes],
+      country_codes: codes,
       is_default: r.is_default,
       sort_order: r.sort_order,
       created_at: now,
@@ -862,7 +601,7 @@ export async function importFoodBackup(
       dishIdMap.set(d.id, matched.id);
       continue;
     }
-    const newId = isValidUuid(d.id) && !nextDishes.some((x) => x.id === d.id) ? d.id : createUuid();
+    const newId = createUuid();
     dishIdMap.set(d.id, newId);
     nextDishes.push({
       id: newId,
@@ -897,7 +636,7 @@ export async function importFoodBackup(
   for (const dr of payload.data.dish_regions) {
     const newDishId = dishIdMap.get(dr.dish_id);
     const newKey = remapRegionKey(dr.region_key);
-    if (!newDishId || !newKey) continue;
+    if (!newDishId || !newKey) throw new Error('备份地区关联失效');
     const pk = `${newDishId}::${newKey}`;
     if (relPairSet.has(pk)) continue;
     relPairSet.add(pk);
@@ -921,12 +660,12 @@ export async function importFoodBackup(
 
   for (const s of payload.data.shops) {
     const newDishId = dishIdMap.get(s.dish_id);
-    if (!newDishId) continue;
+    if (!newDishId) throw new Error('备份店铺关联失效');
     const nameKey = `${newDishId}::${normalizeShopName(s.name)}`;
     if (mode === 'merge' && (shopIdSet.has(s.id) || shopNameKeySet.has(nameKey))) {
       continue;
     }
-    const newId = isValidUuid(s.id) && !shopIdSet.has(s.id) ? s.id : createUuid();
+    const newId = createUuid();
     shopIdSet.add(newId);
     shopNameKeySet.add(nameKey);
     nextShops.push({
@@ -963,35 +702,12 @@ export async function importFoodBackup(
     return { importedDishes, importedShops, importedRegions };
   }
 
-  if (mode === 'overwrite') {
-    await supabase.from('food_shops').delete().eq('room_id', roomId);
-    await supabase.from('food_dish_regions').delete().eq('room_id', roomId);
-    await supabase.from('food_dishes').delete().eq('room_id', roomId);
-    await supabase.from('food_overseas_regions').delete().eq('room_id', roomId);
-  }
-
-  if (nextRegions.length > 0) {
-    const { error } = await supabase
-      .from('food_overseas_regions')
-      .upsert(nextRegions, { onConflict: 'id' });
-    if (error) throw error;
-  }
-  const dishesToInsert = mode === 'overwrite' ? nextDishes : nextDishes.slice(baseDataset.dishes.length);
-  if (dishesToInsert.length > 0) {
-    const { error } = await supabase.from('food_dishes').insert(dishesToInsert);
-    if (error) throw error;
-  }
-  const relsToInsert =
-    mode === 'overwrite' ? nextDishRegions : nextDishRegions.slice(baseDataset.dishRegions.length);
-  if (relsToInsert.length > 0) {
-    const { error } = await supabase.from('food_dish_regions').insert(relsToInsert);
-    if (error) throw error;
-  }
-  const shopsToInsert = mode === 'overwrite' ? nextShops : nextShops.slice(baseDataset.shops.length);
-  if (shopsToInsert.length > 0) {
-    const { error } = await supabase.from('food_shops').insert(shopsToInsert);
-    if (error) throw error;
-  }
-
+  await writeFood(roomId, mode, {
+    revision: current.revision,
+    regions: nextRegions.slice(baseDataset.overseasRegions.length),
+    dishes: nextDishes.slice(baseDataset.dishes.length),
+    links: nextDishRegions.slice(baseDataset.dishRegions.length),
+    shops: nextShops.slice(baseDataset.shops.length),
+  });
   return { importedDishes, importedShops, importedRegions };
 }

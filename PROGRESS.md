@@ -130,3 +130,20 @@
   - `/food/` 实时与去重：`food_patch_gets: 0`、`food_del_gets: 0`；独立复测 `visitor2` 打开详情弹窗期间 `visitor1` 切换店铺状态（`已吃过 → 想吃`）在 **`1522ms`** 内实时同步更新，测试菜品已清理归零（`共 0 道`）；
   - `/guess/` 撤回同步：确认房主已见 Q1 后猜词端点击「撤回」，草稿成功回填且房主端 Q1 同步删除；
   - `/turtle-soup/` 判定闭环：`visitor2` 提问 → `visitor1` 判「是」→ `visitor2` 实时显示「是」徽章 → 结算干净。
+
+## 9. 2026-12-30 `v15`–`v19` 安全与架构升级本地验收（暂缓推送 `origin main`）
+- **状态说明**：工作区已合入 `UPGRADE-v15-v19.md` 对应的全套改动（`migration_v15_room_privacy.sql`、`migration_v16_food.sql`、`migration_v17_games.sql`、`migration_v18_word_games.sql`、`migration_v19_game_reports.sql`、`worker.js`、`worker/turtle.js`、`wrangler.toml`、`tests/` 及前后端配套改造）。**因旧版网页与 `v15`–`v19` 新权限不兼容，本地仅提交不推送 `origin main`，防止 Cloudflare 自动部署提前破坏线上生产环境。**
+- **审查与补强**：
+  - 确认此前流畅性与无障碍修复（`FoodMapCanvas` 动画节流、`BottomDrawer` `try/catch` + `handlePointerCancel`、`OrigamiRevealView` `willChange`、`favicon.ico`/`icon.svg`、`Navbar` `aria-label="设置"`、`layout.tsx` 7 模块简介）以及 `bbea011` 的 `geminiAdapter.ts` 优化（`flash-lite` 优先、`thinkingMode`、`transcribe|omni` 过滤）与 `turtleLogic.ts` Prompt 加固均完好保留；
+  - 补强 [worker/turtle.js](worker/turtle.js)：修复 Gemini `auto` 选模原先取首个匹配 `gemini-.*flash`（易命中 `404` 下线的 `2.5-flash`、`429` 的 `omni-*` 或 `503` 的 `3.8-flash`）的问题，同步接入 `flash-lite` 优先排序、排除 `transcribe|omni|tts` 等非文本模型、`thinkingConfig`（`budget_zero`/`level_minimal`/`none`）与 `responseMimeType: 'application/json'` 自动降级、`MAX_TOKENS` 截断回退与备选模型切换，保持 SSRF 白名单、`redirect: 'error'`、`x-goog-api-key` 请求头与零日志记录。
+- **本地验证通过项**：
+  - `npx tsc --noEmit`：退出码 `0`；
+  - `npm run build`：退出码 `0`（`13/13` 静态页面导出 `./out`）；
+  - `node tests/repair-smoke.cjs`：PASS；
+  - `node tests/static-pages.cjs msedge`：PASS（`390×844` 全 8 路由 + 画板横竖屏旋转，零报错）；
+  - `worker/turtle.js` Gemini 自动选模/降级/截断回退单测：2/2 PASS；
+  - `src/lib/ai/*` 单测：10/10 PASS（已适配 `x-goog-api-key`、`Event` 与 `MAX_TOKENS` 显式报错）。
+- **本地未跑项（环境限制）**：
+  - `tests/migrations.cjs` 需要单独解包的 PGlite 包目录，本机未安装 `@electric-sql/pglite`；
+  - 本机未安装 `wrangler`，且正式部署前需先完成数据库备份、执行 `v15`–`v19` SQL、设置 Cloudflare Secrets。
+- **发布前人工操作见 `UPGRADE-v15-v19.md`**：完成备份 → 逐份执行 `v15`→`v19` → 核实私有 Realtime/`chat-media`/发布表 → 配置 Cloudflare Worker `SUPABASE_UPSTREAM_URL` 与 Secret `SUPABASE_SERVICE_ROLE_KEY`（及可选 `TURTLE_AI_BASES`）→ 同步推送并部署 Worker 与新版 `./out` → 双端强制刷新重新登录并用测试账号全链路验收。
