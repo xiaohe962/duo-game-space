@@ -6,19 +6,7 @@ import dynamic from 'next/dynamic';
 import { usePathname, useRouter } from 'next/navigation';
 import { usePairAuth } from '@/context/PairAuthContext';
 import {
-  Gamepad2,
-  LogOut,
-  ArrowLeft,
-  UserCheck,
-  Palette,
-  HelpCircle,
-  Activity,
-  MapPin,
-  Search,
-  HeartHandshake,
-  FileText,
-  Settings,
-  AtSign,
+  LogOut, ArrowLeft, Settings, RefreshCw,
 } from 'lucide-react';
 
 const GlobalSettingsModal = dynamic(() => import('@/components/common/GlobalSettingsModal'), {
@@ -41,6 +29,7 @@ export function Navbar() {
     pairCode,
     nickname,
     partnerOnline,
+    isPaired,
     partnerNickname,
     connectionStatus,
     reconnectNow,
@@ -60,19 +49,10 @@ export function Navbar() {
   const connMeta = CONNECTION_META[connectionStatus];
   const accountLabel = account?.username || nickname || '账户';
 
-  const getPlateInfo = () => {
-    if (pathname.startsWith('/draw')) return { title: '你画我猜', icon: Palette };
-    if (pathname.startsWith('/guess')) return { title: 'GuessWhat', icon: HelpCircle };
-    if (pathname.startsWith('/moments')) return { title: '动态空间', icon: Activity };
-    if (pathname.startsWith('/food')) return { title: '美食地图', icon: MapPin };
-    if (pathname.startsWith('/turtle-soup')) return { title: '海龟汤', icon: Search };
-    if (pathname.startsWith('/sync-match')) return { title: '默契同频', icon: HeartHandshake };
-    if (pathname.startsWith('/fold-story')) return { title: '盲写折纸故事', icon: FileText };
-    return { title: '', icon: null };
-  };
-
-  const plateInfo = getPlateInfo();
-  const PlateIcon = plateInfo.icon;
+  const pageTitle = Object.entries({
+    '/draw': '你画我猜', '/guess': '猜词', '/moments': '动态空间', '/food': '美食地图',
+    '/turtle-soup': '海龟汤', '/sync-match': '默契同频', '/fold-story': '盲写折纸故事',
+  }).find(([path]) => pathname.startsWith(path))?.[1];
 
   const handleConfirmLeaveRoom = async () => {
     setLeavingRoom(true);
@@ -104,93 +84,38 @@ export function Navbar() {
 
   return (
     <>
-      <header className="sticky top-0 z-40 h-[calc(2.75rem+env(safe-area-inset-top))] sm:h-[calc(3rem+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] bg-[#2C3345] border-b border-[#3D465C] text-slate-100 shadow-xs transition-all">
-        <div className="max-w-6xl mx-auto h-full px-3 sm:px-4 flex items-center justify-between gap-2">
+      <header className="sticky top-0 z-40 h-[calc(2.75rem+env(safe-area-inset-top))] sm:h-[calc(3rem+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] bg-[#f8f8f4] border-b border-[#e2e6df]">
+        <div className="flex gap-2 items-center justify-between h-full max-w-6xl mx-auto px-3 sm:px-6">
           {isLobby ? (
-            <Link href="/lobby" className="flex items-center gap-2 group shrink-0">
-              <div className="w-7 h-7 rounded-lg bg-[#545E79] group-hover:bg-[#64708F] flex items-center justify-center text-white shadow-sm transition-colors border border-[#64708F]">
-                <Gamepad2 className="w-4 h-4 text-[#D8E2FD]" />
-              </div>
-              <div className="flex items-baseline gap-1.5">
-                <span className="font-extrabold tracking-tight text-white text-sm">DUOSPACE</span>
-                <span className="text-[10px] text-[#D8E2FD] font-medium">主页</span>
-              </div>
-            </Link>
+            <Link href="/lobby" className="duo-wordmark text-xl">DuoSpace</Link>
           ) : (
-            <div className="flex items-center gap-2 min-w-0">
-              <button
-                type="button"
-                onClick={() => router.push('/lobby')}
-                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#3D465C] hover:bg-[#545E79] active:bg-[#2C3345] text-[#D8E2FD] text-xs font-semibold transition-colors touch-manipulation select-none cursor-pointer border border-[#545E79] shrink-0"
-                title="返回主页"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span><span className="hidden sm:inline">返回</span>主页</span>
-              </button>
-              {plateInfo.title && (
-                <div className="flex items-center gap-1.5 pl-2 border-l border-[#545E79] min-w-0">
-                  {PlateIcon && <PlateIcon className="w-3.5 h-3.5 text-[#BDC6E3] shrink-0" />}
-                  <span className="text-xs sm:text-sm font-bold text-white tracking-wide truncate">
-                    {plateInfo.title}
-                  </span>
-                </div>
-              )}
-            </div>
+            <button type="button" onClick={() => router.push('/lobby')} aria-label="返回主页"
+              className="flex items-center gap-2 h-full min-w-0 font-semibold text-sm hover:text-[#1c6958]">
+              <ArrowLeft className="size-[18px] shrink-0" /><span className="truncate">{pageTitle || '主页'}</span>
+            </button>
           )}
-
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <div className="hidden sm:flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#3D465C] text-[#D8E2FD] border border-[#545E79] text-[10px] font-mono">
-              <UserCheck className="w-3 h-3 text-[#BDC6E3]" />
-              <span>{role === 'host' ? '房主' : '队员'}</span>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setShowGlobalSettings(true)}
-              title="设置"
-            aria-label="设置"
-              className="flex items-center gap-1 px-2 py-1 rounded-md bg-[#3D465C] hover:bg-[#545E79] text-slate-100 text-[11px] font-mono border border-[#545E79] transition-colors max-w-[128px] sm:max-w-[172px]"
-            >
-              <AtSign className="w-3 h-3 text-[#BDC6E3] shrink-0" />
-              <span className="font-bold text-[#D8E2FD] truncate">{accountLabel}</span>
-              <Settings className="w-3 h-3 text-[#BDC6E3] shrink-0 ml-0.5" />
+          <div className="flex items-center shrink-0 text-[#51605b]">
+            {connectionStatus !== 'connected' && (
+              <button type="button" onClick={reconnectNow} disabled={connectionStatus === 'unconfigured'}
+                title={connMeta.title} aria-label={connMeta.label}
+                className="flex items-center gap-1 h-10 px-2 text-xs text-amber-800 disabled:text-[#65716c]">
+                <RefreshCw className="size-3.5" /><span className="hidden sm:inline">{connMeta.label}</span>
+              </button>
+            )}
+            {isPaired && <div title={`${partnerNickname} ${partnerOnline ? '在线' : '离线'}`} className="flex items-center gap-1.5 pr-2 text-xs">
+              <span className={`size-[7px] rounded-full ${partnerOnline ? 'bg-[#378361]' : 'bg-[#a3aba6]'}`} />
+              <span className="hidden sm:block truncate max-w-[100px]">{partnerNickname}</span>
+              <span><span className="sm:hidden">对方</span>{partnerOnline ? '在线' : '离线'}</span>
+            </div>}
+            <button type="button" onClick={() => setShowGlobalSettings(true)}
+              aria-label="设置" title={`${accountLabel} · ${role === 'host' ? '房主' : '队员'} · 设置`}
+              className="flex h-10 items-center gap-2 justify-center min-w-10 px-2 hover:text-[#1c6958]">
+              <span className="hidden md:inline text-xs max-w-[120px] truncate">{accountLabel}</span>
+              <Settings className="size-[18px]" />
             </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                if (connectionStatus === 'error' || connectionStatus === 'reconnecting') {
-                  reconnectNow();
-                }
-              }}
-              title={connMeta.title}
-              className={`flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#3D465C]/80 border border-[#545E79] text-[10px] font-mono ${
-                connectionStatus === 'error' ? 'hover:bg-[#545E79] cursor-pointer text-rose-200' : 'text-slate-300 cursor-default'
-              }`}
-            >
-              <span className={`w-1.5 h-1.5 rounded-full ${connMeta.dot}`} />
-              <span className="hidden md:inline">{connMeta.label}</span>
-            </button>
-
-            <div
-              className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#3D465C]/80 border border-[#545E79] text-[10px] font-mono"
-              title={partnerOnline ? `${partnerNickname} 在线` : `${partnerNickname} 离线`}
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  partnerOnline ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'
-                }`}
-              />
-              <span className="hidden sm:inline text-slate-300 truncate max-w-[60px]">{partnerNickname}</span>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => { setModalError(null); setShowSignOutModal(true); }}
-              title="退出"
-              className="p-1 rounded-md hover:bg-[#3D465C] text-slate-300 hover:text-red-400 transition-colors ml-0.5"
-            >
-              <LogOut className="w-3.5 h-3.5" />
+            <button type="button" onClick={() => { setModalError(null); setShowSignOutModal(true); }}
+              title="退出" aria-label="退出" className="grid size-10 place-items-center hover:text-red-700">
+              <LogOut className="size-[17px]" />
             </button>
           </div>
         </div>

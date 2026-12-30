@@ -312,10 +312,10 @@ export default function TurtleSoupPage() {
                       type="button"
                       onClick={() => setShowAISettings(true)}
                       className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-full bg-[#F5F8FE] border border-[#CAD4EE] text-[11px] text-[#545E79]"
-                      title="AI 设置"
+                      title={aiModelName}
                     >
                       <Settings className="w-3 h-3" />
-                      <span>{aiModelName}</span>
+                      <span>AI 设置</span>
                     </button>
                   )}
                 </div>

@@ -36,7 +36,7 @@ export function FoldStorySetup({ busy, onStart }: FoldStorySetupProps) {
           </span>
           <div>
             <h1 className="text-base font-extrabold text-[#2C3345]">盲写折纸故事</h1>
-            <p className="text-xs text-[#64708F]">每人只看上一句接龙，写完一起展开大笑</p>
+            <p className="text-xs text-[#64708F]">轮流写一句，写完再看全文</p>
           </div>
         </div>
 

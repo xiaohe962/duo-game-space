@@ -109,7 +109,7 @@ export function TurtleSoupSetup({
         <div className="flex items-center justify-between gap-2">
           <div>
             <h1 className="text-base font-extrabold text-[#2C3345]">海龟汤</h1>
-            <p className="text-xs text-[#64708F]">通过是非提问抽丝剥茧，还原完整真相</p>
+            <p className="text-xs text-[#64708F]">问几个是非题，猜猜发生了什么</p>
           </div>
           <button
             type="button"
@@ -117,7 +117,7 @@ export function TurtleSoupSetup({
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#EEF3FD] hover:bg-[#D8E2FD] border border-[#BDC6E3] text-[11px] font-semibold text-[#545E79]"
           >
             <Settings className="w-3.5 h-3.5" />
-            <span>{aiReady ? `AI: ${aiModelName}` : '配置 AI'}</span>
+            <span title={aiModelName}>{aiReady ? 'AI 设置' : '配置 AI'}</span>
           </button>
         </div>
 

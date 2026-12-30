@@ -2,20 +2,11 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
+import { PairCats } from '@/components/PairCats';
 import { useRouter } from 'next/navigation';
 import { usePairAuth } from '@/context/PairAuthContext';
 import {
-  Gamepad2,
   ArrowRight,
-  Palette,
-  HelpCircle,
-  Activity,
-  MapPin,
-  Search,
-  HeartHandshake,
-  FileText,
-  LogIn,
-  UserPlus,
   Copy,
   Check,
   RefreshCw,
@@ -116,7 +107,7 @@ export default function HomePage() {
     return (
       <div className="min-h-dvh flex flex-col items-center justify-center gap-3">
         <div className="w-8 h-8 rounded-full border-2 border-slate-300 border-t-blue-600 animate-spin" />
-        <p className="text-xs text-slate-500 font-mono">加载中...</p>
+        <p className="text-xs text-slate-500 ">加载中...</p>
       </div>
     );
   }
@@ -233,20 +224,13 @@ export default function HomePage() {
   };
 
   return (
-    <div className="min-h-dvh w-full min-w-0 max-w-md mx-auto px-4 py-8 md:py-12 flex flex-col justify-center">
-      <div className="text-center mb-6">
-        <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-[#545E79] text-white shadow-xl shadow-[#545E79]/20 mb-3 border border-[#64708F]">
-          <Gamepad2 className="w-6 h-6 text-[#D8E2FD]" />
-        </div>
-        <h1 className="text-2xl font-black text-[#2C3345] tracking-tight">DUOSPACE</h1>
-        <p className="mt-1 text-xs text-[#545E79] font-mono font-medium">
-          {isAuthenticated
-            ? '2 分钟临时匹配码配对'
-            : '双人互动空间'}
-        </p>
+    <div className="entry-page w-full max-w-[420px] mx-auto px-5 py-8 sm:py-12 flex flex-col justify-center flex-1">
+      <div className="text-center">
+        <h1 className="duo-wordmark text-[29px]">DuoSpace</h1>
+        <p className="mt-1 text-sm text-[#66736e]">{isAuthenticated ? '和对方配对' : '两个人的小空间'}</p>
+        <PairCats className="block w-[154px] mx-auto mt-4 -mb-[8px]" />
       </div>
-
-      <div className="bg-white rounded-2xl p-6 md:p-7 shadow-sm border border-[#BDC6E3]">
+      <div className="entry-panel rounded-[22px] bg-white px-6 py-7 sm:px-8 sm:py-8">
         {error && (
           <div className="mb-4 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-600 leading-relaxed space-y-2">
             <div>{error}</div>
@@ -300,8 +284,7 @@ export default function HomePage() {
                     : 'text-[#64708F] hover:text-[#2C3345]'
                 }`}
               >
-                <LogIn className="w-3.5 h-3.5 text-[#545E79]" />
-                账号登录
+                登录
               </button>
               <button
                 type="button"
@@ -316,33 +299,32 @@ export default function HomePage() {
                     : 'text-[#64708F] hover:text-[#2C3345]'
                 }`}
               >
-                <UserPlus className="w-3.5 h-3.5 text-[#545E79]" />
-                注册新账号
+                注册
               </button>
             </div>
 
             {authTab === 'login' ? (
               <form onSubmit={handleLogin} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">账号</label>
-                  <input
+                  <label className="block text-sm font-medium mb-1.5">账号</label>
+                  <input aria-label="账号"
                     type="text"
                     autoComplete="username"
-                    placeholder="3~24 位字母、数字或下划线"
+                    placeholder="输入账号"
                     value={username}
                     onChange={(e) => setUsername(e.target.value.trim())}
                     maxLength={24}
-                    className="w-full min-w-0 px-3.5 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345] font-mono"
+                    className="w-full min-w-0 px-3.5 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345] "
                   />
                 </div>
 
                 <div>
                   <label className="block text-xs font-medium text-[#2C3345] mb-1.5">密码</label>
                   <div className="relative">
-                    <input
+                    <input aria-label="密码"
                       type={showPwd ? 'text' : 'password'}
                       autoComplete="current-password"
-                      placeholder="密码"
+                      placeholder="输入密码"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       className="w-full min-w-0 pl-3.5 pr-10 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345]"
@@ -361,7 +343,7 @@ export default function HomePage() {
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs shadow-md transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                  className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs  transition-all flex items-center justify-center gap-1.5 active:scale-[.99]"
                 >
                   {submitting ? '登录中...' : '登录'}
                   <ArrowRight className="w-3.5 h-3.5" />
@@ -370,22 +352,22 @@ export default function HomePage() {
             ) : (
               <form onSubmit={handleRegister} className="space-y-3.5">
                 <div>
-                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">账号</label>
-                  <input
+                  <label className="block text-sm font-medium mb-1.5">账号</label>
+                  <input aria-label="账号"
                     type="text"
                     autoComplete="username"
                     placeholder="xiaoyi_01"
                     value={username}
                     onChange={(e) => setUsername(e.target.value.replace(/[^a-zA-Z0-9_]/g, ''))}
                     maxLength={24}
-                    className="w-full min-w-0 px-3.5 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345] font-mono"
+                    className="w-full min-w-0 px-3.5 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-base sm:text-sm bg-[#F7FAFE] text-[#2C3345] "
                   />
                   <p className="text-[10px] text-[#64708F] mt-1">3~24 位字母、数字或下划线</p>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">昵称</label>
-                  <input
+                  <label className="block text-sm font-medium mb-1.5">昵称</label>
+                  <input aria-label="昵称"
                     type="text"
                     placeholder="支持中文"
                     value={regNickname}
@@ -398,7 +380,7 @@ export default function HomePage() {
                 <div>
                   <label className="block text-xs font-medium text-[#2C3345] mb-1.5">密码</label>
                   <div className="relative">
-                    <input
+                    <input aria-label="密码"
                       type={showPwd ? 'text' : 'password'}
                       autoComplete="new-password"
                       placeholder="至少 6 位"
@@ -418,8 +400,8 @@ export default function HomePage() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">确认密码</label>
-                  <input
+                  <label className="block text-sm font-medium mb-1.5">确认密码</label>
+                  <input aria-label="确认密码"
                     type={showPwd ? 'text' : 'password'}
                     autoComplete="new-password"
                     placeholder="再次输入密码"
@@ -432,7 +414,7 @@ export default function HomePage() {
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs shadow-md transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                  className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs  transition-all flex items-center justify-center gap-1.5 active:scale-[.99]"
                 >
                   {submitting ? '注册中...' : '注册'}
                   <ArrowRight className="w-3.5 h-3.5" />
@@ -446,7 +428,7 @@ export default function HomePage() {
               <div className="min-w-0">
                 <p className="text-xs font-bold text-[#2C3345] truncate">{displayNickname}</p>
                 {account?.username && (
-                  <p className="text-[11px] font-mono text-[#64708F] truncate">@{account.username}</p>
+                  <p className="text-[11px]  text-[#64708F] truncate">@{account.username}</p>
                 )}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -521,10 +503,10 @@ export default function HomePage() {
                 {hasActiveMatch && activeMatchCode ? (
                   <div className="p-4 rounded-xl bg-[#F7FAFE] border border-[#BDC6E3] text-center space-y-3">
                     <p className="text-[11px] font-medium text-[#64708F]">单次有效</p>
-                    <div className="text-2xl sm:text-3xl font-black font-mono tracking-[0.2em] sm:tracking-[0.28em] text-[#2C3345] select-all pl-[0.2em] sm:pl-[0.28em]">
+                    <div className="text-2xl sm:text-3xl font-black  tracking-[0.2em] sm:tracking-[0.28em] text-[#2C3345] select-all pl-[0.2em] sm:pl-[0.28em]">
                       {activeMatchCode.code}
                     </div>
-                    <div className="flex items-center justify-center gap-1.5 text-xs font-mono text-amber-700 bg-amber-50 border border-amber-200 rounded-lg py-1 px-2.5 w-fit mx-auto">
+                    <div className="flex items-center justify-center gap-1.5 text-xs  text-amber-700 bg-amber-50 border border-amber-200 rounded-lg py-1 px-2.5 w-fit mx-auto">
                       <Clock className="w-3.5 h-3.5" />
                       <span>剩余 {formatCountdown(remainingSec)}</span>
                     </div>
@@ -557,7 +539,7 @@ export default function HomePage() {
                       type="button"
                       onClick={handleGenerateMatch}
                       disabled={submitting}
-                      className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs shadow-md transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                      className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs  transition-all flex items-center justify-center gap-1.5 active:scale-[.99]"
                     >
                       {submitting ? '生成中...' : (activeMatchCode ? '重新生成' : '生成匹配码')}
                       <RefreshCw className={`w-3.5 h-3.5 ${submitting ? 'animate-spin' : ''}`} />
@@ -570,15 +552,15 @@ export default function HomePage() {
                     href="/lobby"
                     className="block text-center text-[11px] font-medium text-[#545E79] hover:underline"
                   >
-                    先进入大厅 →
+                    先自己逛逛 →
                   </Link>
                 )}
               </div>
             ) : (
               <form onSubmit={handleJoinMatch} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#2C3345] mb-1.5">6 位匹配码</label>
-                  <input
+                  <label className="block text-sm font-medium mb-1.5">6 位匹配码</label>
+                  <input aria-label="6 位匹配码"
                     type="text"
                     inputMode="numeric"
                     pattern="[0-9]*"
@@ -586,14 +568,14 @@ export default function HomePage() {
                     placeholder="000000"
                     value={inputMatchCode}
                     onChange={(e) => setInputMatchCode(e.target.value.replace(/\D/g, ''))}
-                    className="w-full min-w-0 px-3 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-center font-mono text-xl sm:text-2xl tracking-[0.18em] sm:tracking-[0.25em] bg-[#F7FAFE] text-[#2C3345] font-bold"
+                    className="w-full min-w-0 px-3 py-2.5 rounded-xl border border-[#BDC6E3] focus:outline-none focus:ring-2 focus:ring-[#545E79] text-center  text-xl sm:text-2xl tracking-[0.18em] sm:tracking-[0.25em] bg-[#F7FAFE] text-[#2C3345] font-bold"
                   />
-                  <p className="text-[10px] text-[#64708F] mt-1">2 分钟有效 · 错 5 次冷却 2 分钟</p>
+                  <p className="text-[10px] text-[#64708F] mt-1">匹配码 2 分钟内有效，输错 5 次需等 2 分钟</p>
                 </div>
                 <button
                   type="submit"
                   disabled={submitting || inputMatchCode.length !== 6}
-                  className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs shadow-md transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                  className="w-full py-3 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white font-semibold text-xs  transition-all flex items-center justify-center gap-1.5 active:scale-[.99]"
                 >
                   {submitting ? '连接中...' : '连接'}
                   <ArrowRight className="w-3.5 h-3.5" />
@@ -605,62 +587,6 @@ export default function HomePage() {
         )}
       </div>
 
-      <div className="mt-8 space-y-2">
-        <p className="text-[10px] font-mono text-[#64708F] text-center tracking-wider">
-          7 大互动模块
-        </p>
-        <div className="grid grid-cols-2 gap-2">
-          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
-            <HelpCircle className="w-4 h-4 text-[#545E79] shrink-0" />
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-[#2C3345] truncate">GuessWhat</p>
-              <p className="text-[10px] text-[#64708F] truncate">20问对决</p>
-            </div>
-          </div>
-          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
-            <Palette className="w-4 h-4 text-[#64708F] shrink-0" />
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-[#2C3345] truncate">你画我猜</p>
-              <p className="text-[10px] text-[#64708F] truncate">实时画板</p>
-            </div>
-          </div>
-          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
-            <Activity className="w-4 h-4 text-[#545E79] shrink-0" />
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-[#2C3345] truncate">动态空间</p>
-              <p className="text-[10px] text-[#64708F] truncate">日常与账本</p>
-            </div>
-          </div>
-          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
-            <MapPin className="w-4 h-4 text-[#64708F] shrink-0" />
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-[#2C3345] truncate">美食地图</p>
-              <p className="text-[10px] text-[#64708F] truncate">双人收藏夹</p>
-            </div>
-          </div>
-          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
-            <Search className="w-4 h-4 text-[#545E79] shrink-0" />
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-[#2C3345] truncate">海龟汤</p>
-              <p className="text-[10px] text-[#64708F] truncate">情境推理</p>
-            </div>
-          </div>
-          <div className="p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center gap-2.5 min-w-0">
-            <HeartHandshake className="w-4 h-4 text-[#64708F] shrink-0" />
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-[#2C3345] truncate">默契同频</p>
-              <p className="text-[10px] text-[#64708F] truncate">同题同选</p>
-            </div>
-          </div>
-          <div className="col-span-2 p-2.5 rounded-xl bg-white border border-[#BDC6E3] shadow-xs flex items-center justify-center gap-2.5 min-w-0">
-            <FileText className="w-4 h-4 text-[#545E79] shrink-0" />
-            <div className="min-w-0 flex items-baseline gap-1.5">
-              <p className="text-xs font-bold text-[#2C3345] truncate">盲写折纸故事</p>
-              <p className="text-[10px] text-[#64708F] truncate">只看上一句接龙 · 折叠揭晓</p>
-            </div>
-          </div>
-        </div>
-      </div>
     </div>
   );
 }

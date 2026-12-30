@@ -647,7 +647,7 @@ export default function GuessPage() {
             title={`AI: ${aiModelName}`}
           >
             <Settings className="w-3.5 h-3.5 shrink-0" />
-            <span className="max-w-[120px] sm:max-w-[160px] truncate">AI: {aiModelName}</span>
+            <span className="max-w-[120px] sm:max-w-[160px] truncate">{aiModelName === '未配置' ? '配置 AI' : 'AI 设置'}</span>
           </button>
 
           {/* 阶段 2 放弃本局按钮 */}

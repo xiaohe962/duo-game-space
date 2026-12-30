@@ -1250,7 +1250,7 @@ export default function DrawPage() {
           >
             <Settings className="w-3.5 h-3.5 shrink-0" />
             <span className="text-[11px] sm:text-xs max-w-[120px] sm:max-w-[160px] truncate">
-              AI: {aiModelName}
+              {aiModelName === '未配置' ? '配置 AI' : 'AI 设置'}
             </span>
           </button>
 

@@ -4,8 +4,8 @@ import { PairAuthProvider } from '@/context/PairAuthContext';
 import { Navbar } from '@/components/Navbar';
 
 export const metadata: Metadata = {
-  title: 'DUOSPACE · 双人极简互动空间',
-  description: '专为双人打造的账号联机互动平台，支持跨设备账号密码登录与两分钟临时匹配码连接，包含 GuessWhat、你画我猜、动态空间、美食地图、海龟汤、默契同频与盲写折纸故事。',
+  title: 'DuoSpace · 两个人的小空间',
+  description: '一起猜词、画画、写故事，记下喜欢的店和两个人的日常。',
 };
 
 export const viewport: Viewport = {
@@ -43,7 +43,7 @@ export default function RootLayout({
           </>
         )}
       </head>
-      <body className="antialiased min-h-dvh w-full overflow-x-clip flex flex-col bg-[#EEF3FD] text-[#2C3345]">
+      <body className="antialiased min-h-dvh w-full overflow-x-clip flex flex-col bg-[#f8f8f4] text-[#273933]">
         <PairAuthProvider>
           <Navbar />
           <main className="flex-1 min-h-0 w-full flex flex-col">

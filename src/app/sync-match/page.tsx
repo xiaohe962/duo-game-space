@@ -220,7 +220,7 @@ export default function SyncMatchPage() {
                   </span>
                   <div>
                     <h1 className="text-base font-extrabold text-[#2C3345]">默契同频</h1>
-                    <p className="text-[11px] text-[#64708F]">同题同选 · 无限连抽 · 同步翻牌</p>
+                    <p className="text-[11px] text-[#64708F]">都答完后，再看对方怎么选</p>
                   </div>
                 </div>
                 <button

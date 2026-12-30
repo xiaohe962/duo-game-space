@@ -3,16 +3,16 @@
 @tailwind utilities;
 
 :root {
-  --foreground-rgb: 44, 51, 69;
-  --background-rgb: 238, 243, 253;
+  --foreground-rgb: 39, 57, 51;
+  --background-rgb: 248, 248, 244;
 }
 
 body {
   color: rgb(var(--foreground-rgb));
-  background: #EEF3FD;
+  background: rgb(var(--background-rgb));
   min-height: 100dvh;
   overflow-x: clip;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -50,4 +50,97 @@ div[id*="netlify-drawer"] {
   position: absolute !important;
   left: -9999px !important;
   bottom: -9999px !important;
+}
+
+/* Keep the existing layout and contrast states, soften the blue panels shared by the games. */
+.bg-\[\#EEF3FD\] { background-color: #edf2ee; }
+.bg-\[\#F7FAFE\], .bg-\[\#F5F8FE\] { background-color: #f7f8f5; }
+.bg-\[\#D8E2FD\] { background-color: #ddebe4; }
+.border-\[\#BDC6E3\], .border-\[\#CAD4EE\] { border-color: #d9e0db; }
+.border-\[\#545E79\] { border-color: #487769; }
+.bg-\[\#545E79\] { background-color: #296659; }
+.hover\:bg-\[\#3D465C\]:hover { background-color: #225447; }
+.text-\[\#2C3345\] { color: #273933; }
+.text-\[\#545E79\] { color: #425f56; }
+.text-\[\#64708F\] { color: #606f69; }
+:where(a,button):focus-visible { outline: 2px solid #347867; outline-offset: 2px; }
+
+.duo-wordmark {
+  color: #214d42;
+  font-family: "Trebuchet MS", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-weight: 700;
+  letter-spacing: -.055em;
+}
+.entry-panel {
+  border: 1px solid #e1e5dd;
+  box-shadow: 0 8px 32px #31463508;
+}
+.entry-panel input {
+  min-height: 44px;
+  border-radius: 10px;
+  background: #fafbf9;
+}
+.entry-panel input:focus {
+  outline: 2px solid #558878;
+  outline-offset: 1px;
+  box-shadow: none;
+}
+.entry-panel button[type=submit] { font-size: 15px; min-height: 46px; }
+.entry-panel button.flex-1 { min-height: 38px; font-size: 14px; }
+.entry-panel label { font-size: 14px; }
+.entry-panel input::placeholder { color: #89918c; }
+
+.room-item { display: flex; align-items: center; position: relative; }
+.room-link {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex: 1;
+  min-width: 0;
+  padding: 15px 0 15px 18px;
+  border-radius: 12px;
+}
+.room-icon { width: 23px; height: 23px; color: #42675c; flex-shrink: 0; }
+.room-info {
+  display: grid;
+  place-items: center;
+  color: #78867e;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  margin-right: 4px;
+  border-radius: 50%;
+}
+.daily-item { border-radius: 16px; background: #e4efe8; }
+.daily-item[data-module="food"] { background: #f5ebdd; }
+.daily-item[data-module="food"] .room-icon { color: #a25a30; }
+.daily-item .room-link { padding: 20px; }
+.daily-item h3 { font-size: 17px; }
+.daily-item .room-icon { width: 28px; height: 28px; }
+.game-list { border: 1px solid #e1e6de; border-radius: 16px; background: white; }
+.game-item + .game-item::before {
+  content: "";
+  position: absolute;
+  inset: 0 20px auto 56px;
+  height: 1px;
+  background: #edf0eb;
+}
+.pending-note {
+  margin-left: auto;
+  max-width: 40%;
+  color: #a1442a;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+@media (hover:hover) {
+  .room-link:hover h3, .room-info:hover { color: #18735a; }
+  .room-link:hover, .room-info:hover { background: #275b4708; }
+}
+@media (max-width: 600px) {
+  .daily-item .room-link { flex-direction: column; align-items: flex-start; padding: 14px; gap: 12px; }
+  .daily-item .room-icon { width: 22px; height: 22px; }
+  .daily-item .room-info { position: absolute; top: 2px; right: 0; margin: 0; }
+  .game-item .room-link { padding: 12px 0 12px 14px; gap: 12px; }
+  .game-item + .game-item::before { left: 49px; }
+  .game-item .room-info { margin: 0; }
 }
