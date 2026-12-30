@@ -8,3 +8,6 @@ binding = "ASSETS"
 run_worker_first = ["/sb-proxy", "/sb-proxy/*", "/turtle-ai"]
 html_handling = "auto-trailing-slash"
 not_found_handling = "404-page"
+
+[vars]
+SUPABASE_UPSTREAM_URL = "https://gydwparknokzgunmbjxl.supabase.co"

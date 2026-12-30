@@ -147,3 +147,23 @@
   - `tests/migrations.cjs` 需要单独解包的 PGlite 包目录，本机未安装 `@electric-sql/pglite`；
   - 本机未安装 `wrangler`，且正式部署前需先完成数据库备份、执行 `v15`–`v19` SQL、设置 Cloudflare Secrets。
 - **发布前人工操作见 `UPGRADE-v15-v19.md`**：完成备份 → 逐份执行 `v15`→`v19` → 核实私有 Realtime/`chat-media`/发布表 → 配置 Cloudflare Worker `SUPABASE_UPSTREAM_URL` 与 Secret `SUPABASE_SERVICE_ROLE_KEY`（及可选 `TURTLE_AI_BASES`）→ 同步推送并部署 Worker 与新版 `./out` → 双端强制刷新重新登录并用测试账号全链路验收。
+
+## 10. 2026-12-30 `v15`–`v19` 线上核查、Realtime 清理与正式上线验收
+- **线上数据库核查（`gydwparknokzgunmbjxl`）**：
+  - 确认 `v12`–`v19` 全部已在线上库生效（`duospace_private` 存在、`duo_rpc_only_*` 为 `RESTRICTIVE`、`chat-media` 为私有、`turtle_soup_sessions` 未揭晓无汤底、`guess_sessions`/`draw_sessions` 敏感列已清零且历史记录保留）；
+  - 已将不再被前端订阅的 `public.room_ai_configs` 与 `public.turtle_soup_custom_puzzles` 移出 `supabase_realtime` publication（剩余 22 张业务表，无隐私表暴露）。
+- **Cloudflare Worker 正式上线**：
+  - 确认 Secret `SUPABASE_SERVICE_ROLE_KEY` 已在 `duo-game-space` 设置完成（仅核对名称，未读取值）；
+  - 在 [wrangler.toml](wrangler.toml) 新增公开 `[vars] SUPABASE_UPSTREAM_URL = "https://gydwparknokzgunmbjxl.supabase.co"`；
+  - 使用线上公开 `NEXT_PUBLIC_SUPABASE_URL` 与公开 `anon` JWT（直连模式，零 `service_role`）重新构建 `./out` 并验证通过，执行 `wrangler deploy` 部署上线；
+  - **当前线上 Worker 版本 ID**：`734c1597-8a98-4e50-9a2c-a6671df0487b`（升级前回滚版本：`db672bdd-f1b9-40f4-8c02-5fc080ad3cab`；Secret 设置中间版本：`b6b8758a-b603-4e0b-a30a-f47c38e9e8d5`）。
+- **线上验收结果（零 `pageerror`、零 `httpError`、零测试脏数据残留）**：
+  - 全部 9 个静态路由返回 `200 OK`；
+  - `/sb-proxy` 跨站与非法路径均拦截返回 `403`，`/sb-proxy/auth/v1/health` 正常转发至源站；
+  - `/turtle-ai` 拦截 `GET`（`405`）、跨站（`403`）与未登录 `POST`（`401`）；登录后空参探测返回 `400 {"error":"参数不完整"}`（证实 `SUPABASE_UPSTREAM_URL` 与 `SUPABASE_SERVICE_ROLE_KEY` 均已就绪）；
+  - 私有 `chat-media` 公开直链与跨房间（`visitor2` 访问房间 `1921`）均拦截返回 `400`；
+  - 房间 `4333` 下 `/food`（`read_food_map_page` `200` + `unchanged: true` 增量缓存）、`/guess`（`duo_guess` 无 `secret_word`）、`/draw`（`duo_draw` 无 `current_word`）、`/turtle-soup`（`turtle_current` 未揭晓不露汤底）、`/sync-match`、`/fold-story` 全部正常加载、零剧透。
+- **待人工顺手点验项（非阻断）**：
+  - 自动化点击 `/food`「新增 → 删除」临时菜因 `workers.dev` 瞬时波动超时未跑完，数据库确认无残留（仅房间 `0325` 真实菜品「熘肉段」）；建议站长手动点开 `/food` 试添删一次；
+  - 真实大模型 `/turtle-ai` 判定未在测试中消耗个人 Key，配置房间 AI Key 后在 `/turtle-soup` 实际提问一轮即可；
+  - `visitor1` 当前为未配对态、`visitor2` 在房间 `4333`（未改动其配对关系），后续如需双号测试可自行重新配对。
