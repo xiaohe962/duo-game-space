@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Loader2, Sparkles, X } from 'lucide-react';
 import { isAIConfigured } from '@/lib/ai/guessAI';
 import { generateSyncPromptsByTopic, type GeneratedSyncPrompt } from '@/lib/ai/syncMatchAI';
@@ -9,6 +9,7 @@ import type { SyncCategory, SyncPromptType } from '@/lib/syncMatch/types';
 interface AITopicModalProps {
   isOpen: boolean;
   pairCode: string;
+  queueCount: number;
   categories: SyncCategory[];
   promptTypes: SyncPromptType[];
   onClose: () => void;
@@ -19,6 +20,7 @@ interface AITopicModalProps {
 export function AITopicModal({
   isOpen,
   pairCode,
+  queueCount,
   categories,
   promptTypes,
   onClose,
@@ -30,20 +32,49 @@ export function AITopicModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const pending = useRef<AbortController | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    setLoading(false);
+    setSaving(false);
+    setError(null);
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [isOpen, pairCode]);
+
+  const close = () => {
+    if (saving) return;
+    pending.current?.abort();
+    onClose();
+  };
+
   if (!isOpen) return null;
 
   const aiReady = isAIConfigured(pairCode || undefined);
 
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pending.current) return;
     if (!aiReady) {
       onOpenAISettings();
+      return;
+    }
+    if (queueCount + 6 > 60) {
+      setError('待答题最多 60 道，请先答几道再生成新题');
+      return;
+    }
+    if (!categories.length || !promptTypes.length) {
+      setError('请先选择至少一个分类和一种题型');
       return;
     }
     if (!topic.trim()) {
       setError('请输入主题词（如：周末旅行、考研复习、奶茶甜品）');
       return;
     }
+    const controller = new AbortController();
+    pending.current = controller;
     setLoading(true);
     setError(null);
     try {
@@ -53,21 +84,29 @@ export function AITopicModal({
         promptTypes,
         count: 6,
         pairCode: pairCode || undefined,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
+      setSaving(true);
       await onEnqueue(items, saveToCustom);
+      if (controller.signal.aborted) return;
       setTopic('');
       onClose();
     } catch (err: any) {
-      setError(err?.message || 'AI 生成失败，请重试');
+      if (!controller.signal.aborted) setError(err?.message || 'AI 生成失败，请重试');
     } finally {
-      setLoading(false);
+      if (pending.current === controller) {
+        pending.current = null;
+        setLoading(false);
+        setSaving(false);
+      }
     }
   };
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-xs"
-      onClick={onClose}
+      onClick={close}
     >
       <div
         className="w-full max-w-sm bg-white rounded-2xl border border-[#BDC6E3] shadow-2xl p-5 space-y-3.5"
@@ -80,8 +119,9 @@ export function AITopicModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
-            aria-label="关闭"
+            onClick={close}
+            disabled={saving}
+            aria-label={loading && !saving ? '取消生成并关闭' : '关闭'}
             className="p-1 rounded-lg hover:bg-[#F5F8FE] text-[#64708F]"
           >
             <X className="w-4 h-4" />
@@ -116,6 +156,8 @@ export function AITopicModal({
           <input
             type="text"
             value={topic}
+            maxLength={120}
+            disabled={loading}
             onChange={(e) => setTopic(e.target.value)}
             placeholder="例如：周末旅行、奶茶甜品、考研复习"
             className="w-full px-3.5 py-2 rounded-xl border border-[#BDC6E3] text-base sm:text-sm text-[#2C3345] focus:outline-none focus:ring-2 focus:ring-[#545E79]"
@@ -125,6 +167,7 @@ export function AITopicModal({
             <input
               type="checkbox"
               checked={saveToCustom}
+              disabled={loading}
               onChange={(e) => setSaveToCustom(e.target.checked)}
               className="accent-[#545E79]"
             />
@@ -137,7 +180,7 @@ export function AITopicModal({
             className="w-full py-2.5 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
           >
             {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-            {loading ? '正在生成题目...' : '生成并加入本局'}
+            {saving ? '正在加入队列…' : loading ? '正在生成题目，关闭可取消' : '生成并加入本局'}
           </button>
         </form>
       </div>

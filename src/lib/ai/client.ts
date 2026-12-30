@@ -122,6 +122,13 @@ export async function callAIJson<T = any>(params: CallAIJsonParams<T>): Promise<
   return parsed as T;
 }
 
+function verifyTestResponse(text: string) {
+  try {
+    if (JSON.parse(extractBalancedJson(text))?.ok === true) return;
+  } catch { /* 提示用户检查模型是否支持游戏需要的输出格式 */ }
+  throw new Error('已连上服务，但模型没有按要求返回测试结果，请换个模型再试');
+}
+
 export async function testAIConnection(params: {
   provider: AIProvider;
   apiKey: string;
@@ -159,6 +166,7 @@ export async function testAIConnection(params: {
         responseFormat: 'json',
         signal: params.signal,
       });
+      verifyTestResponse(res.text);
       return {
         ok: true,
         latencyMs: Math.max(1, Date.now() - startedAt),
@@ -180,6 +188,7 @@ export async function testAIConnection(params: {
         responseFormat: 'json',
         signal: params.signal,
       });
+      verifyTestResponse(res.text);
       return {
         ok: true,
         latencyMs: Math.max(1, Date.now() - startedAt),

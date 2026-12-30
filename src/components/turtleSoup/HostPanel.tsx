@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, CheckCircle2, Eye, Loader2, Sparkles, Trophy } from 'lucide-react';
 import { generateTurtleSoupHint } from '@/lib/ai/turtleSoupAI';
 import { isAIConfigured } from '@/lib/ai/guessAI';
@@ -38,6 +38,18 @@ export function HostPanel({
     (m) => (m.msg_type === 'question' || m.msg_type === 'guess_bottom') && !m.verdict
   );
   const activePending = pendingQuestions[0] || null;
+  const pending = useRef<AbortController | null>(null);
+  const [suggestionError, setSuggestionError] = useState<string | null>(null);
+  useEffect(() => {
+    setAiSuggestLoading(false);
+    setAiSuggestion(null);
+    setSuggestionError(null);
+    setNote('');
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [pairCode, session.id, activePending?.id]);
 
   const handleVerdict = async (verdict: TurtleSoupVerdict) => {
     if (!activePending || busyId) return;
@@ -57,7 +69,12 @@ export function HostPanel({
       onOpenAISettings();
       return;
     }
+    if (pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
     setAiSuggestLoading(true);
+    setSuggestionError(null);
+    setAiSuggestion(null);
     try {
       const text = await generateTurtleSoupHint({
         snapshot: session.puzzle_snapshot,
@@ -65,12 +82,16 @@ export function HostPanel({
         matchedPointIds: session.matched_point_ids,
         history: messages,
         pairCode: pairCode || undefined,
+        signal: controller.signal,
       });
-      setAiSuggestion(text);
+      if (!controller.signal.aborted) setAiSuggestion(text);
     } catch (err: any) {
-      setAiSuggestion(`建议生成失败：${err?.message || '请重试'}`);
+      if (!controller.signal.aborted) setSuggestionError(err?.message || '建议生成失败，请重试');
     } finally {
-      setAiSuggestLoading(false);
+      if (pending.current === controller) {
+        pending.current = null;
+        setAiSuggestLoading(false);
+      }
     }
   };
 
@@ -135,6 +156,7 @@ export function HostPanel({
       </div>
 
       {/* AI 仅主持人可见建议 */}
+      {suggestionError && <p role="alert" className="text-xs text-rose-700">{suggestionError}</p>}
       {aiSuggestion && (
         <div className="p-2.5 rounded-xl bg-white border border-indigo-200 text-xs text-indigo-900 flex items-start gap-2">
           <Sparkles className="w-3.5 h-3.5 text-indigo-500 shrink-0 mt-0.5" />
@@ -144,6 +166,7 @@ export function HostPanel({
           </div>
           <button
             type="button"
+            disabled={!activePending || Boolean(busyId)}
             onClick={() => setNote(aiSuggestion)}
             className="text-[10px] text-indigo-600 font-semibold underline shrink-0"
           >

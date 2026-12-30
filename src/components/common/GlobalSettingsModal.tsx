@@ -469,6 +469,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
           <button
             type="button"
             onClick={onClose}
+            aria-label="关闭设置"
             disabled={saving || leavingRoom}
             className="min-h-9 min-w-9 grid place-items-center rounded-lg hover:bg-slate-200/60 text-[#64708F] hover:text-[#2C3345] transition-colors"
           >
@@ -607,13 +608,14 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
                     <span className="flex items-center gap-1.5 font-medium">
                       <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                       {saveScope === 'room'
-                        ? `保存至当前房间云端（双方都能使用完整密钥），仅在当前页面暂存，浏览器直连大模型`
+                        ? '保存至当前房间云端，双方都能查看并使用完整密钥。'
                         : '仅保存在当前设备浏览器本地，不会同步给对方'}
                     </span>
                     {saveScope === 'room' && loadingRemote && (
                       <Loader2 className="w-3 h-3 animate-spin shrink-0 text-[#545E79]" />
                     )}
                   </div>
+                  <p>联机海龟汤会通过本站裁判服务转发密钥和题目，其他 AI 功能由浏览器直接请求模型。</p>
                   {saveScope === 'room' && updatedBy && (
                     <div className="text-emerald-700 flex items-center gap-1 font-medium">
                       <Check className="w-3 h-3 text-emerald-600" />

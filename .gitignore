@@ -47,5 +47,9 @@ Thumbs.db
 # TypeScript incremental build info
 *.tsbuildinfo
 
+# Local Supabase/Cloudflare CLI metadata
+/supabase/.temp/
+/.wrangler/
+
 # Playwright MCP artifacts
 .playwright-mcp/

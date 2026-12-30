@@ -42,16 +42,20 @@ function validateGeneratedItem(
     ? (item.prompt_type as SyncPromptType)
     : null;
   const p = item?.payload || {};
-  const question = String(p.question || '').trim();
+  const question = typeof p.question === 'string' ? p.question.trim() : '';
   if (!pt || !question) return null;
 
   if (pt === 'binary') {
-    const opts = Array.isArray(p.options) ? p.options.map((x: any) => String(x || '').trim()).filter(Boolean) : [];
+    const opts = Array.isArray(p.options) ? Array.from(new Set<string>(
+      p.options.map((x: unknown) => typeof x === 'string' ? x.trim() : '').filter(Boolean)
+    )) : [];
     if (opts.length < 2) return null;
     return { category: cat, prompt_type: 'binary', payload: { question, options: [opts[0], opts[1]] } };
   }
   if (pt === 'four_choice') {
-    const opts = Array.isArray(p.options) ? p.options.map((x: any) => String(x || '').trim()).filter(Boolean) : [];
+    const opts = Array.isArray(p.options) ? Array.from(new Set<string>(
+      p.options.map((x: unknown) => typeof x === 'string' ? x.trim() : '').filter(Boolean)
+    )) : [];
     if (opts.length < 4) return null;
     return { category: cat, prompt_type: 'four_choice', payload: { question, options: [opts[0], opts[1], opts[2], opts[3]] } };
   }
@@ -76,6 +80,7 @@ export async function generateSyncPromptsByTopic(params: {
   promptTypes: SyncPromptType[];
   count?: number;
   pairCode?: string;
+  signal?: AbortSignal;
 }): Promise<GeneratedSyncPrompt[]> {
   const count = Math.min(8, Math.max(5, params.count || 6));
   const cats = params.categories.length > 0 ? params.categories : ['daily', 'romance', 'know_each_other', 'right_now'] as SyncCategory[];
@@ -110,13 +115,20 @@ export async function generateSyncPromptsByTopic(params: {
     maxTokens: 1200,
     timeoutMs: 22000,
     pairCode: params.pairCode,
+    signal: params.signal,
   });
   const parsed = parseJsonObject(raw);
   const list = Array.isArray(parsed?.prompts) ? parsed.prompts : [];
   const valid: GeneratedSyncPrompt[] = [];
+  const seen = new Set<string>();
   for (const item of list) {
     const ok = validateGeneratedItem(item, cats, types);
-    if (ok) valid.push(ok);
+    if (!ok) continue;
+    const key = ok.payload.question.replace(/[\s?？。！!]/g, '').toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    valid.push(ok);
+    if (valid.length === count) break;
   }
   if (valid.length === 0) {
     throw new Error('AI 未生成合法的题目，请换个主题词或重试');

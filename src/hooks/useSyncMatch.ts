@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { isMissingSchemaError, isSupabaseConfigured, supabase } from '@/lib/supabase/client';
 import {
   syncUpdate,
+  addCustomSyncPrompts,
   appendSyncRound,
   createSyncSession,
   deleteCustomSyncPrompt,
@@ -71,6 +72,10 @@ export function useSyncMatch({
   const [toast, setToast] = useState<string | null>(null);
   const [publishingMoment, setPublishingMoment] = useState(false);
   const [showSetupView, setShowSetupView] = useState(true);
+
+  const currentRoom = useRef(roomCode);
+  currentRoom.current = roomCode;
+  useEffect(() => { setAiQueue([]); }, [roomCode]);
 
   const sessionRef = useRef<SyncSession | null>(null);
   sessionRef.current = session;
@@ -597,15 +602,7 @@ export function useSyncMatch({
       generated: Array<{ category: SyncCategory; prompt_type: SyncPromptType; payload: SyncPromptPayload }>,
       saveToCustom: boolean
     ) => {
-      if (saveToCustom && roomCode) {
-        for (const item of generated) {
-          await handleSaveCustom({
-            category: item.category,
-            promptType: item.prompt_type,
-            payload: item.payload,
-          });
-        }
-      }
+      if (!roomCode || currentRoom.current !== roomCode) throw new Error('房间已改变，请重新出题');
       const queued: DrawPromptCandidate[] = generated.map((item, idx) => ({
         prompt_key: `ai:${Date.now()}_${idx}`,
         prompt_source: 'ai',
@@ -616,12 +613,25 @@ export function useSyncMatch({
       }));
       if (isSupabaseConfigured && roomCode && session?.status === 'playing' && !showSetupView) {
         const next = await syncUpdate(roomCode,session.id,'queue',queued);
+        if (currentRoom.current !== roomCode) return;
         setSession(prev => prev?.id === session.id ? {...prev, ai_queue:next} : prev);
         sendBroadcast('SYNC:SESSION_UPDATE',{roomCode,session_id:session.id});
       } else setAiQueue(prev => [...prev,...queued]);
-      showToast(`已加入 ${queued.length} 道 AI 主题题到本局队列`);
+      const summary = `已加入 ${queued.length} 道 AI 主题题`;
+      if (saveToCustom) {
+        try {
+          const saved = await addCustomSyncPrompts(roomCode, myNickname, generated);
+          if (currentRoom.current !== roomCode) return;
+          const ids = new Set(saved.map(item => item.id));
+          setCustomPrompts(prev => [...saved, ...prev.filter(item => !ids.has(item.id))]);
+        } catch {
+          if (currentRoom.current === roomCode) showToast(summary + '，题库保存未确认，请查看自定义题库');
+          return;
+        }
+      }
+      showToast(summary + (saveToCustom ? '，已保存到题库' : ''));
     },
-    [roomCode, session, showSetupView, sendBroadcast, handleSaveCustom, showToast]
+    [roomCode, session, showSetupView, sendBroadcast, myNickname, showToast]
   );
 
   const activeRound = rounds[activeRoundIdx] || null;

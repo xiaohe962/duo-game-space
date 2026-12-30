@@ -56,7 +56,7 @@ function wrapTurtleSoupAIError(err: unknown, soupType: TurtleSoupType): Error {
   if (isSafetyOrRefusalError(err)) {
     return new Error('当前模型触发了内容安全拦截，请尝试换一道题、更换模型或切换为「人工主持」模式。');
   }
-  return new Error(raw);
+  return err instanceof Error ? err : new Error(raw);
 }
 
 function formatHistoryForJudge(messages: TurtleSoupMessage[]): string {

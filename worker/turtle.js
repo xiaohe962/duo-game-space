@@ -2,6 +2,7 @@ import {
   generateTurtleSoupPuzzle, judgeTurtleSoupQuestion, judgeTurtleSoupGuessBottom,
   generateTurtleSoupHint, generateTurtleSoupRecap,
 } from '../src/lib/ai/turtleLogic.ts';
+import { EXCLUDED_GEMINI_MODEL_RE, scoreGeminiModel, getDefaultThinkingMode } from '../src/lib/ai/geminiModels.ts';
 
 const json = (data, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
 const fail = (message, status) => json({ error: message }, status);
@@ -10,44 +11,55 @@ const geminiBase = 'https://generativelanguage.googleapis.com';
 const bases = ['https://api.deepseek.com', 'https://api.deepseek.com/v1',
   'https://api.siliconflow.cn/v1', 'https://api.openai.com/v1', 'https://api.openai.com'];
 
-const EXCLUDED_GEMINI_RE =
-  /(embedding|embed|aqa|imagen|veo|lyria|tts|audio|whisper|speech|transcribe|omni|realtime|live|native-audio|robotics|computer-use|deep-research|learnlm|nano-banana|-image|image-gen|image-preview|tuning)/i;
-
-function scoreGeminiModel(id) {
-  const lower = id.toLowerCase();
-  let score = lower.startsWith('gemini-') ? 1000 : 0;
-  if (lower.includes('flash-lite') || lower.includes('flash-8b')) score += 340;
-  else if (lower.includes('flash')) score += 290;
-  else if (lower.includes('pro')) score += 180;
-  else if (/(helium|argon|carbon|hydrogen|neon)/.test(lower)) score += 120;
-  else score += 100;
-  const ver = lower.match(/^gemini-(\d+(?:\.\d+)?)/);
-  if (ver) score += parseFloat(ver[1]) * 10;
-  else if (lower === 'gemini-flash-lite-latest') score += 45;
-  else if (lower === 'gemini-flash-latest') score += 20;
-  if (lower.includes('exp')) score += 10;
-  else if (lower.includes('preview')) score += 25;
-  else if (lower.includes('alpha') || lower.includes('beta')) score += 15;
-  else score += 70;
-  if (lower.includes('thinking')) score -= 50;
-  if (/-\d{2}-\d{2}$/.test(lower) || /-\d{4}$/.test(lower)) score -= 5;
-  return score;
+// Only fixed, local error messages may reach the player. Never forward upstream response bodies.
+class ProviderError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+function providerError(status) {
+  if (status === 429) return new ProviderError(429, 'AI 请求过于频繁或额度已用完，请稍后再试或检查配额');
+  if (status === 401 || status === 403) return new ProviderError(400, 'AI 密钥无效或没有访问权限，请在设置中测试连接');
+  if (status === 404) return new ProviderError(400, '所选模型不可用，请在 AI 设置中重新选择');
+  if (status === 400) return new ProviderError(400, '模型不支持当前参数，请在 AI 设置中测试或更换模型');
+  if (status === 408) return new ProviderError(504, 'AI 响应超时，请稍后重试');
+  return new ProviderError(502, 'AI 服务暂时繁忙，请稍后重试');
 }
 
-function defaultGeminiThinkingConfig(modelId) {
-  const lower = modelId.toLowerCase();
-  if (lower.includes('thinking') || lower.includes('pro')) return null;
-  if (/^gemini-(?:2\.5-flash|3\.1-flash-lite)(?:$|[-_])/.test(lower)) {
-    return { thinkingBudget: 0 };
+// Per-isolate, per-endpoint and per-key. Retain only the digest and the model IDs.
+const discoveries = new Map();
+async function discover(prefix, headers) {
+  const bytes = new TextEncoder().encode(prefix + '\n' + headers['x-goog-api-key']);
+  const id = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)).join('.');
+  const cached = discoveries.get(id);
+  if (cached && Date.now() < cached.expiresAt) return cached.models;
+  const until = Date.now() + 8000;
+  const load = async () => {
+    const response = await fetch(prefix + '/models?pageSize=100', {
+      headers, redirect: 'error', signal: AbortSignal.timeout(Math.max(1, until - Date.now())),
+    });
+    if (!response.ok) throw providerError(response.status === 400 ? 401 : response.status);
+    return (await response.json()).models || [];
+  };
+  let choices;
+  try {
+    choices = await load().catch(err => {
+      if (!(err instanceof TypeError) || until - Date.now() < 1500) throw err;
+      return load();
+    });
+  } catch (err) {
+    if (err instanceof ProviderError) throw err;
+    throw providerError(err.name === 'TimeoutError' ? 408 : 502);
   }
-  if (
-    lower === 'gemini-flash-lite-latest' ||
-    lower === 'gemini-flash-latest' ||
-    /^gemini-3(?:\.\d+)?-flash(?:-lite)?(?:$|[-_])/.test(lower)
-  ) {
-    return { thinkingLevel: 'minimal' };
-  }
-  return null;
+  const models = choices
+    .filter(m => /^models\/gemini-[\w.-]+$/.test(m.name || '') &&
+      !EXCLUDED_GEMINI_MODEL_RE.test(m.name) &&
+      (!Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes('generateContent')))
+    .map(m => m.name.slice(7))
+    .sort((a, b) => scoreGeminiModel(b) - scoreGeminiModel(a) || a.localeCompare(b))
+    .slice(0, 3);
+  if (!models.length) throw providerError(404);
+  if (discoveries.size >= 64) discoveries.delete(discoveries.keys().next().value);
+  discoveries.set(id, { models, expiresAt: Date.now() + 600000 });
+  return models;
 }
 
 // Never let a request choose an arbitrary server to receive the puzzle or the key.
@@ -57,7 +69,8 @@ function provider(config, env) {
   const key = config.apiKey;
   if (typeof key !== 'string' || !key || /[\s\x00-\x1f]/.test(key) || key.length > 2048) return null;
   const base = String(config.baseUrl || (gemini ? geminiBase : bases[0]))
-    .trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
+    .trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '')
+    .replace(gemini ? /\/(?:models|openai)$/i : /\/$/, '');
   const extra = (env.TURTLE_AI_BASES || '').split(',').map(x => x.trim().replace(/\/+$/, '')).filter(Boolean);
   const allowed = gemini ? [geminiBase, geminiBase + '/v1beta', geminiBase + '/v1'] : bases;
   if (!base.startsWith('https://') || ![...allowed, ...extra].includes(base)) return null;
@@ -70,72 +83,88 @@ function provider(config, env) {
     if (gemini) {
       const prefix = /\/v1(beta)?$/.test(base) ? base : base + '/v1beta';
       headers['x-goog-api-key'] = key;
-      let candidates;
-      if (!model || model === 'auto') {
-        const list = await fetch(prefix + '/models?pageSize=100', {
-          headers, redirect: 'error', signal: AbortSignal.timeout(5000),
-        });
-        if (!list.ok) throw new Error('models');
-        const choices = (await list.json()).models || [];
-        candidates = choices
-          .filter(m => /^models\/gemini-/.test(m.name || '') &&
-            !EXCLUDED_GEMINI_RE.test(m.name || '') &&
-            (!Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes('generateContent')))
-          .map(m => m.name.slice(7))
-          .sort((a, b) => scoreGeminiModel(b) - scoreGeminiModel(a) || a.localeCompare(b))
-          .slice(0, 3);
-        if (candidates.length === 0) throw new Error('model');
-      } else {
-        candidates = [model];
-      }
-
       const deadline = Date.now() + perCallTimeout;
-      let lastErr = new Error('provider');
-      for (const selected of candidates) {
-        const remaining = deadline - Date.now();
-        if (remaining < 1500) break;
+      const candidates = !model || model === 'auto' ? await discover(prefix, headers) : [model];
+      let attemptsLeft = 4;
+      let lastStatus = 503;
+      let networkRetried = false;
+      for (const selected of [...candidates]) {
         const target = prefix + '/models/' + encodeURIComponent(selected) + ':generateContent';
-        const attempt = async (thinkingConfig, useJsonMime) => {
+        const mode = getDefaultThinkingMode(selected);
+        let thinkingConfig = mode === 'budget_zero' ? { thinkingBudget: 0 }
+          : mode === 'level_minimal' ? { thinkingLevel: 'minimal' } : null;
+        let useJsonMime = true;
+        while (attemptsLeft > 0 && deadline - Date.now() > 500) {
+          attemptsLeft--;
           const generationConfig = {
             temperature,
             maxOutputTokens: thinkingConfig ? budget : Math.max(budget + 1024, 2048),
             ...(useJsonMime ? { responseMimeType: 'application/json' } : {}),
             ...(thinkingConfig ? { thinkingConfig } : {}),
           };
-          const res = await fetch(target, {
-            method: 'POST', headers, redirect: 'error',
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: system }] },
-              contents: [{ role: 'user', parts: [{ text: prompt }] }],
-              generationConfig,
-            }),
-            signal: AbortSignal.timeout(Math.min(remaining, candidates.length > 1 ? 10000 : perCallTimeout)),
-          });
-          if (!res.ok) return { ok: false, status: res.status };
-          const data = await res.json();
-          const cand = data.candidates?.[0];
+          let data;
+          try {
+            const res = await fetch(target, {
+              method: 'POST', headers, redirect: 'error',
+              body: JSON.stringify({
+                systemInstruction: { parts: [{ text: system }] },
+                contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                generationConfig,
+              }),
+              signal: AbortSignal.timeout(Math.min(deadline - Date.now(), candidates.length > 1 ? 9000 : perCallTimeout)),
+            });
+            data = await res.json().catch(err => {
+              if (err.name === 'TimeoutError' || err.name === 'AbortError') throw err;
+              return {};
+            });
+            if (!res.ok) {
+              lastStatus = res.status;
+              if (res.status === 400) {
+                const reason = String(data?.error?.message || '');
+                if (/api.?key/i.test(reason) || data?.error?.details?.some(d => d.reason === 'API_KEY_INVALID'))
+                  throw providerError(401);
+                if (thinkingConfig && /thinking/i.test(reason)) {
+                  thinkingConfig = thinkingConfig.thinkingBudget === 0 ? { thinkingLevel: 'minimal' } : null;
+                  continue;
+                }
+                if (useJsonMime && /response.?mime|json mode|structured output/i.test(reason)) {
+                  useJsonMime = false;
+                  continue;
+                }
+              }
+              if (res.status !== 404 && res.status < 500) throw providerError(res.status);
+              break;
+            }
+          } catch (err) {
+            if (err instanceof ProviderError) throw err;
+            if (err instanceof TypeError) {
+              if (networkRetried || deadline - Date.now() < 1500) throw providerError(502);
+              networkRetried = true;
+              lastStatus = 502;
+              continue;
+            }
+            lastStatus = err.name === 'TimeoutError' || err.name === 'AbortError' ? 408 : 502;
+            break;
+          }
+          const cand = data?.candidates?.[0];
+          if (data?.promptFeedback?.blockReason || /SAFETY|PROHIBITED|BLOCKLIST|RECITATION|SPII/.test(cand?.finishReason))
+            throw new ProviderError(422, '模型拒绝了本次内容，请换个问法、题材或使用人工主持');
           const text = cand?.content?.parts?.filter(p => !p.thought).map(p => p.text).join('') || '';
-          if (!text.trim()) return { ok: false, status: 502 };
+          lastStatus = 502;
+          if (!text.trim()) break;
           if (cand?.finishReason === 'MAX_TOKENS') {
             try { JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '')); }
-            catch { return { ok: false, status: 502 }; }
+            catch { break; }
           }
-          return { ok: true, text };
-        };
-
-        const tc = defaultGeminiThinkingConfig(selected);
-        let out = await attempt(tc, true);
-        if (!out.ok && out.status === 400 && tc) {
-          out = await attempt(tc.thinkingBudget === 0 ? { thinkingLevel: 'minimal' } : null, true);
+          // Prefer the model that actually responded for subsequent turns in this isolate.
+          if (candidates[0] !== selected) {
+            candidates.splice(candidates.indexOf(selected), 1);
+            candidates.unshift(selected);
+          }
+          return text;
         }
-        if (!out.ok && out.status === 400) {
-          out = await attempt(null, false);
-        }
-        if (out.ok) return out.text;
-        lastErr = new Error('provider');
-        if (out.status === 401 || out.status === 403) break;
       }
-      throw lastErr;
+      throw providerError(lastStatus);
     }
 
     headers.Authorization = 'Bearer ' + key;
@@ -146,7 +175,7 @@ function provider(config, env) {
       method: 'POST', headers, redirect: 'error', body: JSON.stringify(body),
       signal: AbortSignal.timeout(perCallTimeout),
     });
-    if (!res.ok) throw new Error('provider');
+    if (!res.ok) throw providerError(res.status);
     const data = await res.json();
     const text = data.choices?.[0]?.message?.content;
     if (typeof text !== 'string' || !text.trim()) throw new Error('empty');
@@ -193,7 +222,13 @@ export async function handleTurtle(request, env, origin) {
         ![1,2,3].includes(params.difficulty) || !['solo_ai','coop_ai','human_host'].includes(params.mode))
       return fail('出题设置无效', 400);
     if (!(await rpc('duo_is_member', { p_pair_code: roomCode }, true))) return fail('请先加入该房间', 403);
-    const snapshot = await generateTurtleSoupPuzzle({ invoke, difficulty: params.difficulty, soupType: params.soupType });
+    let snapshot;
+    try {
+      snapshot = await generateTurtleSoupPuzzle({ invoke, difficulty: params.difficulty, soupType: params.soupType });
+    } catch (err) {
+      if (err instanceof ProviderError) return fail(err.message, err.status);
+      return fail('AI 未能生成完整题目，请换个题材或稍后再试', 502);
+    }
     const created = await rpc('turtle_ai_start', { p_uid: uid, p_options: {
       roomCode, mode: params.mode, hostSlot: params.hostSlot, soupType: params.soupType,
       puzzleSource: 'ai', puzzleId: null, previousSessionId: params.previousSessionId || null,
@@ -222,8 +257,9 @@ export async function handleTurtle(request, env, origin) {
     }
     await rpc('turtle_ai_finish', { ...ids, p_result: result });
     return json({ ok: true });
-  } catch {
+  } catch (err) {
     await rpc('turtle_ai_finish', { ...ids, p_result: null }).catch(() => {});
+    if (err instanceof ProviderError) return fail(err.message, err.status);
     return fail('裁判未完成，请检查模型配置或刷新后重试', 502);
   }
 }

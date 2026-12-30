@@ -1,24 +1,6 @@
 // Run with node tests/repair-smoke.cjs. In-memory only, no project secrets or remote calls.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const ts = require('typescript');
-const path = require('node:path');
-const root = path.resolve(__dirname, '..');
-const seen = new Map();
-function load(name) {
-  let file = path.resolve(root, name);
-  if (!path.extname(file)) file += '.ts';
-  if (seen.has(file)) return seen.get(file);
-  assert(file.startsWith(root + path.sep));
-  const source = fs.readFileSync(file,'utf8');
-  const js = ts.transpileModule(source, { compilerOptions: {
-    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022
-  }}).outputText;
-  const exports = {};
-  seen.set(file, exports);
-  new Function('exports','require',js)(exports, dep => load(path.resolve(path.dirname(file),dep)));
-  return exports;
-}
+const load = require('./load-project.cjs');
 async function test() {
   const words = load('src/lib/data/wordBank');
   for (const theme of words.THEMES) {

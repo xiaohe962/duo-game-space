@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Loader2, Pencil, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { extractTurtleSoupKeyPoints } from '@/lib/ai/turtleSoupAI';
 import { isAIConfigured } from '@/lib/ai/guessAI';
@@ -48,6 +48,20 @@ export function CustomPuzzleModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const extracting = useRef<AbortController | null>(null);
+  const cancelExtract = () => {
+    extracting.current?.abort();
+    extracting.current = null;
+    setAiLoading(false);
+  };
+  useEffect(() => {
+    setAiLoading(false);
+    return () => {
+      extracting.current?.abort();
+      extracting.current = null;
+    };
+  }, [isOpen, pairCode, editingId]);
+
   if (!isOpen) return null;
 
   const startNew = () => {
@@ -73,6 +87,11 @@ export function CustomPuzzleModal({
   };
 
   const handleAIExtract = async () => {
+    if (saving) return;
+    if (extracting.current) {
+      cancelExtract();
+      return;
+    }
     if (!isAIConfigured(pairCode || undefined)) {
       onOpenAISettings();
       return;
@@ -81,6 +100,8 @@ export function CustomPuzzleModal({
       setError('请先填写「汤面」与「汤底」，再点击 AI 拆解');
       return;
     }
+    const controller = new AbortController();
+    extracting.current = controller;
     setAiLoading(true);
     setError(null);
     try {
@@ -90,17 +111,22 @@ export function CustomPuzzleModal({
         bottom: bottom.trim(),
         soupType,
         pairCode: pairCode || undefined,
+        signal: controller.signal,
       });
-      setKeyPoints(pts.map((p) => p.text));
+      if (!controller.signal.aborted) setKeyPoints(pts.map((p) => p.text));
     } catch (err: any) {
-      setError(err?.message || 'AI 拆解核心真相点失败，请重试或手动填写');
+      if (!controller.signal.aborted) setError(err?.message || 'AI 拆解核心真相点失败，请重试或手动填写');
     } finally {
-      setAiLoading(false);
+      if (extracting.current === controller) {
+        extracting.current = null;
+        setAiLoading(false);
+      }
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving || extracting.current) return;
     setError(null);
     if (!title.trim() || !surface.trim() || !bottom.trim()) {
       setError('标题、汤面和汤底均为必填项');
@@ -223,7 +249,7 @@ export function CustomPuzzleModal({
               </div>
             )
           ) : (
-            <form id="custom-puzzle-form" onSubmit={handleSubmit} className="space-y-3">
+            <form id="custom-puzzle-form" onSubmit={handleSubmit} onChange={cancelExtract} className="space-y-3">
               <div>
                 <label className="block text-xs font-bold text-[#2C3345] mb-1.5">汤种</label>
                 <div className="flex flex-wrap gap-1.5">
@@ -234,7 +260,7 @@ export function CustomPuzzleModal({
                       <button
                         key={t}
                         type="button"
-                        onClick={() => setSoupType(t)}
+                        onClick={() => { cancelExtract(); setSoupType(t); }}
                         className={`px-2.5 py-1 rounded-full text-xs font-semibold border transition-colors ${
                           active
                             ? 'bg-[#545E79] text-white border-[#545E79]'
@@ -286,12 +312,12 @@ export function CustomPuzzleModal({
                   <label className="text-xs font-bold text-[#2C3345]">核心真相点（3~4 条）</label>
                   <button
                     type="button"
-                    disabled={aiLoading}
+                    disabled={saving}
                     onClick={handleAIExtract}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EEF3FD] hover:bg-[#D8E2FD] border border-[#BDC6E3] text-[11px] font-semibold text-[#545E79]"
                   >
                     {aiLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
-                    AI 帮我拆解
+                    {aiLoading ? '取消拆解' : 'AI 帮我拆解'}
                   </button>
                 </div>
 
@@ -313,7 +339,7 @@ export function CustomPuzzleModal({
                 {keyPoints.length < 4 && (
                   <button
                     type="button"
-                    onClick={() => setKeyPoints([...keyPoints, ''])}
+                    onClick={() => { cancelExtract(); setKeyPoints([...keyPoints, '']); }}
                     className="text-[11px] text-[#545E79] hover:underline font-semibold"
                   >
                     + 增加一条真相点
@@ -349,7 +375,7 @@ export function CustomPuzzleModal({
               <button
                 type="submit"
                 form="custom-puzzle-form"
-                disabled={saving}
+                disabled={saving || aiLoading}
                 className="flex-[2] py-2.5 rounded-xl bg-[#545E79] hover:bg-[#3D465C] disabled:bg-[#CAD4EE] text-white text-xs font-bold"
               >
                 {saving ? '保存中...' : '保存题目'}

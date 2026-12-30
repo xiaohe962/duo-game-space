@@ -612,6 +612,28 @@ export async function fetchCustomSyncPrompts(roomCode: string): Promise<SyncCust
   return (data || []) as SyncCustomPrompt[];
 }
 
+// 一批 AI 题只写一次，防止中途失败时只存一半。
+export async function addCustomSyncPrompts(
+  roomCode: string, createdBy: string,
+  items: Pick<SyncCustomPrompt, 'category' | 'prompt_type' | 'payload'>[]
+): Promise<SyncCustomPrompt[]> {
+  if (!items.length) return [];
+  const now = new Date().toISOString();
+  const rows = items.map(({ category, prompt_type, payload }) => ({
+    id: createUuid(), room_code: roomCode, category, prompt_type, payload,
+    created_by: createdBy, created_at: now, updated_at: now,
+  }));
+  if (!isSupabaseConfigured) {
+    const key = lsKeyCustom(roomCode);
+    const list = readJson<SyncCustomPrompt[]>(key, []);
+    localStorage.setItem(key, JSON.stringify([...rows, ...list]));
+    return rows;
+  }
+  const { data, error } = await supabase.from('sync_match_custom_prompts').insert(rows).select('*');
+  if (error) throw error;
+  return data as SyncCustomPrompt[];
+}
+
 export async function saveCustomSyncPrompt(params: {
   id?: string;
   roomCode: string;
@@ -620,10 +642,14 @@ export async function saveCustomSyncPrompt(params: {
   payload: SyncPromptPayload;
   createdBy: string;
 }): Promise<SyncCustomPrompt> {
+  if (!params.id) {
+    return (await addCustomSyncPrompts(params.roomCode, params.createdBy, [{
+      category: params.category, prompt_type: params.promptType, payload: params.payload,
+    }]))[0];
+  }
   const now = new Date().toISOString();
-  const isNew = !params.id;
   const row: SyncCustomPrompt = {
-    id: params.id || createUuid(),
+    id: params.id,
     room_code: params.roomCode,
     category: params.category,
     prompt_type: params.promptType,
@@ -635,27 +661,13 @@ export async function saveCustomSyncPrompt(params: {
 
   if (!isSupabaseConfigured) {
     const list = readJson<SyncCustomPrompt[]>(lsKeyCustom(params.roomCode), []);
-    if (isNew) {
-      writeJson(lsKeyCustom(params.roomCode), [row, ...list]);
-    } else {
-      const idx = list.findIndex((x) => x.id === row.id);
-      if (idx !== -1) {
-        row.created_at = list[idx].created_at;
-        list[idx] = row;
-      } else list.unshift(row);
-      writeJson(lsKeyCustom(params.roomCode), list);
-    }
+    const idx = list.findIndex((x) => x.id === row.id);
+    if (idx !== -1) {
+      row.created_at = list[idx].created_at;
+      list[idx] = row;
+    } else list.unshift(row);
+    writeJson(lsKeyCustom(params.roomCode), list);
     return row;
-  }
-
-  if (isNew) {
-    const { data, error } = await supabase
-      .from('sync_match_custom_prompts')
-      .insert(row)
-      .select('*')
-      .single();
-    if (error) throw error;
-    return data as SyncCustomPrompt;
   }
 
   const { data, error } = await supabase

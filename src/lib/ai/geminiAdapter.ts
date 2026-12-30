@@ -1,15 +1,4 @@
-/**
- * Google Gemini REST 协议适配器（浏览器直连 ?key= 模式）
- *
- * 特性：
- * - 保持 ?key= 查询参数直连（避免引入额外 CORS 预检与第三方中转拦截）
- * - 响应体超时保护 + 外部 AbortSignal 取消（取消不会误触发冷却）
- * - 空文本响应（MAX_TOKENS / SAFETY / 空候选）走可降级临时故障而非直接 throw
- * - 配置降级（thinkingConfig / responseMimeType / generationConfig / systemInstruction）严格扣减总预算
- * - 原生 systemInstruction 支持与自动回退
- * - 能力缓存按 cacheKey|modelId 隔离并设 24h TTL；fallback 缓存设 6h / 30m TTL
- * - 模型发现仅保留 gemini-*（自然排除 gemma-*）
- */
+/** 浏览器通过 x-goog-api-key 请求头直连 Gemini，密钥不会进入 URL。 */
 
 import {
   DEFAULT_LLM_TIMEOUT_MS,
@@ -26,10 +15,7 @@ import {
   sleepMs,
 } from './types';
 
-const EXCLUDED_GEMINI_MODEL_RE =
-  /(embedding|embed|aqa|imagen|veo|lyria|tts|audio|whisper|speech|transcribe|omni|realtime|live|native-audio|robotics|computer-use|deep-research|learnlm|nano-banana|-image|image-gen|image-preview|tuning)/i;
-
-type GeminiThinkingMode = 'budget_zero' | 'level_minimal' | 'none';
+import { EXCLUDED_GEMINI_MODEL_RE, type GeminiThinkingMode, getDefaultThinkingMode, scoreGeminiModel } from './geminiModels';
 
 interface GeminiModelCaps {
   useJsonMime: boolean;
@@ -227,23 +213,6 @@ export function clearGeminiModelCaches(): void {
   }
 }
 
-function getDefaultThinkingMode(modelId: string): GeminiThinkingMode {
-  const lower = modelId.toLowerCase();
-  if (lower.includes('thinking') || lower.includes('pro')) return 'none';
-  // 实测：2.5-flash 与 3.1-flash-lite 用 thinkingBudget:0 更快（1.5s vs 5.0s）
-  if (/^gemini-(?:2\.5-flash|3\.1-flash-lite)(?:$|[-_])/.test(lower)) {
-    return 'budget_zero';
-  }
-  // 实测：3.5-flash-lite / flash-lite-latest / 3-flash-preview 需用 thinkingLevel:'minimal'（budget:0 会报 400 invalid argument）
-  if (
-    lower === 'gemini-flash-lite-latest' ||
-    lower === 'gemini-flash-latest' ||
-    /^gemini-3(?:\.\d+)?-flash(?:-lite)?(?:$|[-_])/.test(lower)
-  ) {
-    return 'level_minimal';
-  }
-  return 'none';
-}
 
 function getGeminiCacheKey(origin: string, apiVersion: string, apiKey: string): string {
   let hash = 0;
@@ -253,30 +222,6 @@ function getGeminiCacheKey(origin: string, apiVersion: string, apiKey: string): 
   return `${origin}|${apiVersion}|${apiKey.length}:${hash}`;
 }
 
-function scoreGeminiModel(id: string): number {
-  const lower = id.toLowerCase();
-  let score = lower.startsWith('gemini-') ? 1000 : 0;
-  // 实时双人互动优先选择极速低配额压力的 flash-lite / flash-8b 系列
-  if (lower.includes('flash-lite') || lower.includes('flash-8b')) score += 340;
-  else if (lower.includes('flash')) score += 290;
-  else if (lower.includes('pro')) score += 180;
-  else if (/(helium|argon|carbon|hydrogen|neon)/.test(lower)) score += 120;
-  else score += 100;
-
-  const ver = lower.match(/^gemini-(\d+(?:\.\d+)?)/);
-  if (ver) score += parseFloat(ver[1]) * 10;
-  else if (lower === 'gemini-flash-lite-latest') score += 45;
-  else if (lower === 'gemini-flash-latest') score += 20;
-
-  if (lower.includes('exp')) score += 10;
-  else if (lower.includes('preview')) score += 25;
-  else if (lower.includes('alpha') || lower.includes('beta')) score += 15;
-  else score += 70;
-
-  if (lower.includes('thinking')) score -= 50;
-  if (/-\d{2}-\d{2}$/.test(lower) || /-\d{4}$/.test(lower)) score -= 5;
-  return score;
-}
 
 interface ParsedGeminiError {
   status: number;
@@ -434,33 +379,24 @@ function getGeminiCooldownMs(err: ParsedGeminiError): number {
 }
 
 function formatGeminiErrorMessage(err: ParsedGeminiError, model?: string, triedCount = 1): string {
-  const detail = err.rawMessage || `HTTP ${err.status}`;
-  const fallbackNote = triedCount > 1 ? `（已自动尝试 ${triedCount} 个模型）` : '';
-  if (err.isRegionBlocked) {
-    return `当前网络地区不支持 Gemini API (${err.status})，请切换节点或改用 DeepSeek。详情: ${detail}`;
-  }
-  if (err.isInvalidApiKey) {
-    return `Gemini API Key 无效 (${err.status}): ${detail}`;
-  }
-  if (err.isOverloaded) {
-    return `Gemini 当前高负载不可用 (${err.status})${model ? ` [${model}]` : ''}${fallbackNote}，请稍后重试或在设置中切换模型/DeepSeek。详情: ${detail}`;
-  }
-  if (err.isTimeout) {
-    return `Gemini 请求超时${model ? ` [${model}]` : ''}${fallbackNote}，请稍后重试或切换更快的模型`;
-  }
-  if (err.isEmptyResponse) {
-    return `${detail}${fallbackNote}`;
-  }
-  if (err.isQuotaExceeded) {
-    return `Gemini 配额或速率受限 (${err.status})${model ? ` [${model}]` : ''}${fallbackNote}: ${detail}`;
-  }
-  if (err.isModelUnavailable) {
-    return `Gemini 模型不可用 (${err.status})${model ? ` [${model}]` : ''}${fallbackNote}: ${detail}`;
-  }
-  if (err.isServerError) {
-    return `Gemini 服务临时异常 (${err.status})${model ? ` [${model}]` : ''}${fallbackNote}，请稍后重试。详情: ${detail}`;
-  }
-  return `Gemini 请求失败 (${err.status})${model ? ` [${model}]` : ''}: ${detail}`;
+  const modelNote = model ? ` [${model}]` : '';
+  const triedNote = triedCount > 1 ? `（已尝试 ${triedCount} 个模型）` : '';
+  // 上游可能回显请求内容，错误提示不展示它的原始响应。
+  if (err.isRegionBlocked) return '当前地区不支持 Gemini，请更换可用的 AI 服务';
+  if (err.isInvalidApiKey || err.status === 401) return 'Gemini 密钥无效或已过期，请检查后重新测试';
+  if (err.status === 403) return 'Gemini 拒绝访问，请检查密钥权限和网站限制';
+  const target = `Gemini${modelNote}${triedNote}`;
+  if (err.isOverloaded || err.isServerError) return `${target} 服务繁忙，请稍后重试`;
+  if (err.isTimeout) return `${target} 请求超时，请稍后重试或切换更快的模型`;
+  if (err.isEmptyResponse) return `${target} 未返回有效内容，请重试或更换模型`;
+  if (err.isQuotaExceeded) return `${target} 请求过于频繁或额度已用完，请稍后再试或检查配额`;
+  if (err.isModelUnavailable) return `${target} 不可用，请在设置中重新获取模型列表`;
+  return `${target} 请求失败（${err.status}），请检查服务地址和模型设置`;
+}
+
+const NETWORK_MESSAGE = '暂时连不上 Gemini，请检查网络和服务地址，稍后重试';
+function canRetryNetwork(err: unknown) {
+  return err instanceof TypeError && (typeof navigator === 'undefined' || navigator.onLine !== false);
 }
 
 export async function listGeminiModels(params: {
@@ -485,12 +421,20 @@ export async function listGeminiModels(params: {
     }
     const qs = new URLSearchParams({ pageSize: '100' });
     if (pageToken) qs.set('pageToken', pageToken);
-    const res = await fetchTextWithTimeout(
+    const fetchPage = () => fetchTextWithTimeout(
       `${origin}/${apiVersion}/models?${qs.toString()}`,
       { headers: { 'x-goog-api-key': apiKey } },
-      remaining,
+      deadline - Date.now(),
       params.signal
     );
+    const res = await fetchPage().catch(async err => {
+      if (!(err instanceof TypeError)) throw err;
+      if (!canRetryNetwork(err) || deadline - Date.now() < 1800) throw new Error(NETWORK_MESSAGE);
+      await sleepMs(350, params.signal);
+      return fetchPage().catch(retry => {
+        throw retry instanceof TypeError ? new Error(NETWORK_MESSAGE) : retry;
+      });
+    });
     if (!res.ok) {
       throw new Error(formatGeminiErrorMessage(parseGeminiError(res.status, res.text)));
     }
@@ -521,6 +465,13 @@ export async function listGeminiModels(params: {
   }
 
   all.sort((a, b) => scoreGeminiModel(b.id) - scoreGeminiModel(a.id) || a.id.localeCompare(b.id));
+  // 在设置中获取列表后，立即测试连接时复用同一把密钥的列表。
+  if (all.length && !params.signal?.aborted) {
+    discoveredGeminiModelsCache.set(getGeminiCacheKey(origin, apiVersion, apiKey), {
+      ids: all.map(m => m.id), expiresAt: Date.now() + GEMINI_DISCOVERY_TTL_MS,
+    });
+    persistGeminiCaches();
+  }
   return all;
 }
 
@@ -560,8 +511,9 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
   const wantJson = params.responseFormat !== 'text';
   const timeoutMs = params.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
   // 模型发现、参数兼容、切换模型和重试共同使用一次操作的时间与请求预算。
-  const overallDeadline = Date.now() + Math.max(timeoutMs, LLM_GEMINI_OVERALL_TIMEOUT_MS);
+  const overallDeadline = Date.now() + Math.min(timeoutMs, LLM_GEMINI_OVERALL_TIMEOUT_MS);
   let requestsLeft = 5;
+  let networkRetried = false;
   const maxTokens = params.maxTokens;
   const temperature = typeof params.temperature === 'number' ? params.temperature : 0.7;
 
@@ -624,6 +576,16 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
       if (isUserAbortError(err)) throw err;
       if (err instanceof RequestTimeoutError) {
         return { ok: false, err: makeTimeoutGeminiError(err.timeoutMs) };
+      }
+      if (err instanceof TypeError) {
+        // 断网和模型无关，不把所有候选都轮一遍，也不把这次失败记作模型冷却。
+        if (canRetryNetwork(err) && !networkRetried && requestsLeft > 0 &&
+            overallDeadline - Date.now() >= MIN_REMAINING_MS_FOR_RETRY) {
+          networkRetried = true;
+          await sleepMs(400, params.signal);
+          return invokeGenerate(modelId, opts, attemptTimeoutMs);
+        }
+        throw new Error(NETWORK_MESSAGE);
       }
       throw err;
     }
@@ -747,15 +709,7 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
       return cached.ids;
     }
     const models = await listGeminiModels({ apiKey, baseUrl: params.baseUrl, signal: params.signal, deadline: overallDeadline });
-    const ids = models.map((m) => m.id);
-    if (ids.length > 0) {
-      discoveredGeminiModelsCache.set(cacheKey, {
-        ids,
-        expiresAt: Date.now() + GEMINI_DISCOVERY_TTL_MS,
-      });
-      persistGeminiCaches();
-    }
-    return ids;
+    return models.map(m => m.id);
   };
 
   pruneExpiredGeminiEntries();
@@ -851,10 +805,10 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
     tried.add(candidate);
     lastModel = candidate;
 
-    const attemptTimeoutMs =
-      tried.size === 1
-        ? Math.min(timeoutMs, Math.max(4000, remainingMs))
-        : Math.min(timeoutMs, LLM_FALLBACK_ATTEMPT_TIMEOUT_MS, Math.max(4000, remainingMs));
+    // 仅在自动模式有备选时，为备用模型留出时间。较长的出题请求仍可多等一会儿。
+    const firstBudget = !configuredModel && (queue.length || discoveredGeminiModelsCache.get(cacheKey)?.ids.some(id => id !== candidate))
+      ? Math.max(5000, Math.floor(remainingMs * 0.65)) : timeoutMs;
+    const attemptTimeoutMs = Math.min(remainingMs, tried.size === 1 ? firstBudget : LLM_FALLBACK_ATTEMPT_TIMEOUT_MS);
 
     const outcome = await invokeWithConfigFallback(candidate, attemptTimeoutMs, overallDeadline);
     if (outcome.ok) {
@@ -881,7 +835,7 @@ export async function callGemini(params: CallGeminiParams): Promise<LLMCallResul
     }
 
     lastErr = outcome.err;
-    if (outcome.err.isRegionBlocked || outcome.err.isInvalidApiKey) {
+    if (outcome.err.isRegionBlocked || outcome.err.isInvalidApiKey || [401, 403].includes(outcome.err.status)) {
       throw new Error(formatGeminiErrorMessage(outcome.err, candidate, tried.size));
     }
 

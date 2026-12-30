@@ -506,7 +506,9 @@ export default function SyncMatchPage() {
 
       {/* AI 按主题出题弹窗 */}
       <AITopicModal
+        key={pairCode + ':' + (showSetupView ? 'setup' : session?.id + ':' + session?.status)}
         isOpen={showAITopicModal}
+        queueCount={aiQueueCount}
         pairCode={pairCode}
         categories={!showSetupView && session?.status === 'playing' ? session.categories : selectedCats}
         promptTypes={!showSetupView && session?.status === 'playing' ? session.prompt_types : selectedTypes}

@@ -282,8 +282,16 @@ async function run(){
     const data=await scalar('select '+name+'('+paramsSql+')',...Object.values(body));
     return {data,error:null};
   };
+  const from=name=>{
+    assert.equal(name,'sync_match_custom_prompts');
+    return {insert:batch=>({select:async()=>({
+      data:await rows('insert into sync_match_custom_prompts select * from jsonb_populate_recordset(null::sync_match_custom_prompts,$1::jsonb) returning *',JSON.stringify(batch)),
+      error:null,
+    })})};
+  };
   const load=name=>{
-    if(name==='@/lib/supabase/client') return {isSupabaseConfigured:true,createUuid:randomUUID,supabase:{rpc}};
+    if(name==='@/lib/supabase/client') return {isSupabaseConfigured:true,createUuid:randomUUID,supabase:{rpc,from}};
+    if(name.startsWith('@/')) name=path.resolve(__dirname,'../src',name.slice(2));
     const file=path.extname(name)?name:name+'.ts';
     if(modules.has(file)) return modules.get(file);
     const exports={};
@@ -295,6 +303,22 @@ async function run(){
     return exports;
   };
   await as(0);
+  step='sync AI custom prompt batch';
+  const prompts=load('@/lib/syncMatch/storage');
+  const batch=Array.from({length:6},(_,i)=>({category:'daily',prompt_type:'binary',payload:{
+    question:'周末'+i+'?',options:['去','不去']}}));
+  const stored=await prompts.addCustomSyncPrompts(room,'测试',batch);
+  assert.equal(stored.length,6);
+  assert.equal(new Set(stored.map(p=>p.id)).size,6);
+  const promptCount=()=>scalar('select count(*)::int from sync_match_custom_prompts where room_code=$1',room);
+  await assert.rejects(prompts.addCustomSyncPrompts(room,'测试',[...batch,{...batch[0],category:'invalid'}]));
+  assert.equal(await promptCount(),6);
+  await as(2);
+  await assert.rejects(prompts.addCustomSyncPrompts(room,'测试',batch));
+  await as(0);
+  assert.equal(await promptCount(),6);
+  console.log('PASS six AI prompts in one insert, rejects invalid batch and other room');
+  step='client food storage and paging';
   const food=load(path.resolve(__dirname,'../src/lib/food/storage'));
   const backup=load(path.resolve(__dirname,'../src/lib/food/backup'));
   const initialFood=await food.fetchFoodDataset(room);
@@ -314,6 +338,15 @@ async function run(){
   const payload=backup.buildFoodBackupPayload(changed,emptyRoom);
   const parsed=backup.validateFoodBackupJson(JSON.stringify(payload));
   assert(parsed.ok,parsed.error);
+  const added = changed.dishes[0];
+  await assert.rejects(food.deleteDish(emptyRoom,added.id,'2000-01-01T00:00:00Z'));
+  await food.deleteDish(emptyRoom,added.id,added.updated_at);
+  const removed = await food.fetchFoodDataset(emptyRoom,changed);
+  assert.equal(removed.dishes.length,0);
+  assert.equal(removed.shops.length,0);
+  assert.equal(removed.dishRegions.length,0);
+  assert.equal(removed.overseasRegions.length,fresh.overseasRegions.length);
+  console.log('PASS dish delete, stale version guard, linked shop and region cleanup');
   await as(0);
   await food.importFoodBackup(room,parsed.payload,'merge','测试',initialFood);
   const merged=await food.fetchFoodDataset(room);

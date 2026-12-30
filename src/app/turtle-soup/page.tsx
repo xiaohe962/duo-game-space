@@ -770,6 +770,7 @@ export default function TurtleSoupPage() {
 
       {/* 自定义题库弹窗 */}
       <CustomPuzzleModal
+        key={pairCode}
         isOpen={showCustomModal}
         pairCode={pairCode}
         puzzles={customPuzzles}
