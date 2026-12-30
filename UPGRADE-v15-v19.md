@@ -7,6 +7,8 @@
 1. 备份数据库、chat-media 文件与旧 Worker 版本。确认已有 schema、v3 至 v11、两份 v12（room_ai_security 和 turtle_soup）、v13、v14。按数字顺序核对，不要在已有库重跑旧脚本。停止旧版写入，关闭老标签页。
 2. 在 Supabase 逐份执行下表文件，上一份成功后再进行下一份。报错时停止并保留错误行，不要跳过。每份各自有事务，前一份成功的改动不会因后续失败而自动撤销。
 3. 核实 Realtime 的房间频道使用登录身份和私有授权，检查是否仍有历史宽松策略。核实 chat-media 已改私有，旧图可签名读取。检查 food_map_revisions 与其余游戏需要的表是否已加入实时发布。不要将谜底、盲写正文、未揭晓答案表加入发布。
+
+旧版 v12 脚本会把 `room_ai_configs` 和 `turtle_soup_custom_puzzles` 加入 `supabase_realtime`。全新建库或重跑旧脚本后，确认这两张表已从该发布中移除。网页通过私有房间通知重新读取配置和私题，重连时会补读。
 4. Worker 运行时设置 SUPABASE_UPSTREAM_URL 指向同一个项目的 HTTPS 源站。海龟汤 AI 裁判还需要在 Cloudflare 的 **Secrets** 里设置 SUPABASE_SERVICE_ROLE_KEY，切勿放到网页构建变量、源码或浏览器。没有这项密钥就不能用线上 AI 裁判。AI 调用使用玩家提供的模型密钥。该模式会把模型密钥经本站 Worker 转发给所选模型服务。只在信任服务商时使用。额外的模型网关须由站长在 TURTLE_AI_BASES 中指定允许的完整 HTTPS 基础地址。禁用请求正文、授权头和查询密钥的日志记录。
 5. 保持原有 Supabase 网址与公开客户端密钥。移除所有公开 AI 密钥构建变量，已经公开过的真实密钥要在对应平台更换。用本仓库 wrangler.toml 一起部署 Worker 与新版 out，确认 /turtle-ai、/sb-proxy 和静态页都能访问。双方强制刷新重新登录。
 

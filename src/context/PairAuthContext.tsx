@@ -12,7 +12,6 @@ import {
 } from '@/lib/supabase/client';
 import {
   pullRemoteRoomAIConfig,
-  applyRemoteRoomAIConfigRow,
   clearLocalRoomAIConfig,
   clearGeminiModelCaches,
 } from '@/lib/ai/guessAI';
@@ -1184,21 +1183,7 @@ export function PairAuthProvider({ children }: { children: React.ReactNode }) {
         { event: '*', schema: 'public', table: 'post_reactions', filter: roomFilter },
         (change: any) => emitLocalEvent('DB:MOMENTS_CHANGED', { table: 'post_reactions', change })
       )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'room_ai_configs', filter: roomFilter },
-        (change: any) => {
-          if (change?.eventType === 'DELETE') {
-            if (change?.old?.pair_code === pairCode) {
-              clearLocalRoomAIConfig(pairCode, true);
-            }
-            return;
-          }
-          if (change?.new?.pair_code === pairCode) {
-            applyRemoteRoomAIConfigRow(pairCode, change.new);
-          }
-        }
-      )
+      // 房间密钥只通过 ROOM:AI_CONFIG_* 通知变更，双方按权限重新读取。
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'user_status', filter: roomFilter },

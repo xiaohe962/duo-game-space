@@ -176,7 +176,7 @@ export function useTurtleSoup({
     const filter = `room_code=eq.${roomCode}`;
     const channel = supabase.channel('turtle_' + createUuid())
       .on('postgres_changes', {event:'*',schema:'public',table:'turtle_soup_sessions',filter}, schedule)
-      .on('postgres_changes', {event:'*',schema:'public',table:'turtle_soup_custom_puzzles',filter}, () => void loadCustom())
+      // 私题更新只发送 TURTLE:SYNC 通知，断线重连时通过 loadCustom 补读。
       .subscribe();
     return () => {
       off();
