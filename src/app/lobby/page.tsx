@@ -254,7 +254,7 @@ export default function LobbyPage() {
             <span className="max-w-full truncate">{partnerNickname}</span>
           </>}
         </h1>
-        <PairCats className="w-[108px] sm:w-[144px] shrink-0" />
+        <PairCats className="w-[68px] h-[68px] sm:w-[84px] sm:h-[84px] shrink-0" />
       </div>
       {!isPaired && (
         <div className="flex justify-between items-center gap-2 mb-4 text-sm">

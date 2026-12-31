@@ -167,3 +167,16 @@
   - 自动化点击 `/food`「新增 → 删除」临时菜因 `workers.dev` 瞬时波动超时未跑完，数据库确认无残留（仅房间 `0325` 真实菜品「熘肉段」）；建议站长手动点开 `/food` 试添删一次；
   - 真实大模型 `/turtle-ai` 判定未在测试中消耗个人 Key，配置房间 AI Key 后在 `/turtle-soup` 实际提问一轮即可；
   - `visitor1` 当前为未配对态、`visitor2` 在房间 `4333`（未改动其配对关系），后续如需双号测试可自行重新配对。
+
+## 11. 2027-01-01 品牌升级（喵喵空间 + 新 Logo）与海龟汤 `/turtle-ai` `502` 根因修复上线
+- **品牌升级**：
+  - 使用用户提供的 2000×2000 双猫爱心图生成全套轻量化图标：[public/logo.png](public/logo.png)、[public/favicon.ico](public/favicon.ico)（16/32/48）、[public/apple-touch-icon.png](public/apple-touch-icon.png)、[src/app/icon.png](src/app/icon.png)、[src/app/apple-icon.png](src/app/apple-icon.png)，并移除旧 `src/app/icon.svg`；
+  - 更新 [PairCats.tsx](src/components/PairCats.tsx)、[Navbar.tsx](src/components/Navbar.tsx)、[layout.tsx](src/app/layout.tsx)、[page.tsx](src/app/page.tsx)、[lobby/page.tsx](src/app/lobby/page.tsx)，将主页/导航栏/标签页标题统一改为 **「喵喵空间」**。
+- **海龟汤 `/turtle-ai` 线上 `502 judge_failed` 根因修复（[worker/turtle.js](worker/turtle.js)）**：
+  - **线上实测定位**：旧版 Worker 在进入 `handleTurtle()` 鉴权步骤即抛未捕获异常返回 `502`，而 `/sb-proxy/auth/v1/user` 返回 `200`；
+  - **修复措施**：① 对 `env.SUPABASE_SERVICE_ROLE_KEY` 执行去空白/引号/前缀清洗与合法字符校验（格式异常直接返回安全 `503` 提示，不泄露密钥）；② 兼容新格式 `sb_secret_` 密钥（调 RPC 时仅传 `apikey`，不误传 `Authorization: Bearer sb_secret_...`）；③ `redirect: 'error'` 改为 `redirect: 'manual'` + 显式拦截 `3xx`；④ 拆分安全分阶段错误提示；⑤ 修复 Gemini `3.x` 三个隐患（`thinkingLevel: 'minimal'` / `budget_zero` / `none` 放宽 `maxOutputTokens` 防截断、通用 `400 invalid argument` 触发思考模式逐级降级、候选 `429`/`404`/`5xx` 自动切换备选模型）。
+- **验证与部署**：
+  - 本地 `tsc --noEmit`、`tests/repair-smoke.cjs`、新增 `worker/turtle.js` 专项单测（`sb_secret_`、清洗、降级、429 切换、`maxOutputTokens`）全部通过；
+  - 正式版 `./out` 构建通过并部署上线，**当前线上 Worker 版本 ID**：`7c5498ae-b872-4d1a-883b-0b31b3d5c1fb`（上一版本 `734c1597-8a98-4e50-9a2c-a6671df0487b`）；
+  - 线上实测全绿：`title` 含「喵喵空间」、`logo.png`/`favicon.ico`/`apple-icon.png` 全 `200`；`/turtle-ai` 探针从全面 `502` 恢复为 `hint-bad-session → 409`、`start-not-member → 403`、`start-dummy-gemini → 400`、`start-openai-dummy → 400`。
+  - *注*：未用真实用户 AI Key 消耗额度的前提下，建议站长在海龟汤实际发 1 个问题做最终确认。

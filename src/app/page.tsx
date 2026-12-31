@@ -226,9 +226,9 @@ export default function HomePage() {
   return (
     <div className="entry-page w-full max-w-[420px] mx-auto px-5 py-8 sm:py-12 flex flex-col justify-center flex-1">
       <div className="text-center">
-        <h1 className="duo-wordmark text-[29px]">DuoSpace</h1>
+        <PairCats className="block w-[108px] h-[108px] sm:w-[120px] sm:h-[120px] mx-auto mb-3.5" />
+        <h1 className="duo-wordmark text-[29px] tracking-tight">喵喵空间</h1>
         <p className="mt-1 text-sm text-[#66736e]">{isAuthenticated ? '和对方配对' : '两个人的小空间'}</p>
-        <PairCats className="block w-[154px] mx-auto mt-4 -mb-[8px]" />
       </div>
       <div className="entry-panel rounded-[22px] bg-white px-6 py-7 sm:px-8 sm:py-8">
         {error && (

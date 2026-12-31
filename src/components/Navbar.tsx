@@ -87,7 +87,10 @@ export function Navbar() {
       <header className="sticky top-0 z-40 h-[calc(2.75rem+env(safe-area-inset-top))] sm:h-[calc(3rem+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] bg-[#f8f8f4] border-b border-[#e2e6df]">
         <div className="flex gap-2 items-center justify-between h-full max-w-6xl mx-auto px-3 sm:px-6">
           {isLobby ? (
-            <Link href="/lobby" className="duo-wordmark text-xl">DuoSpace</Link>
+            <Link href="/lobby" className="flex items-center gap-2 duo-wordmark text-lg tracking-tight">
+              <img src="/logo.png" alt="喵喵空间" width={28} height={28} className="size-7 rounded-lg object-cover ring-1 ring-black/5 shrink-0" />
+              <span>喵喵空间</span>
+            </Link>
           ) : (
             <button type="button" onClick={() => router.push('/lobby')} aria-label="返回主页"
               className="flex items-center gap-2 h-full min-w-0 font-semibold text-sm hover:text-[#1c6958]">

@@ -4,7 +4,7 @@ import { PairAuthProvider } from '@/context/PairAuthContext';
 import { Navbar } from '@/components/Navbar';
 
 export const metadata: Metadata = {
-  title: 'DuoSpace · 两个人的小空间',
+  title: '喵喵空间 · 两个人的小空间',
   description: '一起猜词、画画、写故事，记下喜欢的店和两个人的日常。',
 };
 

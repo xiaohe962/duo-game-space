@@ -24,6 +24,28 @@ function providerError(status) {
   return new ProviderError(502, 'AI 服务暂时繁忙，请稍后重试');
 }
 
+function sanitizeServiceKey(raw) {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  s = s.replace(/^Bearer\s+/i, '').trim();
+  return s;
+}
+
+function isValidHeaderSecret(s) {
+  return /^[\x21-\x7e]{16,4096}$/.test(s);
+}
+
+async function fetchNoRedirect(url, options) {
+  const res = await fetch(url, { ...options, redirect: 'manual' });
+  if (res.status >= 300 && res.status < 400) {
+    throw providerError(502);
+  }
+  return res;
+}
+
 // Per-isolate, per-endpoint and per-key. Retain only the digest and the model IDs.
 const discoveries = new Map();
 async function discover(prefix, headers) {
@@ -33,8 +55,8 @@ async function discover(prefix, headers) {
   if (cached && Date.now() < cached.expiresAt) return cached.models;
   const until = Date.now() + 8000;
   const load = async () => {
-    const response = await fetch(prefix + '/models?pageSize=100', {
-      headers, redirect: 'error', signal: AbortSignal.timeout(Math.max(1, until - Date.now())),
+    const response = await fetchNoRedirect(prefix + '/models?pageSize=100', {
+      headers, signal: AbortSignal.timeout(Math.max(1, until - Date.now())),
     });
     if (!response.ok) throw providerError(response.status === 400 ? 401 : response.status);
     return (await response.json()).models || [];
@@ -79,13 +101,13 @@ function provider(config, env) {
   return async (system, prompt, temperature, options) => {
     const headers = { 'Content-Type': 'application/json' };
     const budget = options.maxTokens || 700;
-    const perCallTimeout = Math.min(options.timeoutMs || 18000, 20000);
+    const perCallTimeout = Math.min(options.timeoutMs || 20000, 22000);
     if (gemini) {
       const prefix = /\/v1(beta)?$/.test(base) ? base : base + '/v1beta';
       headers['x-goog-api-key'] = key;
       const deadline = Date.now() + perCallTimeout;
       const candidates = !model || model === 'auto' ? await discover(prefix, headers) : [model];
-      let attemptsLeft = 4;
+      let attemptsLeft = 6;
       let lastStatus = 503;
       let networkRetried = false;
       for (const selected of [...candidates]) {
@@ -96,22 +118,27 @@ function provider(config, env) {
         let useJsonMime = true;
         while (attemptsLeft > 0 && deadline - Date.now() > 500) {
           attemptsLeft--;
+          const maxOutputTokens = !thinkingConfig
+            ? Math.max(budget * 4, 2048)
+            : thinkingConfig.thinkingLevel
+              ? Math.max(budget * 4, 1024)
+              : Math.max(budget, 512);
           const generationConfig = {
             temperature,
-            maxOutputTokens: thinkingConfig ? budget : Math.max(budget + 1024, 2048),
+            maxOutputTokens,
             ...(useJsonMime ? { responseMimeType: 'application/json' } : {}),
             ...(thinkingConfig ? { thinkingConfig } : {}),
           };
           let data;
           try {
-            const res = await fetch(target, {
-              method: 'POST', headers, redirect: 'error',
+            const res = await fetchNoRedirect(target, {
+              method: 'POST', headers,
               body: JSON.stringify({
                 systemInstruction: { parts: [{ text: system }] },
                 contents: [{ role: 'user', parts: [{ text: prompt }] }],
                 generationConfig,
               }),
-              signal: AbortSignal.timeout(Math.min(deadline - Date.now(), candidates.length > 1 ? 9000 : perCallTimeout)),
+              signal: AbortSignal.timeout(Math.min(deadline - Date.now(), candidates.length > 1 ? 9500 : perCallTimeout)),
             });
             data = await res.json().catch(err => {
               if (err.name === 'TimeoutError' || err.name === 'AbortError') throw err;
@@ -123,7 +150,7 @@ function provider(config, env) {
                 const reason = String(data?.error?.message || '');
                 if (/api.?key/i.test(reason) || data?.error?.details?.some(d => d.reason === 'API_KEY_INVALID'))
                   throw providerError(401);
-                if (thinkingConfig && /thinking/i.test(reason)) {
+                if (thinkingConfig && /thinking|invalid.?argument/i.test(reason)) {
                   thinkingConfig = thinkingConfig.thinkingBudget === 0 ? { thinkingLevel: 'minimal' } : null;
                   continue;
                 }
@@ -132,7 +159,9 @@ function provider(config, env) {
                   continue;
                 }
               }
-              if (res.status !== 404 && res.status < 500) throw providerError(res.status);
+              if (res.status === 401 || res.status === 403) throw providerError(res.status);
+              if (res.status === 400 && candidates.length === 1) throw providerError(400);
+              // On 404, 429, 5xx, or model-specific 400, try next candidate model.
               break;
             }
           } catch (err) {
@@ -168,16 +197,26 @@ function provider(config, env) {
     }
 
     headers.Authorization = 'Bearer ' + key;
+    const chosenModel = model || 'deepseek-chat';
+    const isReasoning = /(reasoner|thinking|^(?:o1|o3|o4)(?:[-_]|$))/i.test(chosenModel);
     const target = base + (new URL(base).pathname === '/' ? '/v1' : '') + '/chat/completions';
-    const body = { model: model || 'deepseek-chat', temperature, max_tokens: budget, stream: false,
-      messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] };
-    const res = await fetch(target, {
-      method: 'POST', headers, redirect: 'error', body: JSON.stringify(body),
-      signal: AbortSignal.timeout(perCallTimeout),
+    const body = {
+      model: chosenModel,
+      ...(isReasoning ? {} : { temperature }),
+      max_tokens: isReasoning ? Math.max(budget * 4, 2048) : Math.max(budget, 512),
+      stream: false,
+      messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }],
+    };
+    const res = await fetchNoRedirect(target, {
+      method: 'POST', headers, body: JSON.stringify(body),
+      signal: AbortSignal.timeout(isReasoning ? 30000 : perCallTimeout),
     });
     if (!res.ok) throw providerError(res.status);
     const data = await res.json();
-    const text = data.choices?.[0]?.message?.content;
+    const rawContent = data.choices?.[0]?.message?.content;
+    const text = Array.isArray(rawContent)
+      ? rawContent.map(p => (typeof p === 'string' ? p : p?.text || '')).join('')
+      : rawContent;
     if (typeof text !== 'string' || !text.trim()) throw new Error('empty');
     return text;
   };
@@ -188,8 +227,13 @@ export async function handleTurtle(request, env, origin) {
     return fail('仅支持 JSON 请求', 405);
   const token = request.headers.get('Authorization');
   if (!/^Bearer \S+$/.test(token || '')) return fail('需要登录', 401);
-  const service = env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!service) return fail('请在 Worker 中配置海龟汤裁判所需的服务端密钥', 503);
+  const rawService = env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!rawService) return fail('请在 Worker 中配置海龟汤裁判所需的服务端密钥', 503);
+  const service = sanitizeServiceKey(rawService);
+  if (!isValidHeaderSecret(service)) {
+    return fail('服务端密钥格式有误（可能包含空格、换行或引号），请重新设置 SUPABASE_SERVICE_ROLE_KEY', 503);
+  }
+  const isOpaqueSecret = service.startsWith('sb_secret_');
   const input = await request.json().catch(() => null);
   if (!input || !input.params || !input.config) return fail('参数不完整', 400);
   const { params, action, config, roomCode } = input;
@@ -203,16 +247,27 @@ export async function handleTurtle(request, env, origin) {
 
   // User credentials only for Auth and the caller's own membership check.
   const userHeaders = { apikey: service, Authorization: token, 'Content-Type': 'application/json' };
-  const auth = await fetch(origin + '/auth/v1/user', {
-    headers: userHeaders, redirect: 'error', signal: AbortSignal.timeout(5000),
-  });
-  if (!auth.ok) return fail('登录过期，请重新登录', 401);
-  const uid = (await auth.json()).id;
+  let auth;
+  try {
+    auth = await fetchNoRedirect(origin + '/auth/v1/user', {
+      headers: userHeaders, signal: AbortSignal.timeout(8000),
+    });
+  } catch {
+    return fail('认证服务连接失败，请检查 SUPABASE_UPSTREAM_URL 或稍后重试', 502);
+  }
+  if (auth.status === 401) return fail('登录过期，请重新登录', 401);
+  if (!auth.ok) return fail('认证服务校验失败，请检查 SUPABASE_SERVICE_ROLE_KEY 配置', 502);
+  const authBody = await auth.json().catch(() => null);
+  const uid = authBody?.id;
   if (!uuid.test(uid)) return fail('登录过期', 401);
   async function rpc(name, args, asUser = false) {
-    const headers = asUser ? userHeaders : { ...userHeaders, Authorization: 'Bearer ' + service };
-    const res = await fetch(origin + '/rest/v1/rpc/' + name, {
-      method: 'POST', headers, body: JSON.stringify(args), redirect: 'error', signal: AbortSignal.timeout(6000),
+    const headers = asUser
+      ? userHeaders
+      : isOpaqueSecret
+        ? { apikey: service, 'Content-Type': 'application/json' }
+        : { ...userHeaders, Authorization: 'Bearer ' + service };
+    const res = await fetchNoRedirect(origin + '/rest/v1/rpc/' + name, {
+      method: 'POST', headers, body: JSON.stringify(args), signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) throw new Error('database');
     return res.status === 204 ? null : res.json();
@@ -221,7 +276,13 @@ export async function handleTurtle(request, env, origin) {
     if (params.roomCode !== roomCode || !['clear','red','black','couple'].includes(params.soupType) ||
         ![1,2,3].includes(params.difficulty) || !['solo_ai','coop_ai','human_host'].includes(params.mode))
       return fail('出题设置无效', 400);
-    if (!(await rpc('duo_is_member', { p_pair_code: roomCode }, true))) return fail('请先加入该房间', 403);
+    let isMember;
+    try {
+      isMember = await rpc('duo_is_member', { p_pair_code: roomCode }, true);
+    } catch {
+      return fail('房间成员校验失败，请检查服务端密钥与数据库迁移', 502);
+    }
+    if (!isMember) return fail('请先加入该房间', 403);
     let snapshot;
     try {
       snapshot = await generateTurtleSoupPuzzle({ invoke, difficulty: params.difficulty, soupType: params.soupType });
@@ -229,10 +290,15 @@ export async function handleTurtle(request, env, origin) {
       if (err instanceof ProviderError) return fail(err.message, err.status);
       return fail('AI 未能生成完整题目，请换个题材或稍后再试', 502);
     }
-    const created = await rpc('turtle_ai_start', { p_uid: uid, p_options: {
-      roomCode, mode: params.mode, hostSlot: params.hostSlot, soupType: params.soupType,
-      puzzleSource: 'ai', puzzleId: null, previousSessionId: params.previousSessionId || null,
-    }, p_snapshot: snapshot });
+    let created;
+    try {
+      created = await rpc('turtle_ai_start', { p_uid: uid, p_options: {
+        roomCode, mode: params.mode, hostSlot: params.hostSlot, soupType: params.soupType,
+        puzzleSource: 'ai', puzzleId: null, previousSessionId: params.previousSessionId || null,
+      }, p_snapshot: snapshot });
+    } catch {
+      return fail('开局写入失败，请检查数据库状态或刷新后重试', 502);
+    }
     return json(created);
   }
   const ids = { p_uid: uid, p_session_id: params.sessionId, p_request_id: params.requestId };
