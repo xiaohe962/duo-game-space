@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
-import { geoArea, geoNaturalEarth1, geoPath, type GeoPermissibleObjects } from 'd3-geo';
+import { geoArea, geoMercator, geoPath, type GeoPermissibleObjects } from 'd3-geo';
 import { zoom as d3Zoom, zoomIdentity, zoomTransform as getZoomTransform, type ZoomBehavior, type ZoomTransform } from 'd3-zoom';
 import { select } from 'd3-selection';
 import { feature as topoFeature } from 'topojson-client';
@@ -118,6 +118,15 @@ function loadStaticGeoData(): Promise<LoadedGeoData> {
 const BASE_W = 800;
 const BASE_H = 440;
 const WORLD_SWITCH_RATIO = 0.56;
+// 墨卡托世界视角裁切到常见可读纬度范围，避免极地大幅拉伸压缩其他大洲
+const WORLD_FIT_BOUNDS: GeoPermissibleObjects = {
+  type: 'MultiPoint',
+  coordinates: [
+    [-180, -56],
+    [180, 78],
+    [0, 0],
+  ],
+};
 
 interface FoodMapCanvasProps {
   overseasRegions: FoodOverseasRegion[];
@@ -141,6 +150,12 @@ export function FoodMapCanvas({
   const skipZoomCommitRef = useRef(false);
   const chinaFitKRef = useRef<number>(2.6);
   const chinaFitTransformRef = useRef<ZoomTransform>(zoomIdentity);
+  const worldFitTransformRef = useRef<ZoomTransform>(zoomIdentity);
+  const worldTranslateExtentRef = useRef<[[number, number], [number, number]]>([
+    [-BASE_W * 0.8, -BASE_H * 0.8],
+    [BASE_W * 1.8, BASE_H * 1.8],
+  ]);
+  const lastCenteredSizeRef = useRef<{ w: number; h: number } | null>(null);
   const viewModeRef = useRef<'china' | 'world'>('china');
   const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({ w: 390, h: 790 });
   const [sizeReady, setSizeReady] = useState(false);
@@ -186,19 +201,27 @@ export function FoodMapCanvas({
   const viewW = containerSize.w;
   const viewH = containerSize.h;
 
-  // 统一自然地球投影：世界底图与中国省级边界共用同一套坐标系，实现零接缝缩放
-  // 初始中国与世界视角均聚焦在上半屏可视区（避开默认半屏抽屉）
-  const { projection, pathGen, chinaFitTransform, chinaFitK, worldFitTransform, chinaCenterProjected } = useMemo(() => {
-    const proj = geoNaturalEarth1().scale(148).translate([BASE_W / 2, BASE_H / 2 + 12]);
+  // 统一标准 Web 墨卡托投影（经纬线正交，中国端正无斜切变形，世界与高德/主流地图一致零撕裂）
+  // 初始中国与世界视角均聚焦在上半屏可视区（避开默认半屏抽屉 HALF_RATIO = 0.52）
+  const {
+    projection,
+    pathGen,
+    chinaFitTransform,
+    chinaFitK,
+    worldFitTransform,
+    chinaCenterProjected,
+    worldTranslateExtent,
+  } = useMemo(() => {
+    const proj = geoMercator().scale(126).translate([BASE_W / 2, BASE_H / 2 + 24]);
     const pg = geoPath(proj);
 
     // 默认可见上半屏区域（扣除顶部浮动按钮条与下半屏半高抽屉）
-    const safeTop = 44;
-    const safeBottom = viewH * 0.48;
+    const safeTop = 48;
+    const safeBottom = Math.max(safeTop + 120, Math.round(viewH * 0.47));
     const targetCenterX = viewW / 2;
     const targetCenterY = safeTop + (safeBottom - safeTop) / 2;
     const availW = Math.max(120, viewW * 0.92);
-    const availH = Math.max(100, safeBottom - safeTop - 16);
+    const availH = Math.max(100, safeBottom - safeTop - 12);
 
     let fitTransform = zoomIdentity;
     let fitK = 2.6;
@@ -207,14 +230,22 @@ export function FoodMapCanvas({
     if (geo && geo.chinaProvinces.length > 0) {
       const chinaFc: GeoPermissibleObjects = {
         type: 'FeatureCollection',
-        features: geo.chinaProvinces,
+        features: geo.nineDashFeature
+          ? [...geo.chinaProvinces, geo.nineDashFeature]
+          : geo.chinaProvinces,
       } as any;
       const [[x0, y0], [x1, y1]] = pg.bounds(chinaFc);
       const bw = Math.max(1, x1 - x0);
       const bh = Math.max(1, y1 - y0);
       const cx = (x0 + x1) / 2;
       const cy = (y0 + y1) / 2;
-      chinaCenter = [cx, cy];
+
+      const provFc: GeoPermissibleObjects = {
+        type: 'FeatureCollection',
+        features: geo.chinaProvinces,
+      } as any;
+      const [[px0, py0], [px1, py1]] = pg.bounds(provFc);
+      chinaCenter = [(px0 + px1) / 2, (py0 + py1) / 2];
 
       const targetScale = Math.min(availW / bw, availH / bh);
       fitK = targetScale;
@@ -224,20 +255,24 @@ export function FoodMapCanvas({
     }
 
     let wTransform = zoomIdentity;
+    let wBounds: [[number, number], [number, number]] = [
+      [-BASE_W * 0.8, -BASE_H * 0.8],
+      [BASE_W * 1.8, BASE_H * 1.8],
+    ];
     if (geo && geo.worldCountries.length > 0) {
-      const worldFc: GeoPermissibleObjects = {
-        type: 'FeatureCollection',
-        features: [...geo.worldCountries, ...geo.chinaProvinces],
-      } as any;
-      const [[wx0, wy0], [wx1, wy1]] = pg.bounds(worldFc);
+      const [[wx0, wy0], [wx1, wy1]] = pg.bounds(WORLD_FIT_BOUNDS);
       const wbw = Math.max(1, wx1 - wx0);
       const wbh = Math.max(1, wy1 - wy0);
       const wcx = (wx0 + wx1) / 2;
       const wcy = (wy0 + wy1) / 2;
-      const wScale = Math.min((viewW * 0.96) / wbw, (safeBottom - safeTop) / wbh);
+      const wScale = Math.min((viewW * 0.96) / wbw, (safeBottom - safeTop - 10) / wbh);
       wTransform = zoomIdentity
         .translate(targetCenterX - wcx * wScale, targetCenterY - wcy * wScale)
         .scale(wScale);
+      wBounds = [
+        [wx0 - wbw * 0.35, wy0 - wbh * 0.55],
+        [wx1 + wbw * 0.35, wy1 + wbh * 0.55],
+      ];
     }
 
     return {
@@ -247,11 +282,14 @@ export function FoodMapCanvas({
       chinaFitK: fitK,
       worldFitTransform: wTransform,
       chinaCenterProjected: chinaCenter,
+      worldTranslateExtent: wBounds,
     };
   }, [geo, viewW, viewH]);
 
   chinaFitKRef.current = chinaFitK;
   chinaFitTransformRef.current = chinaFitTransform;
+  worldFitTransformRef.current = worldFitTransform;
+  worldTranslateExtentRef.current = worldTranslateExtent;
 
   // 预计算静态路径字符串，避免拖拽缩放时重复调用 d3 geoPath 计算
   const renderedPaths = useMemo(() => {
@@ -338,7 +376,7 @@ export function FoodMapCanvas({
     if (!svgEl || !geo) return;
 
     const zoomBeh = d3Zoom<SVGSVGElement, unknown>()
-      .scaleExtent([0.35, 18])
+      .scaleExtent([0.3, 18])
       .translateExtent([
         [-BASE_W * 0.8, -BASE_H * 0.8],
         [BASE_W * 1.8, BASE_H * 1.8],
@@ -385,6 +423,8 @@ export function FoodMapCanvas({
 
     if (!initialCenteredRef.current && sizeReady) {
       initialCenteredRef.current = true;
+      lastCenteredSizeRef.current = { w: containerSize.w, h: containerSize.h };
+      zoomBeh.translateExtent(worldTranslateExtentRef.current);
       sel.call(zoomBeh.transform, chinaFitTransformRef.current);
     }
 
@@ -397,6 +437,22 @@ export function FoodMapCanvas({
       sel.on('.zoom', null);
     };
   }, [geo, sizeReady, cancelAnimation]);
+
+  // 窗口尺寸变化或旋转屏幕时更新拖动边界并按当前视角重新居中，避免桌面端/横竖屏切换后地图偏位
+  useEffect(() => {
+    const svgEl = svgRef.current;
+    const zoomBeh = zoomBehaviorRef.current;
+    if (!svgEl || !zoomBeh || !geo) return;
+    zoomBeh.translateExtent(worldTranslateExtent);
+    if (!sizeReady || !initialCenteredRef.current) return;
+    const prev = lastCenteredSizeRef.current;
+    if (prev && Math.abs(prev.w - viewW) <= 2 && Math.abs(prev.h - viewH) <= 2) return;
+    lastCenteredSizeRef.current = { w: viewW, h: viewH };
+    cancelAnimation();
+    const target =
+      viewModeRef.current === 'world' ? worldFitTransformRef.current : chinaFitTransformRef.current;
+    select(svgEl).call(zoomBeh.transform, target);
+  }, [geo, sizeReady, viewW, viewH, worldTranslateExtent, cancelAnimation]);
 
   const animateTransformTo = useCallback(
     (target: ZoomTransform, durationMs = 280) => {
@@ -490,6 +546,7 @@ export function FoodMapCanvas({
       <svg
         ref={svgRef}
         viewBox={`0 0 ${viewW} ${viewH}`}
+        preserveAspectRatio="xMidYMid meet"
         className="w-full h-full block touch-none cursor-grab active:cursor-grabbing"
         style={{ touchAction: 'none' }}
       >

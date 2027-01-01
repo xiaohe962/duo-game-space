@@ -180,3 +180,15 @@
   - 正式版 `./out` 构建通过并部署上线，**当前线上 Worker 版本 ID**：`7c5498ae-b872-4d1a-883b-0b31b3d5c1fb`（上一版本 `734c1597-8a98-4e50-9a2c-a6671df0487b`）；
   - 线上实测全绿：`title` 含「喵喵空间」、`logo.png`/`favicon.ico`/`apple-icon.png` 全 `200`；`/turtle-ai` 探针从全面 `502` 恢复为 `hint-bad-session → 409`、`start-not-member → 403`、`start-dummy-gemini → 400`、`start-openai-dummy → 400`。
   - *注*：未用真实用户 AI Key 消耗额度的前提下，建议站长在海龟汤实际发 1 个问题做最终确认。
+
+## 12. 2027-01-01 美食地图投影斜切变形与窗口居中修复上线
+- **问题定位**：线上实拍截图确认旧版 [FoodMapCanvas.tsx](src/components/food/FoodMapCanvas.tsx) 使用默认 `0°` 经线居中的 `geoNaturalEarth1()`，导致位于东经 `105°` 的中国整体向右斜切扭曲 ~20°；同时桌面端窗口尺寸变化后未重新居中（中国偏左），`<svg>` 缺显式 `preserveAspectRatio`，且 `translateExtent` 写死。
+- **修复内容（[FoodMapCanvas.tsx](src/components/food/FoodMapCanvas.tsx)）**：
+  - 统一改用正交保角 `geoMercator().scale(126)`（世界视角拟合范围 `[-180, -56]` ~ `[180, 78]` 防止高纬极地压缩其他大洲）；中国分省完全端正、世界各大洲完整无撕裂；
+  - 将 `nineDashFeature` 纳入 `chinaFitTransform` 边界并设 `safeBottom = viewH * 0.47`，确保海南与九段线完整露在半屏抽屉上方；
+  - 显式声明 `preserveAspectRatio="xMidYMid meet"`；
+  - 动态更新 `translateExtent` 并在容器尺寸变化 >2px 时按当前视角重新居中（不销毁重建 `d3-zoom`）。
+- **验证与上线**：
+  - `npx tsc --noEmit` 与正式版 `npm run build` 均退出码 `0`；
+  - 部署上线至 Cloudflare Worker，**当前线上版本 ID**：`4664af6d-e0fc-4e3b-a624-21c4da481aef`（上一版本 `7c5498ae-b872-4d1a-883b-0b31b3d5c1fb`）；
+  - 线上实拍验收 `390×844` 分省视角、`390×844` 世界视角与 `1280×800` 桌面视角全部端正居中、零报错（`errs: []`）。
