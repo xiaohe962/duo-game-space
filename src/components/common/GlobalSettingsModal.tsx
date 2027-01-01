@@ -478,7 +478,7 @@ export default function GlobalSettingsModal({ isOpen, onClose, onConfigSaved }: 
         </div>
 
         {/* 内容区 */}
-        <div className="flex-1 min-h-0 overflow-y-auto">
+        <div className="flex-1 min-h-0 overflow-y-auto pb-4">
           {/* 账号与昵称 */}
           <div className="px-5 pt-4 pb-3 border-b border-[#BDC6E3]/50 bg-[#F7FAFE] space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">

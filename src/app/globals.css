@@ -63,6 +63,8 @@ div[id*="netlify-drawer"] {
 .text-\[\#2C3345\] { color: #273933; }
 .text-\[\#545E79\] { color: #425f56; }
 .text-\[\#64708F\] { color: #606f69; }
+.disabled\:bg-\[\#CAD4EE\]:disabled { background-color: #d8e0dc; color: #6e7b75; }
+.bg-\[\#CAD4EE\] { background-color: #d8e0dc; }
 :where(a,button):focus-visible { outline: 2px solid #347867; outline-offset: 2px; }
 
 .duo-wordmark {

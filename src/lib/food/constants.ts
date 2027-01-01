@@ -359,17 +359,17 @@ export const WORLD_COUNTRY_OPTIONS: Array<{ code: string; name: string; enName: 
 
 export const WORLD_COUNTRY_NAME_MAP = new Map(WORLD_COUNTRY_OPTIONS.map((c) => [c.code, c.name]));
 
-// DuoSpace 地图主题色 Token（严格跟随 tailwind.config.ts palette）
+// 喵喵空间地图主题色 Token（与 globals.css 森林绿奶油配色完全对齐）
 export const FOOD_MAP_COLORS = {
-  ocean: '#EEF3FD',          // 浅冰蓝背景
-  landDefault: '#DCE2EC',    // 未记录素灰（柔和但与冰蓝底清晰分层）
-  landUnassigned: '#E6EAF2', // 未归类国家浅素灰
+  ocean: '#EDF2EE',          // 柔和浅绿灰底
+  landDefault: '#DCE3DF',    // 未记录素灰绿（柔和且与底色清晰分层）
+  landUnassigned: '#E6ECE9', // 未归类国家浅素灰
   landStroke: '#FFFFFF',     // 边界白线
-  lit: '#545E79',            // DuoSpace 主色（palette-700）
-  litHover: '#3D465C',       // palette-800
-  selectedStroke: '#2C3345', // 选中边界深烟青
-  selectedFill: '#3D465C',   // 选中填充
-  badgeBg: '#2C3345',        // 圆形数字角标背景
+  lit: '#296659',            // 主色森林绿（与图例/按钮完全一致）
+  litHover: '#225447',       // 深森林绿悬停
+  selectedStroke: '#173A32', // 选中边界深墨绿
+  selectedFill: '#1E4D43',   // 选中填充
+  badgeBg: '#1E4D43',        // 圆形数字角标背景
   badgeText: '#FFFFFF',      // 圆形数字角标文字
-  nineDashStroke: '#9BA8C8', // 九段线素雅烟蓝
+  nineDashStroke: '#8CA199', // 九段线素雅灰绿
 };

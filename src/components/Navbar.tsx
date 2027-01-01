@@ -105,7 +105,7 @@ export function Navbar() {
                 <RefreshCw className="size-3.5" /><span className="hidden sm:inline">{connMeta.label}</span>
               </button>
             )}
-            {isPaired && <div title={`${partnerNickname} ${partnerOnline ? '在线' : '离线'}`} className="flex items-center gap-1.5 pr-2 text-xs">
+            {isPaired && <div title={`${partnerNickname} ${partnerOnline ? '在线' : '离线'}`} className="flex items-center gap-1.5 pr-3 sm:pr-4 text-xs">
               <span className={`size-[7px] rounded-full ${partnerOnline ? 'bg-[#378361]' : 'bg-[#a3aba6]'}`} />
               <span className="hidden sm:block truncate max-w-[100px]">{partnerNickname}</span>
               <span><span className="sm:hidden">对方</span>{partnerOnline ? '在线' : '离线'}</span>

@@ -1337,10 +1337,10 @@ export default function DrawPage() {
                     </span>
                     {word.drawHint && (
                       <span
-                        className="text-[10px] text-[#545E79]/80 mt-1 block truncate"
+                        className="text-[10px] text-[#545E79]/80 mt-1 leading-snug line-clamp-2"
                         title={word.drawHint}
                       >
-                        提示：{word.drawHint}
+                        {word.drawHint}
                       </span>
                     )}
                   </button>

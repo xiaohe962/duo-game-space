@@ -534,9 +534,9 @@ function FoodMapRoom() {
         </div>
       </BottomDrawer>
 
-      {/* 轻量 Toast */}
+      {/* 轻量 Toast（置于顶栏下方，避免遮挡底部弹层主按钮） */}
       {toast && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[80] px-4 py-2 rounded-full bg-[#2C3345] text-white text-xs font-semibold shadow-lg pointer-events-none animate-fade-in">
+        <div className="fixed top-[calc(3.5rem+env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-[80] px-4 py-2 rounded-full bg-[#273933]/95 text-white text-xs font-semibold shadow-lg pointer-events-none animate-fade-in">
           {toast}
         </div>
       )}

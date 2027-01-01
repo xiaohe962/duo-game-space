@@ -250,10 +250,13 @@ export default function SyncMatchPage() {
                         className={`p-2.5 rounded-xl border text-left transition-all ${
                           active
                             ? `${meta.bg} ${meta.text} ${meta.border} ring-1 ring-current`
-                            : 'bg-white text-[#64708F] border-[#CAD4EE]'
+                            : 'bg-white/70 text-[#7a8782] border-[#d9e0db] opacity-70 hover:opacity-100'
                         }`}
                       >
-                        <div className="text-xs font-bold">{meta.label}</div>
+                        <div className="flex items-center justify-between gap-1 text-xs font-bold">
+                          <span>{meta.label}</span>
+                          {active && <span className="w-1.5 h-1.5 rounded-full bg-current shrink-0" />}
+                        </div>
                         <div className="text-[10px] opacity-80 mt-0.5">{meta.desc}</div>
                       </button>
                     );
@@ -276,11 +279,14 @@ export default function SyncMatchPage() {
                         data-sync-type={t}
                         className={`p-2 rounded-xl border text-center transition-all ${
                           active
-                            ? 'bg-[#EEF3FD] text-[#2C3345] border-[#545E79] ring-1 ring-[#545E79]'
-                            : 'bg-white text-[#64708F] border-[#CAD4EE]'
+                            ? 'bg-[#edf2ee] text-[#273933] border-[#296659] ring-1 ring-[#296659]'
+                            : 'bg-white/70 text-[#7a8782] border-[#d9e0db] opacity-70 hover:opacity-100'
                         }`}
                       >
-                        <div className="text-xs font-bold">{meta.label}</div>
+                        <div className="flex items-center justify-center gap-1 text-xs font-bold">
+                          {active && <span className="w-1.5 h-1.5 rounded-full bg-[#296659] shrink-0" />}
+                          <span>{meta.label}</span>
+                        </div>
                         <div className="text-[10px] opacity-80">{meta.desc}</div>
                       </button>
                     );

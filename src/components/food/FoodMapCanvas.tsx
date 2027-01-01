@@ -659,7 +659,7 @@ export function FoodMapCanvas({
                 >
                   <circle
                     r={badgeR}
-                    fill={isSelected ? '#1D2230' : FOOD_MAP_COLORS.badgeBg}
+                    fill={isSelected ? '#173A32' : FOOD_MAP_COLORS.badgeBg}
                     stroke="#FFFFFF"
                     strokeWidth={1.1 * strokeUnit}
                   />
@@ -690,7 +690,7 @@ export function FoodMapCanvas({
             >
               <circle
                 r={badgeR * 1.18}
-                fill={chinaWorldSelected ? '#1D2230' : FOOD_MAP_COLORS.badgeBg}
+                fill={chinaWorldSelected ? '#173A32' : FOOD_MAP_COLORS.badgeBg}
                 stroke="#FFFFFF"
                 strokeWidth={1.2 * strokeUnit}
               />
@@ -728,7 +728,7 @@ export function FoodMapCanvas({
               >
                 <circle
                   r={badgeR}
-                  fill={isSelected ? '#1D2230' : FOOD_MAP_COLORS.badgeBg}
+                  fill={isSelected ? '#173A32' : FOOD_MAP_COLORS.badgeBg}
                   stroke="#FFFFFF"
                   strokeWidth={1.1 * strokeUnit}
                 />
@@ -755,8 +755,8 @@ export function FoodMapCanvas({
           onClick={handleResetToChina}
           className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-semibold shadow-sm border transition-all active:scale-95 ${
             viewMode === 'china'
-              ? 'bg-[#2C3345] text-white border-[#2C3345]'
-              : 'bg-white/95 text-[#2C3345] border-[#BDC6E3] hover:bg-white'
+              ? 'bg-[#296659] text-white border-[#296659]'
+              : 'bg-white/95 text-[#273933] border-[#d9e0db] hover:bg-white'
           }`}
           title="回到中国视角"
         >
@@ -768,8 +768,8 @@ export function FoodMapCanvas({
           onClick={handleZoomToWorld}
           className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-semibold shadow-sm border transition-all active:scale-95 ${
             viewMode === 'world'
-              ? 'bg-[#2C3345] text-white border-[#2C3345]'
-              : 'bg-white/95 text-[#545E79] border-[#BDC6E3] hover:bg-white'
+              ? 'bg-[#296659] text-white border-[#296659]'
+              : 'bg-white/95 text-[#425f56] border-[#d9e0db] hover:bg-white'
           }`}
           title="切换世界视角"
         >
@@ -781,11 +781,11 @@ export function FoodMapCanvas({
       {/* 左上角轻量图例 */}
       <div className="absolute top-2.5 left-2.5 flex items-center gap-2 px-2.5 py-1 rounded-full bg-white/90 backdrop-blur-xs border border-[#BDC6E3]/80 shadow-xs text-[10px] text-[#545E79] pointer-events-none z-10">
         <span className="inline-flex items-center gap-1">
-          <span className="w-2.5 h-2.5 rounded-xs bg-[#545E79] inline-block" />
+          <span className="w-2.5 h-2.5 rounded-xs bg-[#296659] inline-block" />
           已记录
         </span>
         <span className="inline-flex items-center gap-1">
-          <span className="w-2.5 h-2.5 rounded-xs bg-[#E2E6EE] inline-block" />
+          <span className="w-2.5 h-2.5 rounded-xs bg-[#DCE3DF] inline-block" />
           未记录
         </span>
         <span className="text-[#9BA8C8] font-mono">

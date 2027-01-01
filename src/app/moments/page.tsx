@@ -842,52 +842,47 @@ function RoomMoments() {
       style={keyboardOffset > 0 ? { bottom: keyboardOffset } : undefined}
     >
       <div className="w-full max-w-3xl mx-auto h-full min-h-0 min-w-0 px-2 sm:px-4 pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] flex flex-col overflow-hidden">
-      {/* 顶部紧凑看板：三大资产（喵喵币 / 喵喵卡 / 小红花）与对方状态，小屏自动换行防溢出 */}
-      <div className="bg-[#2C3345] rounded-xl px-2 sm:px-2.5 py-1.5 text-white border border-[#3D465C] shadow-xs flex items-center justify-between gap-1.5 shrink-0 overflow-x-auto no-scrollbar">
-        <div className="flex items-center gap-1 shrink-0">
+      {/* 顶部紧凑看板：三大资产（喵喵币 / 喵喵卡 / 小红花）与对方状态打卡 */}
+      <div className="bg-white rounded-xl px-2.5 py-1.5 text-[#273933] border border-[#d9e0db] shadow-xs flex items-center justify-between gap-2 shrink-0 overflow-x-auto no-scrollbar">
+        <div className="flex items-center gap-1.5 shrink-0">
           {ACTIVE_ASSET_TYPES.map((assetType) => {
             const cfg = ASSET_CONFIG[assetType];
             const myCnt = getAssetCountForUser(userId, assetType);
             const taCnt = getAssetCountForUser(partnerUserId, assetType);
             const accentClass =
               assetType === 'meow_coin'
-                ? 'text-amber-300'
+                ? 'text-amber-700'
                 : assetType === 'meow_card'
-                ? 'text-indigo-200'
-                : 'text-rose-300';
+                ? 'text-[#296659]'
+                : 'text-rose-600';
             return (
               <button
                 key={assetType}
                 type="button"
                 onClick={() => openAssetLedger({ assetType, tab: 'balances', postId: null })}
                 title={`${cfg.name}（我 ${formatAssetCount(myCnt, assetType)} / TA ${formatAssetCount(taCnt, assetType)}）`}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#3D465C] hover:bg-[#545E79] border border-[#545E79] text-[11px] transition-all shadow-xs active:scale-95"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#f4f7f5] hover:bg-[#e6ede9] border border-[#d9e0db] text-[11px] transition-all active:scale-95"
               >
                 <span>{cfg.emoji}</span>
                 <span className={`font-mono font-bold ${accentClass}`}>
                   {formatAssetCount(myCnt, assetType, true)}
                 </span>
-                <span className="text-slate-400 font-mono text-[10px]">|</span>
-                <span className="text-[#D8E2FD] font-mono text-[10px]">
-                  TA {formatAssetCount(taCnt, assetType, true)}
+                <span className="text-[#9eaaa4] font-mono text-[10px]">/</span>
+                <span className="text-[#51605b] font-mono text-[10px]">
+                  {formatAssetCount(taCnt, assetType, true)}
                 </span>
               </button>
             );
           })}
         </div>
 
-        {/* 对方实时状态 */}
-        <div className="text-[11px] font-mono text-slate-300 flex items-center gap-1 bg-[#3D465C] px-2 py-0.5 rounded-lg border border-[#545E79] shrink-0 max-w-[140px] sm:max-w-[200px] min-w-0">
-          <span className="text-slate-400 truncate max-w-[84px]">{partnerNickname}:</span>
-          {partnerStatus ? (
-            <span className="text-[#D8E2FD] font-semibold flex items-center gap-1 min-w-0">
-              <span className="shrink-0">{partnerStatus.status_icon}</span>
-              <span className="truncate">{partnerStatus.status_text}</span>
-            </span>
-          ) : (
-            <span className="text-slate-400">{partnerOnline ? '在线' : '离线'}</span>
-          )}
-        </div>
+        {/* 仅在对方有自定义状态打卡时显示，避免重复顶栏的在线/离线标签 */}
+        {partnerStatus && (
+          <div className="text-[11px] font-medium text-[#425f56] flex items-center gap-1 bg-[#edf2ee] px-2 py-1 rounded-lg border border-[#d9e0db] shrink-0 max-w-[140px] sm:max-w-[200px] min-w-0">
+            <span className="shrink-0">{partnerStatus.status_icon}</span>
+            <span className="truncate">{partnerStatus.status_text}</span>
+          </div>
+        )}
       </div>
 
       {(messageError || mediaError) && (

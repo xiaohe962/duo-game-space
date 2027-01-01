@@ -192,3 +192,23 @@
   - `npx tsc --noEmit` 与正式版 `npm run build` 均退出码 `0`；
   - 部署上线至 Cloudflare Worker，**当前线上版本 ID**：`4664af6d-e0fc-4e3b-a624-21c4da481aef`（上一版本 `7c5498ae-b872-4d1a-883b-0b31b3d5c1fb`）；
   - 线上实拍验收 `390×844` 分省视角、`390×844` 世界视角与 `1280×800` 桌面视角全部端正居中、零报错（`errs: []`）。
+
+## 13. 2027-01-01 双账号全模块实测与 8 项体验/视觉打磨上线
+- **双账号实测结论（`visitor1` & `visitor2` 已通过 6 位匹配码重新配对，零 `pageerror`、零 `console error`、零横向溢出、零防剧透泄露）**：
+  - 配对与大厅：6 位匹配码重配成功、双端 Presence 在线同步、桌面/移动零溢出；
+  - 美食地图：一菜两省（四川+广东）实时同步至 `v2`、去重计数（`共 1 道`）、世界视角合并角标（`cn:ALL = 1`）、添加店铺、抽签弹窗、级联删除归零（`共 0 道`）；
+  - 动态空间：发帖实时同步 `v1 -> v2` 并清理；
+  - 猜词：秘密词严格隐藏、Q1 实时同步至房主；
+  - 你画我猜：选词「樱桃」严格隐藏、画笔实时同步、猜中结算正常；
+  - 海龟汤：`human_host` 房主面板隔离严格、侦探提问与判「是」实时同步；
+  - 默契同频、盲写折纸故事：双端加载、零溢出。
+- **已落地并部署的 8 项体验与视觉打磨**：
+  1. [constants.ts](src/lib/food/constants.ts) & [FoodMapCanvas.tsx](src/components/food/FoodMapCanvas.tsx)：地图点亮省份/角标/按钮色板对齐「喵喵空间」森林绿（`#296659` / `#1E4D43` / `#173A32`），与图例完全一致；
+  2. [food/page.tsx](src/app/food/page.tsx)：Toast 移至顶栏下方（`top-[calc(3.5rem+env(safe-area-inset-top))]`），不再遮挡底部弹层的「添加推荐店铺」主按钮；
+  3. [moments/page.tsx](src/app/moments/page.tsx)：顶部资产栏由深蓝灰改为白底绿边清爽卡片，仅在对方有状态打卡时显示状态，去掉重复在线/离线文字；
+  4. [draw/page.tsx](src/app/draw/page.tsx)：选词卡片 `drawHint` 改为 `line-clamp-2` 完整可读；
+  5. [OrigamiRevealView.tsx](src/components/foldStory/OrigamiRevealView.tsx)：未翻开的折纸段落改为 `34px` 折痕条并显示 `#X · 步骤名 已折起`；
+  6. [sync-match/page.tsx](src/app/sync-match/page.tsx)：筛选项补齐选中圆点与未选弱化对比；
+  7. [globals.css](src/app/globals.css)：统一 `#CAD4EE` 禁用按钮背景为柔和鼠尾草灰 `#d8e0dc`；
+  8. [GlobalSettingsModal.tsx](src/components/common/GlobalSettingsModal.tsx) & [Navbar.tsx](src/components/Navbar.tsx)：设置滚动区加 `pb-4` 防文字裁切，顶栏在线指示与用户名拉开间距。
+- **上线版本**：**Cloudflare Worker 版本 ID**：`75c1ed60-80d7-4ee2-8750-fd70ee02067a`（上一版本 `4664af6d-e0fc-4e3b-a624-21c4da481aef`）；上线后已复拍 5 张手机端效果图全绿且测试菜品清零（`cleaned: true, errs: []`）。

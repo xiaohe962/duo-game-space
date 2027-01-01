@@ -139,9 +139,9 @@ export function OrigamiRevealView({
                 isHostAuthor ? 'bg-white' : 'bg-[#FAFBFD]'
               }`}
               style={{
-                transform: isOpen ? 'rotateX(0deg)' : 'rotateX(-86deg)',
-                opacity: isOpen ? 1 : 0.25,
-                maxHeight: isOpen ? '320px' : '16px',
+                transform: isOpen ? 'rotateX(0deg)' : 'rotateX(-14deg)',
+                opacity: isOpen ? 1 : 0.72,
+                maxHeight: isOpen ? '320px' : '34px',
                 overflow: 'hidden',
                 willChange: revealedCount < lines.length ? 'transform, opacity' : 'auto',
               }}
@@ -188,8 +188,10 @@ export function OrigamiRevealView({
                   )}
                 </div>
               ) : (
-                <div className="h-4 bg-gradient-to-b from-[#DDE5F4] to-[#EEF3FD] flex items-center justify-center">
-                  <span className="w-12 h-0.5 rounded-full bg-[#BDC6E3]" />
+                <div className="h-[34px] px-4 bg-gradient-to-b from-[#e4ece7] to-[#f1f5f2] flex items-center justify-between text-[11px] text-[#6a7a74]">
+                  <span className="font-mono">#{line.line_index}{line.slot_label ? ` · ${line.slot_label}` : ''}</span>
+                  <span className="w-10 h-0.5 rounded-full bg-[#c5d0ca]" />
+                  <span>已折起</span>
                 </div>
               )}
             </div>
